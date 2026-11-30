@@ -205,12 +205,12 @@ class PolymarketSignal:
             action_line = f"🎯 <b>Action:</b> {side_emoji} <b>{html.escape(self.action)}</b>\n"
 
         return (
-            f"🔮 <b>POLYMARKET SIGNAL {idx_prefix}— <code>{self.confidence}%</code> CONFIDENCE</b>\n"
+            f"🔮 <b>POLYMARKET SIGNAL {idx_prefix}— <code>{self.confidence}%</code> CONFIDENCE</b> <i>(Setup Score)</i>\n"
             f"{location_lines}"
             f"🏷️ Category: <b>{safe_cat}</b> | 💧 24h Vol: <code>${self.volume_24h:,.0f}</code>\n"
             f"{action_line}"
-            f"💵 <b>Entry Price:</b> <code>{entry_cents:.1f}¢</code> (<code>${self.entry_price:.3f}</code>)\n"
-            f"🧠 <b>Bot Fair Odds:</b> <code>{fair_cents:.1f}¢</code> (<b>+{self.edge_pct:.1f}% Edge</b>)\n"
+            f"💵 <b>Entry Price:</b> <code>{entry_cents:.1f}¢</code> (~<b>{entry_cents:.0f}% Market Odds</b> | <code>${self.entry_price:.3f}</code>)\n"
+            f"🎯 <b>Target Value:</b> <code>{fair_cents:.1f}¢</code> (<b>+{self.edge_pct:.1f}% Setup Edge</b>)\n"
             f"📈 <b>TP 1 (Cash-Out):</b> <code>{tp1_cents:.1f}¢</code> (<b>+{self.tp1_roi_pct:.1f}%</b> | <code>+${tp1_profit:.2f}</code> on ${bet_size:g})\n"
             f"🚀 <b>TP 2 (Runner):</b> <code>{tp2_cents:.1f}¢</code> (<b>+{self.tp2_roi_pct:.1f}%</b> | <code>+${tp2_profit:.2f}</code> on ${bet_size:g})\n"
             f"🏆 <b>Hold to Finish ($1.00):</b> <b>+{win_roi_pct:.0f}%</b> (<code>+${win_profit:.2f}</code> profit)\n"
@@ -254,21 +254,26 @@ def _detect_category(question: str, raw_market: dict) -> str:
     return "Trending Events"
 
 
+def _extract_all_target_prices(question: str) -> list[float]:
+    """Extracts all numeric dollar price targets (e.g. '$60,000', '$100k') in appearance order."""
+    found: list[tuple[int, float]] = []
+    for m in re.finditer(r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\s*(k)?\b", question.lower()):
+        try:
+            val = float(m.group(1).replace(",", ""))
+            if m.group(2) == "k":
+                val *= 1000.0
+            if val > 0:
+                found.append((m.start(), val))
+        except ValueError:
+            pass
+    found.sort(key=lambda item: item[0])
+    return [item[1] for item in found]
+
+
 def _extract_target_price(question: str) -> float | None:
-    """Extracts a numeric dollar price target (e.g. '$87,500' or '$100k') from a crypto question."""
-    m_k = re.search(r"\$\s*([0-9]+(?:\.[0-9]+)?)\s*k\b", question.lower())
-    if m_k:
-        try:
-            return float(m_k.group(1)) * 1000.0
-        except ValueError:
-            pass
-    m_num = re.search(r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)", question)
-    if m_num:
-        try:
-            return float(m_num.group(1).replace(",", ""))
-        except ValueError:
-            pass
-    return None
+    """Extracts the primary numeric dollar price target (e.g. '$87,500' or '$100k') from a crypto question."""
+    targets = _extract_all_target_prices(question)
+    return targets[0] if targets else None
 
 
 def _get_crypto_spot_bias(question: str) -> tuple[str | None, str]:
@@ -315,19 +320,37 @@ def _get_crypto_spot_bias(question: str) -> tuple[str | None, str]:
             _CRYPTO_SPOT_CACHE[target_sym] = (now_ts, (bias, curr_spot, rsi_v, rvol_v))
         coin_name = target_sym.split("_")[0]
 
-        is_bearish_question = any(w in q for w in ("below", "under", "dip", "drop", "crash", "less than"))
-        target_price = _extract_target_price(question)
+        targets = _extract_all_target_prices(question)
+        is_range_question = len(targets) >= 2 and ("between" in q or " to " in q or "-" in q)
+        if is_range_question and curr_spot > 0:
+            lo, hi = min(targets[0], targets[1]), max(targets[0], targets[1])
+            if lo < curr_spot < hi:
+                edge_margin_pct = (min(curr_spot - lo, hi - curr_spot) / curr_spot) * 100.0
+                if edge_margin_pct >= 1.2:
+                    return "YES", f"Binance {coin_name} (${curr_spot:,.0f}) sits comfortably inside ${lo:,.0f}–${hi:,.0f}"
+                return None, ""
+            gap_pct = (min(abs(curr_spot - lo), abs(curr_spot - hi)) / curr_spot) * 100.0
+            if gap_pct >= 2.5:
+                return "NO", f"Binance {coin_name} (${curr_spot:,.0f}) is {gap_pct:.1f}% outside ${lo:,.0f}–${hi:,.0f} bracket"
+            return None, ""
 
-        # Fix #5: Check actual percentage distance from live Binance spot price to question target
+        is_bearish_question = any(w in q for w in ("below", "under", "dip", "drop", "crash", "less than"))
+        target_price = targets[0] if targets else None
+
+        # Check actual percentage distance from live Binance spot price toward unreached target
         if target_price and target_price > 0 and curr_spot > 0:
-            dist_pct = ((target_price - curr_spot) / curr_spot) * 100.0
-            abs_dist = abs(dist_pct)
-            if abs_dist >= 16.0:
-                # Target is very far away (>16% move required) -> statistical edge favors NO
-                return "NO", f"Binance {coin_name} (${curr_spot:,.0f}) is {abs_dist:.1f}% away from ${target_price:,.0f} target"
-            if abs_dist <= 5.5:
-                if (dist_pct > 0 and bias == "bullish") or (dist_pct < 0 and bias == "bearish"):
-                    return "YES", f"Binance {coin_name} (${curr_spot:,.0f}) is within {abs_dist:.1f}% of ${target_price:,.0f} with {bias} momentum"
+            if not is_bearish_question and target_price > curr_spot:
+                upside_dist = ((target_price - curr_spot) / curr_spot) * 100.0
+                if upside_dist >= 16.0:
+                    return "NO", f"Binance {coin_name} (${curr_spot:,.0f}) is {upside_dist:.1f}% below ${target_price:,.0f} target"
+                if upside_dist <= 5.5 and bias == "bullish":
+                    return "YES", f"Binance {coin_name} (${curr_spot:,.0f}) is within {upside_dist:.1f}% of ${target_price:,.0f} with bullish momentum"
+            elif is_bearish_question and target_price < curr_spot:
+                downside_dist = ((curr_spot - target_price) / curr_spot) * 100.0
+                if downside_dist >= 16.0:
+                    return "NO", f"Binance {coin_name} (${curr_spot:,.0f}) is {downside_dist:.1f}% above ${target_price:,.0f} target"
+                if downside_dist <= 5.5 and bias == "bearish":
+                    return "YES", f"Binance {coin_name} (${curr_spot:,.0f}) is within {downside_dist:.1f}% of ${target_price:,.0f} with bearish momentum"
 
         if bias == "bullish" and rsi_v >= 52:
             favored_side = "NO" if is_bearish_question else "YES"
@@ -338,6 +361,56 @@ def _get_crypto_spot_bias(question: str) -> tuple[str | None, str]:
     except Exception:
         _CRYPTO_SPOT_CACHE[target_sym] = (time.time(), None)
     return None, ""
+
+
+def _collect_events_markets(
+    seen_market_ids: set[str],
+    tag_slug: str | None = None,
+    sec_category: str = "",
+    limit: int = 100,
+) -> list[dict]:
+    """Fetches active Gamma events (optionally filtered by tag_slug) and unpacks child markets."""
+    out: list[dict] = []
+    ev_params: dict[str, str | int] = {
+        "active": "true",
+        "closed": "false",
+        "limit": limit,
+        "order": "volume24hr",
+        "ascending": "false",
+    }
+    if tag_slug:
+        ev_params["tag_slug"] = tag_slug
+    try:
+        ev_resp = requests.get(
+            GAMMA_EVENTS_URL,
+            params=ev_params,
+            headers={"Accept": "application/json", "User-Agent": "CryptoPredictionBot/2.0"},
+            timeout=5.5,
+        )
+        if ev_resp.status_code == 200:
+            ev_list = ev_resp.json()
+            if isinstance(ev_list, list):
+                for ev in ev_list:
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_title = str(ev.get("title") or "").strip()
+                    ev_slug = str(ev.get("slug") or "").strip()
+                    for m in ev.get("markets") or []:
+                        if not isinstance(m, dict):
+                            continue
+                        mid = str(m.get("id") or "").strip()
+                        if not mid or mid in seen_market_ids:
+                            continue
+                        seen_market_ids.add(mid)
+                        m_copy = dict(m)
+                        if not m_copy.get("events"):
+                            m_copy["events"] = [{"title": ev_title, "slug": ev_slug}]
+                        if sec_category and not m_copy.get("category"):
+                            m_copy["category"] = sec_category
+                        out.append(m_copy)
+    except Exception as exc:
+        print(f"[PolymarketEngine] Events fetch error ({tag_slug or 'all'}): {exc}")
+    return out
 
 
 def fetch_raw_polymarket_markets(limit: int = 100, query: str = "") -> list[dict]:
@@ -366,59 +439,18 @@ def fetch_raw_polymarket_markets(limit: int = 100, query: str = "") -> list[dict
     collected: list[dict] = []
     seen_market_ids: set[str] = set()
 
-    # 1. If a section is targeted, fetch dedicated section events via tag_slug from /events
+    # 1. Fetch events first (targeted by tag_slug if section given, or broad top active events for /poly)
     if section_key and section_key in _SECTION_TAG_MAP:
         tag_slugs, sec_category, _ = _SECTION_TAG_MAP[section_key]
         for tag in tag_slugs:
-            try:
-                ev_resp = requests.get(
-                    GAMMA_EVENTS_URL,
-                    params={
-                        "active": "true",
-                        "closed": "false",
-                        "tag_slug": tag,
-                        "limit": 100,
-                        "order": "volume24hr",
-                        "ascending": "false",
-                    },
-                    headers={"Accept": "application/json", "User-Agent": "CryptoPredictionBot/2.0"},
-                    timeout=5.5,
-                )
-                if ev_resp.status_code == 200:
-                    ev_list = ev_resp.json()
-                    if isinstance(ev_list, list):
-                        for ev in ev_list:
-                            if not isinstance(ev, dict):
-                                continue
-                            ev_title = str(ev.get("title") or "").strip()
-                            ev_slug = str(ev.get("slug") or "").strip()
-                            ev_vol24 = float(ev.get("volume24hr") or ev.get("volume") or 0.0)
-                            ev_liq = float(ev.get("liquidity") or 0.0)
-                            for m in ev.get("markets") or []:
-                                if not isinstance(m, dict):
-                                    continue
-                                mid = str(m.get("id") or "").strip()
-                                if not mid or mid in seen_market_ids:
-                                    continue
-                                seen_market_ids.add(mid)
-                                m_copy = dict(m)
-                                if not m_copy.get("events"):
-                                    m_copy["events"] = [{"title": ev_title, "slug": ev_slug}]
-                                if not m_copy.get("category"):
-                                    m_copy["category"] = sec_category
-                                if not m_copy.get("liquidityNum") and not m_copy.get("liquidity") and ev_liq > 0:
-                                    m_copy["liquidityNum"] = min(ev_liq, 25000.0)
-                                if not m_copy.get("volume24hr") and not m_copy.get("volumeNum") and not m_copy.get("volume") and ev_vol24 > 0:
-                                    m_copy["volume24hr"] = min(ev_vol24 * 0.25, 25000.0)
-                                collected.append(m_copy)
-            except Exception as exc:
-                print(f"[PolymarketEngine] Section '{tag}' events fetch error: {exc}")
-
+            collected.extend(_collect_events_markets(seen_market_ids, tag_slug=tag, sec_category=sec_category, limit=100))
         if collected:
             _MARKET_CACHE[cache_key] = (now, collected)
             return collected
+    elif not clean_q:
+        collected.extend(_collect_events_markets(seen_market_ids, tag_slug=None, sec_category="", limit=80))
 
-    # 2. General top-volume markets feed (or fallback if section events endpoint unavailable)
+    # 2. General top-volume markets feed (also enriches /poly broad scan)
     params = {
         "active": "true",
         "closed": "false",
@@ -439,12 +471,23 @@ def fetch_raw_polymarket_markets(limit: int = 100, query: str = "") -> list[dict
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, list):
-                    _MARKET_CACHE[cache_key] = (now, data)
-                    return data
+                    for m in data:
+                        if not isinstance(m, dict):
+                            continue
+                        mid = str(m.get("id") or "").strip()
+                        if not mid or mid in seen_market_ids:
+                            continue
+                        seen_market_ids.add(mid)
+                        collected.append(m)
+                    _MARKET_CACHE[cache_key] = (now, collected)
+                    return collected
         except Exception as exc:
             last_err = exc
             time.sleep(0.3)
 
+    if collected:
+        _MARKET_CACHE[cache_key] = (now, collected)
+        return collected
     if last_err:
         print(f"[PolymarketEngine] Fetch error: {last_err}")
     return []
@@ -513,11 +556,16 @@ def evaluate_polymarket_market(
     if not ((min_p <= yes_price <= max_p) or (min_p <= no_price <= max_p)):
         return None
 
-    vol_24h = float(raw.get("volume24hr") or raw.get("volumeNum") or raw.get("volume") or 0.0)
+    if "volume24hr" in raw:
+        vol_24h = float(raw.get("volume24hr") or 0.0)
+    else:
+        vol_24h = float(raw.get("volumeNum") or raw.get("volume") or 0.0)
     liquidity = float(raw.get("liquidityNum") or raw.get("liquidity") or 0.0)
 
-    # Filter out illiquid or dead markets
-    if vol_24h < 1500 and liquidity < 3000:
+    # Reject thin, illiquid sub-markets (e.g. $1-$500 NBA player props or ghost lines)
+    min_vol24 = 1000.0 if allow_relaxed else 2500.0
+    min_liq = 1000.0 if allow_relaxed else 2000.0
+    if vol_24h < min_vol24 or liquidity < min_liq:
         return None
 
     hour_change = float(raw.get("oneHourPriceChange") or 0.0)
@@ -532,8 +580,8 @@ def evaluate_polymarket_market(
     if spread > max_spread:
         return None
 
-    # Fix #1: Filter out "Dead Money" far-future markets (> 75 days out strict, > 150d relaxed) unless surging >= 5c today
-    max_days = 150.0 if allow_relaxed else 75.0
+    # Filter out far-future "dead money" contracts (> 45 days strict, > 120d relaxed) unless surging >= 5c today
+    max_days = 120.0 if allow_relaxed else 45.0
     if not preferred_side and days_to_end is not None and days_to_end > max_days and abs(day_change) < 0.05:
         return None
 
@@ -653,18 +701,26 @@ def evaluate_polymarket_market(
     if check_crypto_live and category == "Crypto":
         crypto_side, crypto_reason = _get_crypto_spot_bias(question)
 
+    # Keep coin-flip (<52c) setup scores honest unless backed by deep liquidity + strong momentum
+    for cand in passing_candidates:
+        if cand["entry"] < 0.52:
+            if not (vol_24h >= 10000 and cand["score"] >= 74.0):
+                cand["score"] = min(cand["score"], 76.0)
+            else:
+                cand["score"] = min(cand["score"], 82.0)
+
     best_candidate: dict | None = None
     for cand in passing_candidates:
         score = cand["score"]
         reasons_list = list(cand["reasons"])
         if crypto_side == cand["side"]:
-            score += 7.0
+            score += 6.0
             if crypto_reason:
                 reasons_list.insert(0, crypto_reason)
         elif crypto_side and crypto_side != cand["side"]:
             score -= 8.0
 
-        cand_conf = max(65, min(95, int(round(score))))
+        cand_conf = max(65, min(94, int(round(score))))
         if best_candidate is None or cand_conf > best_candidate["confidence"]:
             best_candidate = {
                 "side": cand["side"],
@@ -685,8 +741,8 @@ def evaluate_polymarket_market(
     confidence = best_candidate["confidence"]
     reasons = best_candidate["reasons"]
 
-    # Calculate Fair Odds & Edge %
-    edge_cents = max(0.08, min(0.24, (confidence - 60) * 0.0055))
+    # Realistic Target Value & Setup Edge (capped at 4c-10.5c instead of inflated +24c)
+    edge_cents = max(0.04, min(0.105, (confidence - 60) * 0.003))
     fair_price = min(0.95, round(entry + edge_cents, 3))
     edge_pct = round((fair_price - entry) * 100.0, 1)
 
@@ -758,14 +814,13 @@ def scan_polymarket_signals(
     Scans Polymarket for the Top `limit` highest-confidence prediction setups.
     Returns (formatted_html_message, list_of_signals).
     """
-    raw_markets = fetch_raw_polymarket_markets(limit=120, query=query)
+    clean_query = query.strip().lower()
+    raw_markets = fetch_raw_polymarket_markets(limit=250 if not clean_query else 120, query=query)
     if not raw_markets:
         return (
             "⚠️ <b>Polymarket feed is momentarily busy.</b> Please try <code>/poly</code> again in a few seconds.",
             [],
         )
-
-    clean_query = query.strip().lower()
     section_key = _resolve_section_key(clean_query)
     filtered_markets: list[dict] = []
 
@@ -823,14 +878,34 @@ def scan_polymarket_signals(
     # Sort by Confidence % descending, then by 24h Volume descending
     candidates.sort(key=lambda s: (s.confidence, s.volume_24h), reverse=True)
 
-    # Deduplicate by parent Polymarket Event page (slug) so all 5 picks are distinct events
+    # Deduplicate by topic family & event slug so all 5 picks are genuinely distinct, non-contradictory bets
     top_picks: list[PolymarketSignal] = []
     seen_events: set[str] = set()
     for sig in candidates:
         ev_key = sig.slug or re.sub(r"[^a-z0-9]", "", sig.question.lower())[:45]
-        if ev_key in seen_events:
+        q_low = sig.question.lower()
+        family_key = ev_key
+        if "ornn " in q_low:
+            family_key = "family:ornn_gpu"
+        elif any(c in q_low for c in ("bitcoin", "btc", "ethereum", "eth", "solana", "sol", "xrp", "doge")):
+            coin = (
+                "btc" if ("bitcoin" in q_low or "btc" in q_low)
+                else "eth" if ("ethereum" in q_low or "eth" in q_low)
+                else "sol" if ("solana" in q_low or "sol" in q_low)
+                else "xrp" if "xrp" in q_low
+                else "doge"
+            )
+            m_date = re.search(
+                r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}\b",
+                q_low,
+            )
+            if m_date and any(k in q_low for k in ("price of", "above", "below", "between", "up or down", "dip to")):
+                family_key = f"crypto_day:{coin}:{m_date.group(0)}"
+
+        if ev_key in seen_events or family_key in seen_events:
             continue
         seen_events.add(ev_key)
+        seen_events.add(family_key)
         top_picks.append(sig)
         if len(top_picks) >= limit:
             break

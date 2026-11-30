@@ -860,6 +860,31 @@ class TestPendingLimitOrders:
         assert "08:01" in txt
         assert "16:01" in txt
 
+    def test_sub_penny_memecoin_preserves_distinct_entry_tp1_sl_and_pnl(self):
+        user = "mog_precision_user"
+        set_trade_size(10.0, user_id=user)
+        set_leverage(25.0, user_id=user)
+        entry_p = 0.000000084
+        sl_p = 0.000000087
+        tp1_p = 0.000000078
+        ok, open_msg, pos = open_paper_trade(
+            "MOG_USD", "SELL", entry_p, sl_p, tp1_p, user_id=user
+        )
+        assert ok is True
+        assert pos is not None
+        assert pos["entry_price"] == entry_p
+        assert pos["tp1"] == tp1_p
+        assert pos["sl"] == sl_p
+        assert pos["tp1"] != pos["entry_price"]
+        assert "0.000000084000" in open_msg
+
+        ok_c, _, closed = close_paper_trade(pos["id"], exit_price=tp1_p, reason="TP1_HIT", user_id=user)
+        assert ok_c is True
+        assert closed is not None
+        assert closed["exit_price"] == tp1_p
+        assert closed["pnl_usd"] > 10.0
+
+
 
 
 

@@ -25,18 +25,36 @@ def _get_local_store_path() -> Path:
     return base_dir / "paper_store.json"
 
 
+def _round_price(val: float) -> float:
+    av = abs(val)
+    if av == 0:
+        return 0.0
+    if av >= 1000:
+        return round(val, 2)
+    if av >= 10:
+        return round(val, 4)
+    if av >= 0.01:
+        return round(val, 6)
+    if av >= 0.0001:
+        return round(val, 8)
+    return round(val, 12)
+
+
 def _fmt_price(val: float | None) -> str:
     if val is None:
         return "N/A"
-    if abs(val) >= 1000:
+    av = abs(val)
+    if av >= 1000:
         return f"{val:.2f}"
-    if abs(val) >= 10:
+    if av >= 10:
         return f"{val:.3f}"
-    if abs(val) >= 0.1:
+    if av >= 0.1:
         return f"{val:.5f}"
-    if abs(val) >= 0.0001:
+    if av >= 0.0001:
         return f"{val:.8f}"
-    return f"{val:.10f}"
+    if av >= 1e-6 or av == 0:
+        return f"{val:.10f}"
+    return f"{val:.12f}"
 
 
 @dataclass
@@ -551,10 +569,14 @@ def open_paper_trade(
                 None,
             )
 
+    rounded_entry = _round_price(entry_price)
+    rounded_tp1 = _round_price(tp1)
+    rounded_sl = _round_price(sl)
+
     trade_size = size_usd or ustate.settings.trade_size_usd
     trade_lev = leverage or ustate.settings.leverage
     notional_size = trade_size * trade_lev
-    units = notional_size / entry_price
+    units = notional_size / rounded_entry
     display_sym = DISPLAY_NAMES.get(symbol, symbol.replace("_", "/"))
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
@@ -581,11 +603,11 @@ def open_paper_trade(
         symbol=symbol,
         display_symbol=display_sym,
         action=clean_action,
-        entry_price=round(entry_price, 8),
+        entry_price=rounded_entry,
         entry_time=time_str,
         entry_ts=now_ts,
-        tp1=round(tp1, 8),
-        sl=round(sl, 8),
+        tp1=rounded_tp1,
+        sl=rounded_sl,
         size_usd=round(trade_size, 2),
         units=units,
         leverage=trade_lev,
@@ -706,11 +728,13 @@ def close_paper_trade(
 
     duration = max(1.0, exit_ts - position.entry_ts)
 
-    # Calculate PnL with leverage
+    rounded_exit = _round_price(exit_price)
+
+    # Calculate PnL with leverage using exact stored precision
     if position.action == "BUY":
-        pnl_usd = position.units * (exit_price - position.entry_price)
+        pnl_usd = position.units * (rounded_exit - position.entry_price)
     else:  # SELL
-        pnl_usd = position.units * (position.entry_price - exit_price)
+        pnl_usd = position.units * (position.entry_price - rounded_exit)
 
     pnl_pct = (pnl_usd / position.size_usd) * 100.0 if position.size_usd > 0 else 0.0
 
@@ -727,7 +751,7 @@ def close_paper_trade(
         display_symbol=position.display_symbol,
         action=position.action,
         entry_price=position.entry_price,
-        exit_price=round(exit_price, 8),
+        exit_price=rounded_exit,
         entry_time=position.entry_time,
         exit_time=exit_time_str,
         exit_ts=exit_ts,

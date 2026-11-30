@@ -318,3 +318,45 @@ class TestThreeTierAccessControlAndMenus:
         assert ok_c is True
         assert "Signal Confidence:" in close_msg
         assert "84%" in close_msg
+
+    def test_blocks_dead_submarkets_and_deduplicates_ornn_and_crypto_brackets(self):
+        # 1. Dead NBA player prop with $6 24h volume (or None 24h volume + huge lifetime vol) must be rejected
+        dead_prop = {
+            "id": "990001",
+            "question": "Keyonte George: Points O/U 19.5",
+            "category": "Sports",
+            "outcomes": '["Yes", "No"]',
+            "outcomePrices": '["0.58", "0.42"]',
+            "volume24hr": 6.0,
+            "volumeNum": 50000.0,
+            "liquidityNum": 5000.0,
+            "bestBid": 0.57,
+            "bestAsk": 0.59,
+            "active": True,
+            "closed": False,
+            "acceptingOrders": True,
+            "slug": "nba-prop-dead",
+        }
+        assert evaluate_polymarket_market(dead_prop, check_crypto_live=False) is None
+
+        dead_none_24h = dict(dead_prop, id="990002", volume24hr=None)
+        assert evaluate_polymarket_market(dead_none_24h, check_crypto_live=False) is None
+
+        # 2. Range bracket "between $60,000 and $62,000" must NOT get bullish bias when BTC is near edge
+        from bot.polymarket_engine import _get_crypto_spot_bias, _CRYPTO_SPOT_CACHE
+        _CRYPTO_SPOT_CACHE["BTC_USD"] = (10**12, ("bearish", 61662.0, 48.0, 1.4))
+        side_rng, _ = _get_crypto_spot_bias("Will the price of Bitcoin be between $60,000 and $62,000 on November 27?")
+        assert side_rng is None
+
+        # 3. Topic family deduplication collapses duplicate Ornn contracts & same-day BTC brackets
+        ornn1 = dict(SAMPLE_MARKET_RAW, id="991001", question="Will the average Ornn B200 rental price in Dec be above $3?", slug="ornn-b200-dec", outcomePrices='["0.65", "0.35"]')
+        ornn2 = dict(SAMPLE_MARKET_RAW, id="991002", question="Will the average Ornn H200 rental price in Jan be above $2?", slug="ornn-h200-jan", outcomePrices='["0.64", "0.36"]', volume24hr=120000.0)
+        btc1 = dict(SAMPLE_MARKET_RAW, id="991003", question="Will the price of Bitcoin be between $60,000 and $62,000 on November 27?", slug="btc-60-62-nov27", outcomePrices='["0.55", "0.45"]', volume24hr=160000.0)
+        btc2 = dict(SAMPLE_MARKET_RAW, id="991004", question="Will the price of Bitcoin be above $62,000 on November 27?", slug="btc-above-62-nov27", outcomePrices='["0.56", "0.44"]', volume24hr=150000.0)
+
+        with patch("bot.polymarket_engine.fetch_raw_polymarket_markets", return_value=[ornn1, ornn2, btc1, btc2]):
+            msg, picks = scan_polymarket_signals(limit=5, min_confidence=65, user_id=777009)
+        assert len(picks) == 2
+        assert "Market Odds" in msg
+        assert "(Setup Score)" in msg
+
