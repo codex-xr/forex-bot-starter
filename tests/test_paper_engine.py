@@ -18,6 +18,7 @@ from bot.paper_engine import (
     check_open_trades,
     get_status_report,
     get_daily_summary_report,
+    get_weekly_summary_report,
     get_trade_history_report,
     close_all_open_trades,
     reset_trade_history,
@@ -883,6 +884,68 @@ class TestPendingLimitOrders:
         assert closed is not None
         assert closed["exit_price"] == tp1_p
         assert closed["pnl_usd"] > 10.0
+
+    def test_weekly_summary_report_and_telegram_commands(self):
+        from bot.access_control import ADMIN_CHAT_ID
+        from bot.telegram_commands import get_crypto_menu_keyboard, handle_message
+
+        user = "weekly_crypto_user"
+        store = _load_paper_store()
+        ustate = store.get_user_state(user)
+        ustate.history = [
+            PaperTradeHistory(
+                id="w_old", symbol="XRP_USD", display_symbol="XRP", action="BUY",
+                entry_price=0.5, exit_price=0.9, entry_time="2026-11-27 10:00 UTC",
+                exit_time="2026-11-27 14:00 UTC", exit_ts=1795788000.0,
+                exit_reason="TP1_HIT", pnl_usd=999.0, pnl_pct=80.0, size_usd=100.0,
+                duration_seconds=14400, date_str="2026-11-27", user_id=user, confidence=85,
+            ),
+            PaperTradeHistory(
+                id="w_d7", symbol="BTC_USD", display_symbol="BTC", action="BUY",
+                entry_price=90000.0, exit_price=92000.0, entry_time="2026-11-28 08:00 UTC",
+                exit_time="2026-11-28 11:00 UTC", exit_ts=1795863600.0,
+                exit_reason="TP1_HIT", pnl_usd=100.0, pnl_pct=20.0, size_usd=100.0,
+                duration_seconds=10800, date_str="2026-11-28", user_id=user, confidence=88,
+            ),
+            PaperTradeHistory(
+                id="w_d3", symbol="ETH_USD", display_symbol="ETH", action="SELL",
+                entry_price=3000.0, exit_price=3060.0, entry_time="2026-12-01 09:00 UTC",
+                exit_time="2026-12-01 10:00 UTC", exit_ts=1796119200.0,
+                exit_reason="SL_HIT", pnl_usd=-20.0, pnl_pct=-10.0, size_usd=100.0,
+                duration_seconds=3600, date_str="2026-12-01", user_id=user, confidence=81,
+            ),
+            PaperTradeHistory(
+                id="w_today", symbol="SOL_USD", display_symbol="SOL", action="BUY",
+                entry_price=200.0, exit_price=210.0, entry_time="2026-12-04 07:00 UTC",
+                exit_time="2026-12-04 09:00 UTC", exit_ts=1796374800.0,
+                exit_reason="TP1_HIT", pnl_usd=50.0, pnl_pct=25.0, size_usd=100.0,
+                duration_seconds=7200, date_str="2026-12-04", user_id=user, confidence=90,
+            ),
+        ]
+        _save_paper_store(store)
+
+        report = get_weekly_summary_report(days=7, target_date="2026-12-04", user_id=user)
+        assert "7-DAY PERFORMANCE SUMMARY" in report
+        assert "2026-11-28 → 2026-12-04 (UTC)" in report
+        assert "+$130.00" in report
+        assert "999" not in report
+        assert "Day-by-Day PnL (Last 7 Days):" in report
+        assert "BTC" in report
+        assert "SOL" in report
+        assert "ETH" in report
+
+        # Crypto menu includes 7-day button
+        kb_flat = [btn["callback_data"] for row in get_crypto_menu_keyboard()["inline_keyboard"] for btn in row]
+        assert "/weekly" in kb_flat
+
+        # Admin /weekly and /summary 7d handlers dispatch weekly report
+        with patch("bot.paper_engine.check_open_trades"), \
+             patch("bot.telegram_commands.send_telegram_message") as mock_send:
+            handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/weekly"})
+            assert "7-DAY PERFORMANCE SUMMARY" in mock_send.call_args[0][0]
+            mock_send.reset_mock()
+            handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/summary 7d"})
+            assert "7-DAY PERFORMANCE SUMMARY" in mock_send.call_args[0][0]
 
 
 

@@ -1173,149 +1173,270 @@ def _resolve_live_price_for_pos(pos: PaperPosition) -> float:
     return curr_price
 
 
-def get_daily_summary_report(target_date: str | None = None, user_id: str | int | None = None) -> str:
-    """
-    Builds the end-of-day summary report aggregating closed and ongoing trades for the day:
-    - Full Day's Realized PnL ($ and %) & Floating PnL
-    - Win Rate & Trade Count
-    - Every Trade Taken Today (Time Taken, Result, and PnL)
-    - Ongoing Trades Still Running (Time Taken and PnL So Far)
-    - Best & Worst Performing Pairs
-    """
+def _resolve_period_dates(days: int = 1, target_date: str | None = None) -> tuple[list[datetime.date], str, str]:
+    """Resolve inclusive UTC date list [start .. end] for 1-day or multi-day summaries."""
+    span = max(1, int(days))
+    end_dt = datetime.datetime.now(datetime.timezone.utc).date()
+    if target_date:
+        try:
+            end_dt = datetime.date.fromisoformat(str(target_date).strip())
+        except ValueError:
+            pass
+    dates = [end_dt - datetime.timedelta(days=offset) for offset in range(span - 1, -1, -1)]
+    return dates, dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d")
+
+
+def _get_crypto_trade_date(trade: PaperTradeHistory) -> str:
+    """Return the effective YYYY-MM-DD UTC date string for a closed crypto paper trade."""
+    if trade.date_str:
+        return str(trade.date_str).strip()[:10]
+    if trade.exit_time:
+        return str(trade.exit_time).strip()[:10]
+    if trade.entry_time:
+        return str(trade.entry_time).strip()[:10]
+    return ""
+
+
+def _fmt_signed_usd(value: float) -> str:
+    """Format signed USD amounts cleanly as +$12.34 or -$12.34."""
+    return f"{'+' if value >= 0 else '-'}${abs(value):,.2f}"
+
+
+def _format_crypto_day_breakdown(
+    period_trades: list[PaperTradeHistory],
+    dates: list[datetime.date],
+    today_str: str,
+) -> list[str]:
+    """Render compact day-by-day realized PnL rows for multi-day reports."""
+    by_day: dict[str, list[PaperTradeHistory]] = {}
+    for trade in period_trades:
+        d_key = _get_crypto_trade_date(trade)
+        by_day.setdefault(d_key, []).append(trade)
+
+    lines = [f"📆 <b>Day-by-Day PnL (Last {len(dates)} Days):</b>"]
+    for d_obj in reversed(dates):
+        d_key = d_obj.strftime("%Y-%m-%d")
+        d_label = d_obj.strftime("%b %d (%a)")
+        if d_key == today_str:
+            d_label += " · Today"
+        d_trades = by_day.get(d_key, [])
+        if not d_trades:
+            lines.append(f"   • <code>{d_label}</code>: ⚪ <i>No closed trades</i>")
+            continue
+        d_pnl = sum(t.pnl_usd for t in d_trades)
+        d_wins = sum(1 for t in d_trades if t.pnl_usd > 0)
+        d_losses = len(d_trades) - d_wins
+        d_icon = "🟢" if d_pnl >= 0 else "🔴"
+        lines.append(
+            f"   • <code>{d_label}</code>: {d_icon} <b>{_fmt_signed_usd(d_pnl)}</b> "
+            f"(<code>{d_wins}W-{d_losses}L</code>)"
+        )
+    lines.append("")
+    return lines
+
+
+def _format_crypto_closed_lines(
+    trades: list[PaperTradeHistory],
+    header_label: str,
+    time_ref_date: str,
+    max_items: int | None = None,
+) -> list[str]:
+    """Format closed crypto trades for daily or weekly summaries."""
+    if not trades:
+        return []
+    display_trades = trades if max_items is None or len(trades) <= max_items else list(reversed(trades[-max_items:]))
+    if max_items is not None and len(trades) > max_items:
+        header = f"📋 <b>{header_label} (Latest {max_items} of {len(trades)}):</b>"
+    else:
+        header = f"📋 <b>{header_label} ({len(trades)}):</b>"
+
+    lines = [header]
+    for idx, t in enumerate(display_trades, 1):
+        t_taken = _fmt_time_taken(t.entry_time, time_ref_date)
+        lev_tag = f" {t.leverage:g}x" if getattr(t, "leverage", 1.0) > 1.0 else ""
+        t_conf = getattr(t, "confidence", None)
+        conf_tag = f" | 🎯 Conf: <code>{t_conf}%</code>" if t_conf is not None else ""
+        t_sign = "+" if t.pnl_usd >= 0 else ""
+        if t.pnl_usd > 0:
+            res_badge = f"✅ WIN ({t.exit_reason})"
+            p_icon = "🟢"
+        else:
+            res_badge = f"🛑 LOSS ({t.exit_reason})"
+            p_icon = "🔴"
+        lines.append(
+            f"   <b>{idx}. {t.display_symbol}</b> ({t.action}{lev_tag}) — <b>{res_badge}</b>\n"
+            f"      ⏰ Taken: <code>{t_taken}</code>{conf_tag} | <code>{_fmt_price(t.entry_price)} → {_fmt_price(t.exit_price)}</code>\n"
+            f"      💵 Result: {p_icon} <b>{_fmt_signed_usd(t.pnl_usd)} ({t_sign}{t.pnl_pct:.2f}%)</b>"
+        )
+    lines.append("")
+    return lines
+
+
+def _format_crypto_ongoing_lines(open_positions: list[PaperPosition], time_ref_date: str) -> list[str]:
+    """Format currently open or pending paper trades with live floating PnL."""
+    if not open_positions:
+        return []
+    lines = [f"⏳ <b>Ongoing Trades Still On ({len(open_positions)}):</b>"]
+    total_floating_usd = 0.0
+    for idx, pos in enumerate(open_positions, 1):
+        t_taken = _fmt_time_taken(pos.entry_time, time_ref_date)
+        lev_tag = f" {pos.leverage:g}x" if getattr(pos, "leverage", 1.0) > 1.0 else ""
+        pos_conf = getattr(pos, "confidence", None)
+        conf_tag = f" | 🎯 Conf: <code>{pos_conf}%</code>" if pos_conf is not None else ""
+        curr_price = _resolve_live_price_for_pos(pos)
+        if getattr(pos, "status", "OPEN") == "PENDING_LIMIT":
+            lines.append(
+                f"   <b>{idx}. {pos.display_symbol}</b> ({pos.action}{lev_tag}) — ⏳ <b>PENDING LIMIT</b>\n"
+                f"      ⏰ Taken: <code>{t_taken}</code>{conf_tag} | Limit: <code>{_fmt_price(pos.entry_price)}</code> (Now: <code>{_fmt_price(curr_price)}</code>)\n"
+                f"      📊 PnL So Far: <code>$0.00 (Waiting for fill)</code>"
+            )
+            continue
+        if pos.action == "BUY":
+            fl_usd = pos.units * (curr_price - pos.entry_price)
+        else:
+            fl_usd = pos.units * (pos.entry_price - curr_price)
+        fl_pct = (fl_usd / pos.size_usd) * 100.0 if pos.size_usd > 0 else 0.0
+        total_floating_usd += fl_usd
+        fl_sign = "+" if fl_usd >= 0 else ""
+        fl_icon = "🟢" if fl_usd >= 0 else "🔴"
+        lines.append(
+            f"   <b>{idx}. {pos.display_symbol}</b> ({pos.action}{lev_tag}) — ⚡ <b>ONGOING</b>\n"
+            f"      ⏰ Taken: <code>{t_taken}</code>{conf_tag} | <code>{_fmt_price(pos.entry_price)} → {_fmt_price(curr_price)}</code>\n"
+            f"      📊 PnL So Far: {fl_icon} <b>{_fmt_signed_usd(fl_usd)} ({fl_sign}{fl_pct:.2f}%)</b>"
+        )
+    tot_fl_icon = "🟢" if total_floating_usd >= 0 else "🔴"
+    lines.append(f"   📈 <b>Total Ongoing PnL So Far:</b> {tot_fl_icon} <b>{_fmt_signed_usd(total_floating_usd)}</b>")
+    lines.append("")
+    return lines
+
+
+def _format_crypto_pair_rankings(period_trades: list[PaperTradeHistory], period_noun: str) -> list[str]:
+    """Group closed trades by symbol to show top winners and underperformers."""
+    if not period_trades:
+        return []
+    pair_pnl: dict[str, float] = {}
+    for t in period_trades:
+        pair_pnl[t.display_symbol] = pair_pnl.get(t.display_symbol, 0.0) + t.pnl_usd
+
+    sorted_pairs = sorted(pair_pnl.items(), key=lambda x: x[1], reverse=True)
+    best_pairs = [p for p in sorted_pairs if p[1] > 0]
+    worst_pairs = [p for p in sorted_pairs if p[1] <= 0]
+
+    lines = ["🌟 <b>Top Performing Pairs:</b>"]
+    if best_pairs:
+        for sym, pnl in best_pairs[:3]:
+            lines.append(f"   • <b>{sym}</b>: 🟢 <b>+${pnl:,.2f}</b>")
+    else:
+        lines.append(f"   • <i>None with positive PnL {period_noun}</i>")
+
+    lines.append("")
+    lines.append("⚠️ <b>Underperforming Pairs:</b>")
+    if worst_pairs:
+        for sym, pnl in worst_pairs[-3:]:
+            lines.append(f"   • <b>{sym}</b>: 🔴 <b>-${abs(pnl):,.2f}</b>")
+    else:
+        lines.append(f"   • <i>None with negative PnL {period_noun} (100% Green!)</i>")
+
+    lines.append("")
+    return lines
+
+
+def _build_period_summary_report(
+    days: int = 1,
+    target_date: str | None = None,
+    user_id: str | int | None = None,
+) -> str:
+    """Build a 1-day or multi-day crypto paper performance report sharing one formatting pipeline."""
     check_open_trades(user_id=user_id)
     store = _load_paper_store()
     ustate = store.get_user_state(user_id)
 
-    today_str = target_date or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    dates, start_str, end_str = _resolve_period_dates(days=days, target_date=target_date)
+    today_utc_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    is_daily = len(dates) == 1
 
-    # Filter trades closed or taken today for this user
-    day_trades = [
-        h for h in ustate.history
-        if h.date_str == today_str or (h.entry_time and h.entry_time.startswith(today_str))
-    ]
+    if is_daily:
+        period_trades = [
+            h for h in ustate.history
+            if h.date_str == end_str or (h.entry_time and h.entry_time.startswith(end_str))
+        ]
+        lines = [
+            "📅 <b>END-OF-DAY PERFORMANCE SUMMARY</b>",
+            f"<i>Date: {end_str} (UTC)</i>",
+            "━━━━━━━━━━━━━━━━━━━━",
+        ]
+        empty_msg = "ℹ️ <i>No trades were taken or closed on this day yet.</i>"
+        pnl_label = "Daily Realized PnL:"
+        total_label = "Total Trades Today:"
+        closed_header = "Closed Trades Today"
+        time_ref_date = end_str
+        max_closed = None
+        period_noun = "today"
+    else:
+        date_set = {d.strftime("%Y-%m-%d") for d in dates}
+        period_trades = [h for h in ustate.history if _get_crypto_trade_date(h) in date_set]
+        lines = [
+            f"🗓️ <b>{len(dates)}-DAY PERFORMANCE SUMMARY</b>",
+            f"<i>Period: {start_str} → {end_str} (UTC)</i>",
+            "━━━━━━━━━━━━━━━━━━━━",
+        ]
+        empty_msg = f"ℹ️ <i>No trades were taken or closed in the past {len(dates)} days yet.</i>"
+        pnl_label = f"{len(dates)}-Day Realized PnL:"
+        total_label = f"Total Trades ({len(dates)}d):"
+        closed_header = f"Closed Trades ({len(dates)}d)"
+        time_ref_date = ""
+        max_closed = 12
+        period_noun = f"in the last {len(dates)} days"
+
     open_positions = list(ustate.positions.values())
 
-    lines = [
-        f"📅 <b>END-OF-DAY PERFORMANCE SUMMARY</b>",
-        f"<i>Date: {today_str} (UTC)</i>",
-        "━━━━━━━━━━━━━━━━━━━━",
-    ]
-
-    if not day_trades and not open_positions:
-        lines.append("ℹ️ <i>No trades were taken or closed on this day yet.</i>")
+    if not period_trades and not open_positions:
+        lines.append(empty_msg)
         lines.append("")
         lines.append(f"💼 <b>Current Virtual Balance:</b> <code>${ustate.settings.virtual_balance:,.2f}</code>")
-        lines.append(f"⚡ <b>Active Positions Running:</b> <code>0</code>")
+        lines.append("⚡ <b>Active Positions Running:</b> <code>0</code>")
         return "\n".join(lines)
 
-    total_closed = len(day_trades)
-    wins = [t for t in day_trades if t.pnl_usd > 0]
-    losses = [t for t in day_trades if t.pnl_usd <= 0]
+    total_closed = len(period_trades)
+    wins = [t for t in period_trades if t.pnl_usd > 0]
+    losses = [t for t in period_trades if t.pnl_usd <= 0]
     win_rate = (len(wins) / total_closed) * 100.0 if total_closed > 0 else 0.0
 
-    day_pnl_usd = sum(t.pnl_usd for t in day_trades)
-    pnl_sign = "+" if day_pnl_usd >= 0 else ""
-    pnl_icon = "🟢" if day_pnl_usd >= 0 else "🔴"
+    period_pnl_usd = sum(t.pnl_usd for t in period_trades)
+    pnl_icon = "🟢" if period_pnl_usd >= 0 else "🔴"
 
-    lines.append(f"💰 <b>Daily Realized PnL:</b> {pnl_icon} <b>{pnl_sign}${day_pnl_usd:,.2f}</b>")
+    lines.append(f"💰 <b>{pnl_label}</b> {pnl_icon} <b>{_fmt_signed_usd(period_pnl_usd)}</b>")
     lines.append(f"💼 <b>Current Balance:</b> <code>${ustate.settings.virtual_balance:,.2f}</code>")
     lines.append(f"🎯 <b>Win Rate:</b> <code>{win_rate:.1f}%</code> (<b>{len(wins)}</b> Wins / <b>{len(losses)}</b> Losses)")
-    lines.append(f"📊 <b>Total Trades Today:</b> <code>{total_closed + len(open_positions)}</code> (<code>{total_closed}</code> Closed | <code>{len(open_positions)}</code> Ongoing)")
+    lines.append(f"📊 <b>{total_label}</b> <code>{total_closed + len(open_positions)}</code> (<code>{total_closed}</code> Closed | <code>{len(open_positions)}</code> Ongoing)")
     lines.append("")
 
-    # 1. List all closed trades taken today with Time Taken + Result + PnL + Confidence
-    if day_trades:
-        lines.append(f"📋 <b>Closed Trades Today ({total_closed}):</b>")
-        for idx, t in enumerate(day_trades, 1):
-            t_taken = _fmt_time_taken(t.entry_time, today_str)
-            lev_tag = f" {t.leverage:g}x" if getattr(t, "leverage", 1.0) > 1.0 else ""
-            t_conf = getattr(t, "confidence", None)
-            conf_tag = f" | 🎯 Conf: <code>{t_conf}%</code>" if t_conf is not None else ""
-            t_sign = "+" if t.pnl_usd >= 0 else ""
-            if t.pnl_usd > 0:
-                res_badge = f"✅ WIN ({t.exit_reason})"
-                p_icon = "🟢"
-            else:
-                res_badge = f"🛑 LOSS ({t.exit_reason})"
-                p_icon = "🔴"
-            lines.append(
-                f"   <b>{idx}. {t.display_symbol}</b> ({t.action}{lev_tag}) — <b>{res_badge}</b>\n"
-                f"      ⏰ Taken: <code>{t_taken}</code>{conf_tag} | <code>{_fmt_price(t.entry_price)} → {_fmt_price(t.exit_price)}</code>\n"
-                f"      💵 Result: {p_icon} <b>{t_sign}${t.pnl_usd:,.2f} ({t_sign}{t.pnl_pct:.2f}%)</b>"
-            )
-        lines.append("")
+    if not is_daily:
+        lines.extend(_format_crypto_day_breakdown(period_trades, dates, today_utc_str))
 
-    # 2. List all ongoing trades still running with Time Taken + PnL So Far + Confidence
-    if open_positions:
-        lines.append(f"⏳ <b>Ongoing Trades Still On ({len(open_positions)}):</b>")
-        total_floating_usd = 0.0
-        for idx, pos in enumerate(open_positions, 1):
-            t_taken = _fmt_time_taken(pos.entry_time, today_str)
-            lev_tag = f" {pos.leverage:g}x" if getattr(pos, "leverage", 1.0) > 1.0 else ""
-            pos_conf = getattr(pos, "confidence", None)
-            conf_tag = f" | 🎯 Conf: <code>{pos_conf}%</code>" if pos_conf is not None else ""
-            curr_price = _resolve_live_price_for_pos(pos)
-            if getattr(pos, "status", "OPEN") == "PENDING_LIMIT":
-                lines.append(
-                    f"   <b>{idx}. {pos.display_symbol}</b> ({pos.action}{lev_tag}) — ⏳ <b>PENDING LIMIT</b>\n"
-                    f"      ⏰ Taken: <code>{t_taken}</code>{conf_tag} | Limit: <code>{_fmt_price(pos.entry_price)}</code> (Now: <code>{_fmt_price(curr_price)}</code>)\n"
-                    f"      📊 PnL So Far: <code>$0.00 (Waiting for fill)</code>"
-                )
-            else:
-                if pos.action == "BUY":
-                    fl_usd = pos.units * (curr_price - pos.entry_price)
-                else:
-                    fl_usd = pos.units * (pos.entry_price - curr_price)
-                fl_pct = (fl_usd / pos.size_usd) * 100.0 if pos.size_usd > 0 else 0.0
-                total_floating_usd += fl_usd
-                fl_sign = "+" if fl_usd >= 0 else ""
-                fl_icon = "🟢" if fl_usd >= 0 else "🔴"
-                lines.append(
-                    f"   <b>{idx}. {pos.display_symbol}</b> ({pos.action}{lev_tag}) — ⚡ <b>ONGOING</b>\n"
-                    f"      ⏰ Taken: <code>{t_taken}</code>{conf_tag} | <code>{_fmt_price(pos.entry_price)} → {_fmt_price(curr_price)}</code>\n"
-                    f"      📊 PnL So Far: {fl_icon} <b>{fl_sign}${fl_usd:,.2f} ({fl_sign}{fl_pct:.2f}%)</b>"
-                )
-        tot_fl_sign = "+" if total_floating_usd >= 0 else ""
-        tot_fl_icon = "🟢" if total_floating_usd >= 0 else "🔴"
-        lines.append(f"   📈 <b>Total Ongoing PnL So Far:</b> {tot_fl_icon} <b>{tot_fl_sign}${total_floating_usd:,.2f}</b>")
-        lines.append("")
-
-    if day_trades:
-        # Group PnL by symbol/pair to find best and worst pairs
-        pair_pnl: dict[str, float] = {}
-        for t in day_trades:
-            sym = t.display_symbol
-            pair_pnl[sym] = pair_pnl.get(sym, 0.0) + t.pnl_usd
-
-        sorted_pairs = sorted(pair_pnl.items(), key=lambda x: x[1], reverse=True)
-        best_pairs = [p for p in sorted_pairs if p[1] > 0]
-        worst_pairs = [p for p in sorted_pairs if p[1] <= 0]
-
-        # Best performing pairs
-        lines.append("🌟 <b>Top Performing Pairs:</b>")
-        if best_pairs:
-            for sym, pnl in best_pairs[:3]:
-                lines.append(f"   • <b>{sym}</b>: 🟢 <b>+${pnl:,.2f}</b>")
-        else:
-            lines.append("   • <i>None with positive PnL today</i>")
-
-        lines.append("")
-
-        # Worst performing pairs
-        lines.append("⚠️ <b>Underperforming Pairs:</b>")
-        if worst_pairs:
-            for sym, pnl in worst_pairs[-3:]:
-                lines.append(f"   • <b>{sym}</b>: 🔴 <b>-${abs(pnl):,.2f}</b>")
-        else:
-            lines.append("   • <i>None with negative PnL today (100% Green!)</i>")
-
-        lines.append("")
+    lines.extend(_format_crypto_closed_lines(period_trades, closed_header, time_ref_date, max_items=max_closed))
+    lines.extend(_format_crypto_ongoing_lines(open_positions, time_ref_date))
+    lines.extend(_format_crypto_pair_rankings(period_trades, period_noun))
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append(f"⚡ <b>Positions Still Running:</b> <code>{len(open_positions)}</code>")
     lines.append("<i>Send <code>/status</code> to inspect active positions.</i>")
 
     return "\n".join(lines)
+
+
+def get_daily_summary_report(target_date: str | None = None, user_id: str | int | None = None) -> str:
+    """Build the 24-hour end-of-day crypto paper summary report for the specified user."""
+    return _build_period_summary_report(days=1, target_date=target_date, user_id=user_id)
+
+
+def get_weekly_summary_report(
+    days: int = 7,
+    target_date: str | None = None,
+    user_id: str | int | None = None,
+) -> str:
+    """Build the rolling 7-day crypto paper performance report with day-by-day PnL breakdown."""
+    return _build_period_summary_report(days=days, target_date=target_date, user_id=user_id)
 
 
 def get_trade_history_report(limit: int = 10, user_id: str | int | None = None) -> str:

@@ -35,6 +35,7 @@ from bot.paper_engine import (
     check_open_trades,
     get_status_report,
     get_daily_summary_report,
+    get_weekly_summary_report,
     get_trade_history_report,
     set_virtual_balance,
     set_trade_size,
@@ -60,6 +61,7 @@ from bot.poly_paper_engine import (
     get_poly_status_report,
     get_poly_wallet_report,
     get_poly_daily_summary_report,
+    get_poly_weekly_summary_report,
 )
 from bot.session_bot import build_session_scan, ALL_WATCHLIST
 from bot.signal_engine import analyze_setup, compute_trade_levels
@@ -121,10 +123,13 @@ def get_crypto_menu_keyboard(is_admin_user: bool = False) -> dict:
         # 2. Paper Trading Monitor
         [
             {"text": "📊 Live Positions (/status)", "callback_data": "/status"},
-            {"text": "📅 Daily PnL (/summary)", "callback_data": "/summary"},
+            {"text": "📜 Trade History (/history)", "callback_data": "/history"},
         ],
         [
-            {"text": "📜 Trade History (/history)", "callback_data": "/history"},
+            {"text": "📅 Daily PnL (/summary)", "callback_data": "/summary"},
+            {"text": "🗓️ 7-Day PnL (/weekly)", "callback_data": "/weekly"},
+        ],
+        [
             {"text": "❌ Close All Trades (/closeall)", "callback_data": "/closeall"},
         ],
         # 3. Position Sizing & Leverage
@@ -170,18 +175,21 @@ def get_poly_menu_keyboard(is_admin_user: bool = False) -> dict:
         ],
         [
             {"text": "📊 Active Bets (/pstatus)", "callback_data": "/pstatus"},
-            {"text": "📈 Daily Summary (/psummary)", "callback_data": "/psummary"},
-        ],
-        [
             {"text": "💼 Prediction Wallet (/pwallet)", "callback_data": "/pwallet"},
-            {"text": "💵 Set Bet Amount (/polybet)", "callback_data": "/polybet"},
         ],
         [
-            {"text": "⏰ Scan Times (/time)", "callback_data": "/time"},
+            {"text": "📈 Daily Summary (/psummary)", "callback_data": "/psummary"},
+            {"text": "🗓️ 7-Day PnL (/pweekly)", "callback_data": "/pweekly"},
+        ],
+        [
+            {"text": "💵 Set Bet Amount (/polybet)", "callback_data": "/polybet"},
             {"text": "❌ Cash Out All (/pclose all)", "callback_data": "/pclose all"},
         ],
         [
+            {"text": "⏰ Scan Times (/time)", "callback_data": "/time"},
             {"text": "🔄 Reset Wallet (/preset)", "callback_data": "/preset"},
+        ],
+        [
             {"text": "🔙 Back to Main Menu (/menu)", "callback_data": "/menu"},
         ],
     ]
@@ -260,6 +268,7 @@ Tap any button below or type a command:
 💼 <b>Crypto Paper Trading (24/7 TP1/SL Watched):</b>
 • <code>/status</code> — Active open trades, live prices & floating PnL
 • <code>/summary</code> — End-of-day performance & daily PnL
+• <code>/weekly</code> — Past 7 days performance & day-by-day PnL (or <code>/summary 7d</code>)
 • <code>/setbalance &lt;amt&gt;</code> — Set virtual account capital
 • <code>/setsize &lt;amt&gt;</code> — Set entry margin size per trade
 • <code>/setleverage &lt;multiplier&gt;</code> — Set trade leverage (e.g. <code>25x</code>)
@@ -280,6 +289,7 @@ Tap any button below or use the simple commands:
 • <code>/penter &lt;number&gt;</code> — Enter a prediction from your scan (e.g. <code>/penter 1</code>) or tap the <b>Enter Bet</b> button under any signal
 • <code>/pstatus</code> — View active predictions, live odds & floating profit/loss
 • <code>/psummary</code> — End-of-day prediction summary & daily profit/loss
+• <code>/pweekly</code> — Past 7 days prediction summary & day-by-day profit/loss (or <code>/psummary 7d</code>)
 • <code>/pclose &lt;number&gt;</code> — Cash out a prediction early (or <code>/pclose all</code>)
 • <code>/pwallet</code> — View your separate Polymarket balance, bet size & win rate (or <code>/pwallet reset 100</code>)
 • <code>/time</code> — View recommended daily scan times"""
@@ -631,6 +641,59 @@ def handle_callback_query(callback_query: dict) -> None:
     handle_message(synthetic_msg)
 
 
+_WEEKLY_COMMANDS = {
+    "/weekly", "/7d", "/7dsummary", "/week", "/weeksummary",
+    "/pweekly", "/p7d", "/polyweekly", "/p7dsummary", "/pweek",
+}
+_WEEKLY_SUBCMDS = {"7d", "7", "week", "weekly", "7days", "7day"}
+
+
+def _parse_summary_args(command: str, subcmd: str) -> tuple[bool, str | None]:
+    """Resolve whether daily or 7-day summary was requested plus optional YYYY-MM-DD end date."""
+    sub_clean = (subcmd or "").strip()
+    is_weekly = (command in _WEEKLY_COMMANDS) or (sub_clean.lower() in _WEEKLY_SUBCMDS)
+    target_date = None if (not sub_clean or sub_clean.lower() in _WEEKLY_SUBCMDS) else sub_clean
+    return is_weekly, target_date
+
+
+def _send_crypto_summary(chat_id: int | str, is_weekly: bool, target_date: str | None = None) -> None:
+    """Render and send either the daily or 7-day crypto paper performance report."""
+    if is_weekly:
+        summary_text = get_weekly_summary_report(days=7, target_date=target_date, user_id=chat_id)
+        reply_markup = {"inline_keyboard": [
+            [
+                {"text": "🔄 Refresh 7-Day", "callback_data": "/weekly"},
+                {"text": "📅 Today (/summary)", "callback_data": "/summary"},
+            ],
+            [
+                {"text": "📊 Live Positions (/status)", "callback_data": "/status"},
+                {"text": "📈 Crypto Menu", "callback_data": "menu_crypto"},
+            ],
+        ]}
+    else:
+        summary_text = get_daily_summary_report(target_date, user_id=chat_id)
+        reply_markup = {"inline_keyboard": [
+            [
+                {"text": "🔄 Refresh Daily", "callback_data": "/summary"},
+                {"text": "🗓️ 7-Day PnL (/weekly)", "callback_data": "/weekly"},
+            ],
+            [
+                {"text": "📊 Live Positions (/status)", "callback_data": "/status"},
+                {"text": "📈 Crypto Menu", "callback_data": "menu_crypto"},
+            ],
+        ]}
+    send_telegram_message(summary_text, chat_id=chat_id, reply_markup=reply_markup)
+
+
+def _send_poly_summary(chat_id: int | str, is_weekly: bool, target_date: str | None = None) -> None:
+    """Render and send either the daily or 7-day Polymarket prediction summary report."""
+    if is_weekly:
+        sum_text, sum_kb = get_poly_weekly_summary_report(days=7, target_date=target_date, user_id=chat_id)
+    else:
+        sum_text, sum_kb = get_poly_daily_summary_report(target_date=target_date, user_id=chat_id)
+    send_telegram_message(sum_text, chat_id=chat_id, reply_markup=sum_kb)
+
+
 def handle_message(message: dict) -> None:
     chat_id = message.get("chat", {}).get("id")
     user_info = message.get("from", {})
@@ -895,6 +958,7 @@ def handle_message(message: dict) -> None:
             "/penter", "/polyenter",
             "/pstatus", "/polystatus", "/pbets",
             "/psummary", "/polysummary", "/pdaily", "/ppnl",
+            "/pweekly", "/p7d", "/polyweekly", "/p7dsummary", "/pweek",
             "/pclose", "/polyclose", "/pcashout",
             "/pwallet", "/polywallet", "/pstats", "/preset",
         }:
@@ -1042,10 +1106,9 @@ def handle_message(message: dict) -> None:
                 )
                 return
 
-            if command in {"/psummary", "/polysummary", "/pdaily", "/ppnl"}:
-                target_date = subcmd if subcmd else None
-                sum_text, sum_kb = get_poly_daily_summary_report(target_date=target_date, user_id=chat_id)
-                send_telegram_message(sum_text, chat_id=chat_id, reply_markup=sum_kb)
+            if command in {"/psummary", "/polysummary", "/pdaily", "/ppnl", "/pweekly", "/p7d", "/polyweekly", "/p7dsummary", "/pweek"}:
+                is_weekly, target_date = _parse_summary_args(command, subcmd)
+                _send_poly_summary(chat_id, is_weekly=is_weekly, target_date=target_date)
                 return
 
             if command in {"/pwallet", "/polywallet", "/pstats"}:
@@ -1093,6 +1156,7 @@ def handle_message(message: dict) -> None:
             "/autopilot", "/autopilot_status", "/autopilot_on", "/autopilot_off",
             "/status", "/trades", "/paper", "/wallet",
             "/summary", "/daily", "/pnl",
+            "/weekly", "/7d", "/7dsummary", "/week", "/weeksummary",
             "/history", "/trades_history",
             "/resethistory", "/resetpnl", "/clearhistory", "/clearpnl",
             "/resetaccount", "/resetpaper", "/resetall", "/factoryreset",
@@ -1104,11 +1168,11 @@ def handle_message(message: dict) -> None:
         }
 
         if command in crypto_commands:
-            # If a Prediction-only user types /summary, automatically show their Polymarket daily summary
-            if command in {"/summary", "/daily", "/pnl"} and get_user_access_tier(chat_id) == "poly" and not admin_flag:
-                target_date = subcmd if subcmd else None
-                sum_text, sum_kb = get_poly_daily_summary_report(target_date=target_date, user_id=chat_id)
-                send_telegram_message(sum_text, chat_id=chat_id, reply_markup=sum_kb)
+            # If a Prediction-only user types /summary or /weekly, automatically show their Polymarket report
+            summary_cmds = {"/summary", "/daily", "/pnl", "/weekly", "/7d", "/7dsummary", "/week", "/weeksummary"}
+            if command in summary_cmds and get_user_access_tier(chat_id) == "poly" and not admin_flag:
+                is_weekly, target_date = _parse_summary_args(command, subcmd)
+                _send_poly_summary(chat_id, is_weekly=is_weekly, target_date=target_date)
                 return
 
             if not _verify_tier_access(chat_id, user_info, "crypto"):
@@ -1179,14 +1243,9 @@ def handle_message(message: dict) -> None:
                 send_telegram_message(status_text, chat_id=chat_id, reply_markup=status_keyboard)
                 return
 
-            if command in {"/summary", "/daily", "/pnl"}:
-                target_date = subcmd if subcmd else None
-                summary_text = get_daily_summary_report(target_date, user_id=chat_id)
-                send_telegram_message(
-                    summary_text,
-                    chat_id=chat_id,
-                    reply_markup={"inline_keyboard": [[{"text": "📈 Crypto Menu", "callback_data": "menu_crypto"}]]},
-                )
+            if command in {"/summary", "/daily", "/pnl", "/weekly", "/7d", "/7dsummary", "/week", "/weeksummary"}:
+                is_weekly, target_date = _parse_summary_args(command, subcmd)
+                _send_crypto_summary(chat_id, is_weekly=is_weekly, target_date=target_date)
                 return
 
             if command in {"/history", "/trades_history"}:

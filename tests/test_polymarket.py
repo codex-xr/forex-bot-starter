@@ -16,6 +16,7 @@ from bot.polymarket_engine import (
 )
 from bot.poly_paper_engine import (
     _load_poly_store,
+    PolyClosedTrade,
     get_poly_settings,
     set_poly_bet_size,
     reset_poly_wallet,
@@ -26,6 +27,7 @@ from bot.poly_paper_engine import (
     get_poly_status_report,
     get_poly_wallet_report,
     get_poly_daily_summary_report,
+    get_poly_weekly_summary_report,
 )
 from bot.telegram_commands import handle_message, handle_callback_query
 
@@ -359,4 +361,77 @@ class TestThreeTierAccessControlAndMenus:
         assert len(picks) == 2
         assert "Market Odds" in msg
         assert "(Setup Score)" in msg
+
+    def test_poly_weekly_summary_report_and_tier_routing(self):
+        from bot.telegram_commands import get_poly_menu_keyboard
+
+        uid = 9095
+        reset_poly_wallet(100.0, user_id=uid)
+        store = _load_poly_store()
+        ustate = store.get_user_state(uid)
+        ustate.closed_trades = [
+            PolyClosedTrade(
+                pos_id="old_8d", market_id="m0", question="Old market 8 days ago?", side="YES",
+                entry_price=0.50, exit_price=1.00, bet_size_usd=500.0, shares=1000.0,
+                pnl_usd=500.0, pnl_pct=100.0, exit_reason="RESOLVED_WIN",
+                entry_time="2026-11-27 10:00 UTC", exit_time="2026-11-27 14:00 UTC",
+                exit_date="2026-11-27", confidence=80,
+            ),
+            PolyClosedTrade(
+                pos_id="d7_win", market_id="m1", question="Boundary Day 7 Winner?", side="YES",
+                entry_price=0.50, exit_price=1.00, bet_size_usd=25.0, shares=50.0,
+                pnl_usd=25.0, pnl_pct=100.0, exit_reason="RESOLVED_WIN",
+                entry_time="2026-11-28 09:00 UTC", exit_time="2026-11-28 15:00 UTC",
+                exit_date="2026-11-28", confidence=86,
+            ),
+            PolyClosedTrade(
+                pos_id="d4_loss", market_id="m2", question="Midweek Loss Bet?", side="NO",
+                entry_price=0.60, exit_price=0.40, bet_size_usd=30.0, shares=50.0,
+                pnl_usd=-10.0, pnl_pct=-33.3, exit_reason="SL_HIT",
+                entry_time="2026-11-30 11:00 UTC", exit_time="2026-11-30 18:00 UTC",
+                exit_date="2026-11-30", confidence=78,
+            ),
+            PolyClosedTrade(
+                pos_id="d0_win", market_id="m3", question="Today Winner Market?", side="YES",
+                entry_price=0.55, exit_price=0.70, bet_size_usd=55.0, shares=100.0,
+                pnl_usd=15.0, pnl_pct=27.3, exit_reason="TP1_HIT",
+                entry_time="2026-12-04 08:00 UTC", exit_time="2026-12-04 12:00 UTC",
+                exit_date="2026-12-04", confidence=84,
+            ),
+        ]
+
+        text, kb = get_poly_weekly_summary_report(days=7, target_date="2026-12-04", user_id=uid)
+        assert "POLYMARKET 7-DAY SUMMARY" in text
+        assert "2026-11-28 → 2026-12-04 (UTC)" in text
+        assert "+$30.00" in text
+        assert "Old market 8 days ago" not in text
+        assert "500.00" not in text
+        assert "Day-by-Day PnL (Last 7 Days):" in text
+        assert "Exit Breakdown:" in text
+
+        kb_callbacks = [btn["callback_data"] for row in kb["inline_keyboard"] for btn in row]
+        assert "/psummary" in kb_callbacks
+        assert "/pweekly" in kb_callbacks
+
+        poly_menu_cbs = [btn["callback_data"] for row in get_poly_menu_keyboard()["inline_keyboard"] for btn in row]
+        assert "/pweekly" in poly_menu_cbs
+
+        # Provision poly-only tier user and verify /pweekly AND /weekly route to Polymarket 7-day summary
+        poly_key, _ = generate_key("30d", access_tier="poly")
+        redeem_ok, _ = redeem_key(uid, {"username": "poly_weekly_user"}, poly_key)
+        assert redeem_ok is True
+        assert get_user_access_tier(uid) == "poly"
+
+        with patch("bot.poly_paper_engine.check_open_poly_trades"), \
+             patch("bot.telegram_commands.send_telegram_message") as mock_send:
+            handle_message({"chat": {"id": uid}, "from": {"id": uid, "username": "poly_weekly_user"}, "text": "/pweekly"})
+            assert "POLYMARKET 7-DAY SUMMARY" in mock_send.call_args[0][0]
+            mock_send.reset_mock()
+
+            handle_message({"chat": {"id": uid}, "from": {"id": uid, "username": "poly_weekly_user"}, "text": "/weekly"})
+            assert "POLYMARKET 7-DAY SUMMARY" in mock_send.call_args[0][0]
+            mock_send.reset_mock()
+
+            handle_message({"chat": {"id": uid}, "from": {"id": uid, "username": "poly_weekly_user"}, "text": "/psummary 7d"})
+            assert "POLYMARKET 7-DAY SUMMARY" in mock_send.call_args[0][0]
 

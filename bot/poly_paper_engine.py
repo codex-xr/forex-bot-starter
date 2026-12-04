@@ -1,5 +1,5 @@
 from dataclasses import dataclass, asdict, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import html
 import json
 import os
@@ -550,9 +550,12 @@ def get_poly_status_report(user_id: int | str | None = None) -> tuple[str, dict 
                 [{"text": "🔮 Scan Top 5 Predictions (/poly)", "callback_data": "/poly"}],
                 [
                     {"text": "📈 Daily Summary (/psummary)", "callback_data": "/psummary"},
-                    {"text": "💼 Wallet (/pwallet)", "callback_data": "/pwallet"},
+                    {"text": "🗓️ 7-Day PnL (/pweekly)", "callback_data": "/pweekly"},
                 ],
-                [{"text": "📱 Main Menu (/menu)", "callback_data": "/menu"}],
+                [
+                    {"text": "💼 Wallet (/pwallet)", "callback_data": "/pwallet"},
+                    {"text": "📱 Main Menu (/menu)", "callback_data": "/menu"},
+                ],
             ]
         }
         return msg, kb
@@ -695,6 +698,9 @@ def get_poly_wallet_report(user_id: int | str | None = None) -> tuple[str, dict]
             ],
             [
                 {"text": "📈 Daily Summary (/psummary)", "callback_data": "/psummary"},
+                {"text": "🗓️ 7-Day PnL (/pweekly)", "callback_data": "/pweekly"},
+            ],
+            [
                 {"text": "🔄 Reset Wallet ($100)", "callback_data": "/pwallet reset 100"},
             ],
             [
@@ -706,59 +712,262 @@ def get_poly_wallet_report(user_id: int | str | None = None) -> tuple[str, dict]
     return "\n".join(lines).strip(), kb
 
 
-def get_poly_daily_summary_report(
+def _resolve_poly_period_dates(days: int = 1, target_date: str | None = None) -> tuple[list[date], str, str]:
+    """Resolve inclusive UTC calendar dates [start .. end] for 1-day or multi-day Poly reports."""
+    span = max(1, int(days))
+    end_dt = datetime.now(timezone.utc).date()
+    if target_date:
+        try:
+            end_dt = date.fromisoformat(str(target_date).strip())
+        except ValueError:
+            pass
+    dates = [end_dt - timedelta(days=offset) for offset in range(span - 1, -1, -1)]
+    return dates, dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d")
+
+
+def _get_poly_trade_date(trade: PolyClosedTrade) -> str:
+    """Return the effective YYYY-MM-DD UTC settlement date for a closed prediction bet."""
+    if trade.exit_date:
+        return str(trade.exit_date).strip()[:10]
+    if trade.exit_time:
+        return str(trade.exit_time).strip()[:10]
+    if trade.entry_time:
+        return str(trade.entry_time).strip()[:10]
+    return ""
+
+
+def _build_poly_summary_keyboard(is_daily: bool) -> dict:
+    """Build inline action keyboard for daily (/psummary) or weekly (/pweekly) reports."""
+    top_row = (
+        [
+            {"text": "🔄 Refresh Summary", "callback_data": "/psummary"},
+            {"text": "🗓️ 7-Day PnL (/pweekly)", "callback_data": "/pweekly"},
+        ]
+        if is_daily
+        else [
+            {"text": "🔄 Refresh 7-Day", "callback_data": "/pweekly"},
+            {"text": "📅 Today (/psummary)", "callback_data": "/psummary"},
+        ]
+    )
+    return {
+        "inline_keyboard": [
+            top_row,
+            [
+                {"text": "📊 Active Bets (/pstatus)", "callback_data": "/pstatus"},
+                {"text": "🔮 Scan Top 5 (/poly)", "callback_data": "/poly"},
+            ],
+            [
+                {"text": "💼 Wallet (/pwallet)", "callback_data": "/pwallet"},
+                {"text": "🔮 Prediction Menu", "callback_data": "menu_poly"},
+            ],
+            [{"text": "📱 Main Menu (/menu)", "callback_data": "/menu"}],
+        ]
+    }
+
+
+def _fmt_poly_signed_usd(value: float) -> str:
+    """Format signed USD amounts cleanly as +$12.34 or -$12.34."""
+    return f"{'+' if value >= 0 else '-'}${abs(value):,.2f}"
+
+
+def _format_poly_day_breakdown(
+    period_trades: list[PolyClosedTrade],
+    dates: list[date],
+    today_utc_str: str,
+) -> list[str]:
+    """Render compact day-by-day realized PnL rows for multi-day prediction reports."""
+    by_day: dict[str, list[PolyClosedTrade]] = {}
+    for trade in period_trades:
+        d_key = _get_poly_trade_date(trade)
+        by_day.setdefault(d_key, []).append(trade)
+
+    lines = [f"📆 <b>Day-by-Day PnL (Last {len(dates)} Days):</b>"]
+    for d_obj in reversed(dates):
+        d_key = d_obj.strftime("%Y-%m-%d")
+        d_label = d_obj.strftime("%b %d (%a)")
+        if d_key == today_utc_str:
+            d_label += " · Today"
+        d_trades = by_day.get(d_key, [])
+        if not d_trades:
+            lines.append(f"   • <code>{d_label}</code>: ⚪ <i>No closed predictions</i>")
+            continue
+        d_pnl = sum(t.pnl_usd for t in d_trades)
+        d_wins = sum(1 for t in d_trades if t.pnl_usd > 0)
+        d_losses = len(d_trades) - d_wins
+        d_icon = "🟢" if d_pnl >= 0 else "🔴"
+        lines.append(
+            f"   • <code>{d_label}</code>: {d_icon} <b>{_fmt_poly_signed_usd(d_pnl)}</b> "
+            f"(<code>{d_wins}W-{d_losses}L</code>)"
+        )
+    lines.append("")
+    return lines
+
+
+def _format_poly_closed_lines(
+    trades: list[PolyClosedTrade],
+    header_label: str,
+    time_ref_date: str,
+    max_items: int | None = None,
+) -> list[str]:
+    """Format settled Polymarket prediction bets for daily or weekly reports."""
+    if not trades:
+        return []
+    display_trades = trades if max_items is None or len(trades) <= max_items else list(reversed(trades[-max_items:]))
+    if max_items is not None and len(trades) > max_items:
+        header = f"📋 <b>{header_label} (Latest {max_items} of {len(trades)}):</b>"
+    else:
+        header = f"📋 <b>{header_label} ({len(trades)}):</b>"
+
+    lines = [header]
+    for idx, t in enumerate(display_trades, 1):
+        short_q = t.question[:42] + "..." if len(t.question) > 42 else t.question
+        if time_ref_date and t.entry_time and t.entry_time.startswith(time_ref_date):
+            t_taken = t.entry_time[len(time_ref_date):].strip()
+        else:
+            t_taken = t.entry_time or "N/A"
+        t_conf = getattr(t, "confidence", None)
+        conf_tag = f" | 🎯 Conf: <code>{t_conf}%</code>" if t_conf is not None else ""
+        t_sign = "+" if t.pnl_usd >= 0 else ""
+        res_badge = f"✅ WIN ({t.exit_reason})" if t.pnl_usd > 0 else f"🛑 LOSS ({t.exit_reason})"
+        p_icon = "🟢" if t.pnl_usd > 0 else "🔴"
+        lines.append(
+            f"   <b>{idx}. {html.escape(short_q)}</b> (BUY {t.side}) — <b>{res_badge}</b>\n"
+            f"      ⏰ Taken: <code>{html.escape(t_taken)}</code>{conf_tag} | <code>{t.entry_price * 100:.1f}¢ → {t.exit_price * 100:.1f}¢</code>\n"
+            f"      💵 Result: {p_icon} <b>{_fmt_poly_signed_usd(t.pnl_usd)} ({t_sign}{t.pnl_pct:.1f}%)</b>"
+        )
+    lines.append("")
+    return lines
+
+
+def _format_poly_ongoing_lines(open_positions: list[PolyPosition], time_ref_date: str) -> list[str]:
+    """Format currently open Polymarket positions with live share prices and floating PnL."""
+    if not open_positions:
+        return []
+    lines = [f"⏳ <b>Ongoing Predictions Still On ({len(open_positions)}):</b>"]
+    total_floating_pnl = 0.0
+    for idx, pos in enumerate(open_positions, 1):
+        short_q = pos.question[:42] + "..." if len(pos.question) > 42 else pos.question
+        if time_ref_date and pos.entry_time and pos.entry_time.startswith(time_ref_date):
+            t_taken = pos.entry_time[len(time_ref_date):].strip()
+        else:
+            t_taken = pos.entry_time or "N/A"
+        pos_conf = getattr(pos, "confidence", None)
+        conf_tag = f" | 🎯 Conf: <code>{pos_conf}%</code>" if pos_conf is not None else ""
+        live_p, _, _ = get_live_share_price(pos.market_id, pos.side)
+        curr_p = live_p if (live_p is not None and live_p >= 0) else pos.entry_price
+        fl_usd = pos.shares * (curr_p - pos.entry_price)
+        fl_pct = ((curr_p - pos.entry_price) / pos.entry_price) * 100.0 if pos.entry_price > 0 else 0.0
+        total_floating_pnl += fl_usd
+        fl_sign = "+" if fl_usd >= 0 else ""
+        fl_icon = "🟢" if fl_usd >= 0 else "🔴"
+        lines.append(
+            f"   <b>{idx}. {html.escape(short_q)}</b> (BUY {pos.side}) — ⚡ <b>ONGOING</b>\n"
+            f"      ⏰ Taken: <code>{html.escape(t_taken)}</code>{conf_tag} | <code>{pos.entry_price * 100:.1f}¢ → {curr_p * 100:.1f}¢</code>\n"
+            f"      📊 PnL So Far: {fl_icon} <b>{_fmt_poly_signed_usd(fl_usd)} ({fl_sign}{fl_pct:.1f}%)</b>"
+        )
+    tot_fl_icon = "🟢" if total_floating_pnl >= 0 else "🔴"
+    lines.append(f"   📈 <b>Total Ongoing PnL So Far:</b> {tot_fl_icon} <b>{_fmt_poly_signed_usd(total_floating_pnl)}</b>")
+    lines.append("")
+    return lines
+
+
+def _format_poly_rankings(
+    wins: list[PolyClosedTrade],
+    losses: list[PolyClosedTrade],
+    suffix_title: str,
+    period_noun: str,
+) -> list[str]:
+    """Render top winning and worst losing Polymarket predictions for the period."""
+    if not wins and not losses:
+        return []
+    sorted_wins = sorted(wins, key=lambda t: t.pnl_usd, reverse=True)
+    sorted_losses = sorted(losses, key=lambda t: t.pnl_usd)
+
+    lines = [f"🌟 <b>Top Winning Predictions {suffix_title}:</b>"]
+    if sorted_wins:
+        for t in sorted_wins[:4]:
+            short_q = t.question[:40] + "..." if len(t.question) > 40 else t.question
+            lines.append(
+                f"   • <b>{html.escape(short_q)}</b> (BUY {t.side})\n"
+                f"     <code>{t.entry_price * 100:.1f}¢ → {t.exit_price * 100:.1f}¢</code> | 🟢 <b>+${t.pnl_usd:,.2f}</b> (+{t.pnl_pct:.1f}% | {t.exit_reason})"
+            )
+    else:
+        lines.append(f"   • <i>None with positive PnL {period_noun}</i>")
+
+    lines.append("")
+    lines.append(f"⚠️ <b>Underperforming Predictions {suffix_title}:</b>")
+    if sorted_losses:
+        for t in sorted_losses[:3]:
+            short_q = t.question[:40] + "..." if len(t.question) > 40 else t.question
+            lines.append(
+                f"   • <b>{html.escape(short_q)}</b> (BUY {t.side})\n"
+                f"     <code>{t.entry_price * 100:.1f}¢ → {t.exit_price * 100:.1f}¢</code> | 🔴 <b>-${abs(t.pnl_usd):,.2f}</b> ({t.pnl_pct:.1f}% | {t.exit_reason})"
+            )
+    else:
+        lines.append(f"   • <i>None with negative PnL {period_noun} (100% Green!)</i>")
+
+    lines.append("")
+    return lines
+
+
+def _build_poly_period_summary_report(
+    days: int = 1,
     target_date: str | None = None,
     user_id: int | str | None = None,
 ) -> tuple[str, dict]:
-    """
-    Builds the end-of-day Polymarket prediction summary report for the specified user
-    (mirrors Crypto /summary):
-    - Full Day's Realized PnL ($ and %)
-    - Win Rate & Settled Prediction Count
-    - Best Winning Predictions Today
-    - Underperforming / Stopped-Out Predictions Today
-    - Active Open Predictions Still Running
-    """
+    """Build a 1-day or multi-day Polymarket summary report sharing one pipeline."""
     uid = _clean_uid(user_id)
     try:
         check_open_poly_trades(user_id=uid)
     except Exception as exc:
-        print(f"[PolyPaperEngine] Auto-check error in /psummary: {exc}")
+        print(f"[PolyPaperEngine] Auto-check error in summary ({days}d): {exc}")
 
     store = _load_poly_store(force=True)
     ustate = store.get_user_state(uid)
 
-    today_str = (target_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")).strip()
-    day_trades = [
-        t for t in ustate.closed_trades
-        if t.exit_date == today_str or (t.entry_time and t.entry_time.startswith(today_str))
-    ]
+    dates, start_str, end_str = _resolve_poly_period_dates(days=days, target_date=target_date)
+    today_utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    is_daily = len(dates) == 1
+    kb = _build_poly_summary_keyboard(is_daily=is_daily)
+
+    if is_daily:
+        period_trades = [
+            t for t in ustate.closed_trades
+            if t.exit_date == end_str or (t.entry_time and t.entry_time.startswith(end_str))
+        ]
+        lines = [
+            "📅 <b>POLYMARKET END-OF-DAY SUMMARY</b>",
+            f"<i>Date: {html.escape(end_str)} (UTC)</i>",
+            "━━━━━━━━━━━━━━━━━━━━",
+        ]
+        empty_msg = "ℹ️ <i>No predictions were taken or closed on this day yet.</i>"
+        pnl_label = "Daily Realized PnL:"
+        count_label = "Predictions Today:"
+        closed_header = "Closed Predictions Today"
+        time_ref_date = end_str
+        max_closed = None
+        suffix_title = "Today"
+        period_noun = "today"
+    else:
+        date_set = {d.strftime("%Y-%m-%d") for d in dates}
+        period_trades = [t for t in ustate.closed_trades if _get_poly_trade_date(t) in date_set]
+        lines = [
+            f"🗓️ <b>POLYMARKET {len(dates)}-DAY SUMMARY</b>",
+            f"<i>Period: {html.escape(start_str)} → {html.escape(end_str)} (UTC)</i>",
+            "━━━━━━━━━━━━━━━━━━━━",
+        ]
+        empty_msg = f"ℹ️ <i>No predictions were taken or closed in the past {len(dates)} days yet.</i>"
+        pnl_label = f"{len(dates)}-Day Realized PnL:"
+        count_label = f"Predictions ({len(dates)}d):"
+        closed_header = f"Closed Predictions ({len(dates)}d)"
+        time_ref_date = ""
+        max_closed = 12
+        suffix_title = f"({len(dates)}d)"
+        period_noun = f"in the last {len(dates)} days"
+
     open_positions = list(ustate.positions.values())
 
-    kb = {
-        "inline_keyboard": [
-            [
-                {"text": "🔄 Refresh Summary", "callback_data": "/psummary"},
-                {"text": "📊 Active Bets (/pstatus)", "callback_data": "/pstatus"},
-            ],
-            [
-                {"text": "🔮 Scan Top 5 (/poly)", "callback_data": "/poly"},
-                {"text": "💼 Wallet (/pwallet)", "callback_data": "/pwallet"},
-            ],
-            [
-                {"text": "🔮 Prediction Menu", "callback_data": "menu_poly"},
-                {"text": "📱 Main Menu (/menu)", "callback_data": "/menu"},
-            ],
-        ]
-    }
-
-    lines = [
-        "📅 <b>POLYMARKET END-OF-DAY SUMMARY</b>",
-        f"<i>Date: {html.escape(today_str)} (UTC)</i>",
-        "━━━━━━━━━━━━━━━━━━━━",
-    ]
-
-    if not day_trades and not open_positions:
+    if not period_trades and not open_positions:
         all_closed = ustate.closed_trades
         all_wins = [t for t in all_closed if t.pnl_usd >= 0]
         all_losses = [t for t in all_closed if t.pnl_usd < 0]
@@ -766,11 +975,11 @@ def get_poly_daily_summary_report(
         all_pnl = sum(t.pnl_usd for t in all_closed)
         all_sign = "+" if all_pnl >= 0 else ""
 
-        lines.append("ℹ️ <i>No predictions were taken or closed on this day yet.</i>")
+        lines.append(empty_msg)
         lines.append("")
         lines.append(f"💼 <b>Current Prediction Balance:</b> <code>${ustate.virtual_balance:,.2f}</code>")
         lines.append(f"💵 <b>Bet Amount Per Pick:</b> <code>${ustate.bet_size_usd:,.2f}</code>")
-        lines.append(f"⚡ <b>Active Predictions Running:</b> <code>0</code>")
+        lines.append("⚡ <b>Active Predictions Running:</b> <code>0</code>")
         if all_closed:
             lines.append("")
             lines.append("🏆 <b>All-Time Prediction Record:</b>")
@@ -778,100 +987,60 @@ def get_poly_daily_summary_report(
             lines.append(f"• <b>Total Realized PnL:</b> <code>{all_sign}${all_pnl:,.2f}</code>")
         return "\n".join(lines).strip(), kb
 
-    total_closed = len(day_trades)
-    wins = [t for t in day_trades if t.pnl_usd > 0]
-    losses = [t for t in day_trades if t.pnl_usd <= 0]
+    total_closed = len(period_trades)
+    wins = [t for t in period_trades if t.pnl_usd > 0]
+    losses = [t for t in period_trades if t.pnl_usd <= 0]
     win_rate = (len(wins) / total_closed) * 100.0 if total_closed > 0 else 0.0
 
-    day_pnl_usd = sum(t.pnl_usd for t in day_trades)
-    pnl_sign = "+" if day_pnl_usd >= 0 else ""
-    pnl_icon = "🟢" if day_pnl_usd >= 0 else "🔴"
+    period_pnl_usd = sum(t.pnl_usd for t in period_trades)
+    pnl_icon = "🟢" if period_pnl_usd >= 0 else "🔴"
 
-    tp1_hits = sum(1 for t in day_trades if t.exit_reason == "TP1_HIT")
-    res_wins = sum(1 for t in day_trades if t.exit_reason == "RESOLVED_WIN")
-    sl_hits = sum(1 for t in day_trades if t.exit_reason == "SL_HIT")
-
-    lines.append(f"💰 <b>Daily Realized PnL:</b> {pnl_icon} <b>{pnl_sign}${day_pnl_usd:,.2f}</b>")
+    lines.append(f"💰 <b>{pnl_label}</b> {pnl_icon} <b>{_fmt_poly_signed_usd(period_pnl_usd)}</b>")
     lines.append(f"💼 <b>Current Balance:</b> <code>${ustate.virtual_balance:,.2f}</code>")
     lines.append(f"🎯 <b>Win Rate:</b> <code>{win_rate:.1f}%</code> (<b>{len(wins)}</b> Wins / <b>{len(losses)}</b> Losses)")
-    lines.append(f"📊 <b>Predictions Today:</b> <code>{total_closed + len(open_positions)}</code> (<code>{total_closed}</code> Closed | <code>{len(open_positions)}</code> Ongoing)")
+    lines.append(f"📊 <b>{count_label}</b> <code>{total_closed + len(open_positions)}</code> (<code>{total_closed}</code> Closed | <code>{len(open_positions)}</code> Ongoing)")
+    if not is_daily and total_closed > 0:
+        tp1_hits = sum(1 for t in period_trades if t.exit_reason == "TP1_HIT")
+        res_wins = sum(1 for t in period_trades if t.exit_reason == "RESOLVED_WIN")
+        manual_closes = sum(1 for t in period_trades if t.exit_reason == "MANUAL_CLOSE")
+        sl_hits = sum(1 for t in period_trades if t.exit_reason == "SL_HIT")
+        res_losses = sum(1 for t in period_trades if t.exit_reason == "RESOLVED_LOSS")
+        exit_parts = [f"<code>{tp1_hits}</code> TP1", f"<code>{res_wins}</code> Resolved Win"]
+        if manual_closes:
+            exit_parts.append(f"<code>{manual_closes}</code> Manual")
+        exit_parts.append(f"<code>{sl_hits}</code> SL")
+        if res_losses:
+            exit_parts.append(f"<code>{res_losses}</code> Resolved Loss")
+        lines.append(f"📌 <b>Exit Breakdown:</b> {' | '.join(exit_parts)}")
     lines.append("")
 
-    if day_trades:
-        lines.append(f"📋 <b>Closed Predictions Today ({total_closed}):</b>")
-        for idx, t in enumerate(day_trades, 1):
-            short_q = t.question[:42] + "..." if len(t.question) > 42 else t.question
-            t_taken = t.entry_time[len(today_str):].strip() if (t.entry_time and t.entry_time.startswith(today_str)) else (t.entry_time or "N/A")
-            t_conf = getattr(t, "confidence", None)
-            conf_tag = f" | 🎯 Conf: <code>{t_conf}%</code>" if t_conf is not None else ""
-            t_sign = "+" if t.pnl_usd >= 0 else ""
-            res_badge = f"✅ WIN ({t.exit_reason})" if t.pnl_usd > 0 else f"🛑 LOSS ({t.exit_reason})"
-            p_icon = "🟢" if t.pnl_usd > 0 else "🔴"
-            lines.append(
-                f"   <b>{idx}. {html.escape(short_q)}</b> (BUY {t.side}) — <b>{res_badge}</b>\n"
-                f"      ⏰ Taken: <code>{html.escape(t_taken)}</code>{conf_tag} | <code>{t.entry_price * 100:.1f}¢ → {t.exit_price * 100:.1f}¢</code>\n"
-                f"      💵 Result: {p_icon} <b>{t_sign}${t.pnl_usd:,.2f} ({t_sign}{t.pnl_pct:.1f}%)</b>"
-            )
-        lines.append("")
+    if not is_daily:
+        lines.extend(_format_poly_day_breakdown(period_trades, dates, today_utc_str))
 
-    if open_positions:
-        lines.append(f"⏳ <b>Ongoing Predictions Still On ({len(open_positions)}):</b>")
-        total_floating_pnl = 0.0
-        for idx, pos in enumerate(open_positions, 1):
-            short_q = pos.question[:42] + "..." if len(pos.question) > 42 else pos.question
-            t_taken = pos.entry_time[len(today_str):].strip() if (pos.entry_time and pos.entry_time.startswith(today_str)) else (pos.entry_time or "N/A")
-            pos_conf = getattr(pos, "confidence", None)
-            conf_tag = f" | 🎯 Conf: <code>{pos_conf}%</code>" if pos_conf is not None else ""
-            live_p, _, _ = get_live_share_price(pos.market_id, pos.side)
-            curr_p = live_p if (live_p is not None and live_p >= 0) else pos.entry_price
-            fl_usd = pos.shares * (curr_p - pos.entry_price)
-            fl_pct = ((curr_p - pos.entry_price) / pos.entry_price) * 100.0 if pos.entry_price > 0 else 0.0
-            total_floating_pnl += fl_usd
-            fl_sign = "+" if fl_usd >= 0 else ""
-            fl_icon = "🟢" if fl_usd >= 0 else "🔴"
-            lines.append(
-                f"   <b>{idx}. {html.escape(short_q)}</b> (BUY {pos.side}) — ⚡ <b>ONGOING</b>\n"
-                f"      ⏰ Taken: <code>{html.escape(t_taken)}</code>{conf_tag} | <code>{pos.entry_price * 100:.1f}¢ → {curr_p * 100:.1f}¢</code>\n"
-                f"      📊 PnL So Far: {fl_icon} <b>{fl_sign}${fl_usd:,.2f} ({fl_sign}{fl_pct:.1f}%)</b>"
-            )
-        tot_fl_sign = "+" if total_floating_pnl >= 0 else ""
-        tot_fl_icon = "🟢" if total_floating_pnl >= 0 else "🔴"
-        lines.append(f"   📈 <b>Total Ongoing PnL So Far:</b> {tot_fl_icon} <b>{tot_fl_sign}${total_floating_pnl:,.2f}</b>")
-        lines.append("")
-
-    # Sort winners and losers
-    sorted_wins = sorted(wins, key=lambda t: t.pnl_usd, reverse=True)
-    sorted_losses = sorted(losses, key=lambda t: t.pnl_usd)
-
-    if day_trades:
-        lines.append("🌟 <b>Top Winning Predictions Today:</b>")
-        if sorted_wins:
-            for t in sorted_wins[:4]:
-                short_q = t.question[:40] + "..." if len(t.question) > 40 else t.question
-                lines.append(
-                    f"   • <b>{html.escape(short_q)}</b> (BUY {t.side})\n"
-                    f"     <code>{t.entry_price * 100:.1f}¢ → {t.exit_price * 100:.1f}¢</code> | 🟢 <b>+${t.pnl_usd:,.2f}</b> (+{t.pnl_pct:.1f}% | {t.exit_reason})"
-                )
-        else:
-            lines.append("   • <i>None with positive PnL today</i>")
-
-        lines.append("")
-
-        lines.append("⚠️ <b>Underperforming Predictions Today:</b>")
-        if sorted_losses:
-            for t in sorted_losses[:3]:
-                short_q = t.question[:40] + "..." if len(t.question) > 40 else t.question
-                lines.append(
-                    f"   • <b>{html.escape(short_q)}</b> (BUY {t.side})\n"
-                    f"     <code>{t.entry_price * 100:.1f}¢ → {t.exit_price * 100:.1f}¢</code> | 🔴 <b>-${abs(t.pnl_usd):,.2f}</b> ({t.pnl_pct:.1f}% | {t.exit_reason})"
-                )
-        else:
-            lines.append("   • <i>None with negative PnL today (100% Green!)</i>")
-
-        lines.append("")
+    lines.extend(_format_poly_closed_lines(period_trades, closed_header, time_ref_date, max_items=max_closed))
+    lines.extend(_format_poly_ongoing_lines(open_positions, time_ref_date))
+    if period_trades:
+        lines.extend(_format_poly_rankings(wins, losses, suffix_title, period_noun))
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append(f"⚡ <b>Predictions Still Running:</b> <code>{len(open_positions)}</code>")
     lines.append("<i>Send <code>/pstatus</code> to inspect active predictions.</i>")
 
     return "\n".join(lines).strip(), kb
+
+
+def get_poly_daily_summary_report(
+    target_date: str | None = None,
+    user_id: int | str | None = None,
+) -> tuple[str, dict]:
+    """Build the 24-hour end-of-day Polymarket prediction summary report."""
+    return _build_poly_period_summary_report(days=1, target_date=target_date, user_id=user_id)
+
+
+def get_poly_weekly_summary_report(
+    days: int = 7,
+    target_date: str | None = None,
+    user_id: int | str | None = None,
+) -> tuple[str, dict]:
+    """Build the rolling 7-day Polymarket prediction summary report with daily breakdown."""
+    return _build_poly_period_summary_report(days=days, target_date=target_date, user_id=user_id)
