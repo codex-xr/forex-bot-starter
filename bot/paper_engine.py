@@ -1341,6 +1341,21 @@ def _format_crypto_pair_rankings(period_trades: list[PaperTradeHistory], period_
     return lines
 
 
+def _format_crypto_side_split(trades: list[PaperTradeHistory]) -> str:
+    """Summarize Long (BUY) vs Short (SELL) crypto trade breakdown."""
+    parts = []
+    for action, label in (("BUY", "LONG"), ("SELL", "SHORT")):
+        side_trades = [t for t in trades if t.action == action]
+        if not side_trades:
+            continue
+        pnl = sum(t.pnl_usd for t in side_trades)
+        wins = sum(1 for t in side_trades if t.pnl_usd > 0)
+        losses = len(side_trades) - wins
+        icon = "🟢" if pnl >= 0 else "🔴"
+        parts.append(f"<code>{label}</code> {icon} <b>{_fmt_signed_usd(pnl)}</b> (<code>{wins}W-{losses}L</code>)")
+    return f"⚖️ <b>Long vs Short:</b> {' | '.join(parts)}" if parts else ""
+
+
 def _build_period_summary_report(
     days: int = 1,
     target_date: str | None = None,
@@ -1361,13 +1376,13 @@ def _build_period_summary_report(
             if h.date_str == end_str or (h.entry_time and h.entry_time.startswith(end_str))
         ]
         lines = [
-            "📅 <b>END-OF-DAY PERFORMANCE SUMMARY</b>",
-            f"<i>Date: {end_str} (UTC)</i>",
+            "📈 <b>CRYPTO &amp; MEMECOIN — END-OF-DAY PERFORMANCE SUMMARY</b>",
+            f"<i>Crypto Pairs Only · Date: {end_str} (UTC)</i>",
             "━━━━━━━━━━━━━━━━━━━━",
         ]
-        empty_msg = "ℹ️ <i>No trades were taken or closed on this day yet.</i>"
-        pnl_label = "Daily Realized PnL:"
-        total_label = "Total Trades Today:"
+        empty_msg = "ℹ️ <i>No crypto trades were taken or closed on this day yet.</i>"
+        pnl_label = "Crypto Daily Realized PnL:"
+        total_label = "Crypto Trades Today:"
         closed_header = "Closed Trades Today"
         time_ref_date = end_str
         max_closed = None
@@ -1376,13 +1391,13 @@ def _build_period_summary_report(
         date_set = {d.strftime("%Y-%m-%d") for d in dates}
         period_trades = [h for h in ustate.history if _get_crypto_trade_date(h) in date_set]
         lines = [
-            f"🗓️ <b>{len(dates)}-DAY PERFORMANCE SUMMARY</b>",
-            f"<i>Period: {start_str} → {end_str} (UTC)</i>",
+            f"📈 <b>CRYPTO &amp; MEMECOIN — {len(dates)}-DAY PERFORMANCE SUMMARY</b>",
+            f"<i>Crypto Pairs Only · {start_str} → {end_str} (UTC)</i>",
             "━━━━━━━━━━━━━━━━━━━━",
         ]
-        empty_msg = f"ℹ️ <i>No trades were taken or closed in the past {len(dates)} days yet.</i>"
-        pnl_label = f"{len(dates)}-Day Realized PnL:"
-        total_label = f"Total Trades ({len(dates)}d):"
+        empty_msg = f"ℹ️ <i>No crypto trades were taken or closed in the past {len(dates)} days yet.</i>"
+        pnl_label = f"Crypto {len(dates)}-Day Realized PnL:"
+        total_label = f"Crypto Trades ({len(dates)}d):"
         closed_header = f"Closed Trades ({len(dates)}d)"
         time_ref_date = ""
         max_closed = 12
@@ -1393,8 +1408,8 @@ def _build_period_summary_report(
     if not period_trades and not open_positions:
         lines.append(empty_msg)
         lines.append("")
-        lines.append(f"💼 <b>Current Virtual Balance:</b> <code>${ustate.settings.virtual_balance:,.2f}</code>")
-        lines.append("⚡ <b>Active Positions Running:</b> <code>0</code>")
+        lines.append(f"💼 <b>Crypto Account Balance:</b> <code>${ustate.settings.virtual_balance:,.2f}</code>")
+        lines.append("⚡ <b>Active Crypto Positions:</b> <code>0</code>")
         return "\n".join(lines)
 
     total_closed = len(period_trades)
@@ -1406,9 +1421,12 @@ def _build_period_summary_report(
     pnl_icon = "🟢" if period_pnl_usd >= 0 else "🔴"
 
     lines.append(f"💰 <b>{pnl_label}</b> {pnl_icon} <b>{_fmt_signed_usd(period_pnl_usd)}</b>")
-    lines.append(f"💼 <b>Current Balance:</b> <code>${ustate.settings.virtual_balance:,.2f}</code>")
+    lines.append(f"💼 <b>Crypto Account Balance:</b> <code>${ustate.settings.virtual_balance:,.2f}</code>")
     lines.append(f"🎯 <b>Win Rate:</b> <code>{win_rate:.1f}%</code> (<b>{len(wins)}</b> Wins / <b>{len(losses)}</b> Losses)")
     lines.append(f"📊 <b>{total_label}</b> <code>{total_closed + len(open_positions)}</code> (<code>{total_closed}</code> Closed | <code>{len(open_positions)}</code> Ongoing)")
+    side_split_line = _format_crypto_side_split(period_trades)
+    if side_split_line:
+        lines.append(side_split_line)
     lines.append("")
 
     if not is_daily:
@@ -1419,8 +1437,8 @@ def _build_period_summary_report(
     lines.extend(_format_crypto_pair_rankings(period_trades, period_noun))
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append(f"⚡ <b>Positions Still Running:</b> <code>{len(open_positions)}</code>")
-    lines.append("<i>Send <code>/status</code> to inspect active positions.</i>")
+    lines.append(f"⚡ <b>Crypto Positions Still Running:</b> <code>{len(open_positions)}</code>")
+    lines.append("<i>Send <code>/status</code> to inspect active crypto positions.</i>")
 
     return "\n".join(lines)
 

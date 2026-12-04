@@ -401,13 +401,16 @@ class TestThreeTierAccessControlAndMenus:
         ]
 
         text, kb = get_poly_weekly_summary_report(days=7, target_date="2026-12-04", user_id=uid)
-        assert "POLYMARKET 7-DAY SUMMARY" in text
+        assert "POLYMARKET 7-DAY SUMMARY — PREDICTION TRADES" in text
+        assert "Prediction Markets Only (Separate from Crypto)" in text
         assert "2026-11-28 → 2026-12-04 (UTC)" in text
         assert "+$30.00" in text
         assert "Old market 8 days ago" not in text
         assert "500.00" not in text
-        assert "Day-by-Day PnL (Last 7 Days):" in text
-        assert "Exit Breakdown:" in text
+        assert "Total Staked:" in text
+        assert "YES vs NO Split:" in text
+        assert "How Bets Settled:" in text
+        assert "Prediction Day-by-Day PnL (Last 7 Days):" in text
 
         kb_callbacks = [btn["callback_data"] for row in kb["inline_keyboard"] for btn in row]
         assert "/psummary" in kb_callbacks
@@ -416,7 +419,7 @@ class TestThreeTierAccessControlAndMenus:
         poly_menu_cbs = [btn["callback_data"] for row in get_poly_menu_keyboard()["inline_keyboard"] for btn in row]
         assert "/pweekly" in poly_menu_cbs
 
-        # Provision poly-only tier user and verify /pweekly AND /weekly route to Polymarket 7-day summary
+        # Provision poly-only tier user and verify /pweekly, /pred7d AND /weekly route to Polymarket 7-day summary (no Crypto switch button)
         poly_key, _ = generate_key("30d", access_tier="poly")
         redeem_ok, _ = redeem_key(uid, {"username": "poly_weekly_user"}, poly_key)
         assert redeem_ok is True
@@ -425,13 +428,27 @@ class TestThreeTierAccessControlAndMenus:
         with patch("bot.poly_paper_engine.check_open_poly_trades"), \
              patch("bot.telegram_commands.send_telegram_message") as mock_send:
             handle_message({"chat": {"id": uid}, "from": {"id": uid, "username": "poly_weekly_user"}, "text": "/pweekly"})
-            assert "POLYMARKET 7-DAY SUMMARY" in mock_send.call_args[0][0]
+            assert "PREDICTION TRADES" in mock_send.call_args[0][0]
+            poly_only_cbs = [btn["callback_data"] for row in mock_send.call_args[1]["reply_markup"]["inline_keyboard"] for btn in row]
+            assert "/weekly" not in poly_only_cbs
+            mock_send.reset_mock()
+
+            handle_message({"chat": {"id": uid}, "from": {"id": uid, "username": "poly_weekly_user"}, "text": "/pred7d"})
+            assert "PREDICTION TRADES" in mock_send.call_args[0][0]
             mock_send.reset_mock()
 
             handle_message({"chat": {"id": uid}, "from": {"id": uid, "username": "poly_weekly_user"}, "text": "/weekly"})
-            assert "POLYMARKET 7-DAY SUMMARY" in mock_send.call_args[0][0]
+            assert "PREDICTION TRADES" in mock_send.call_args[0][0]
             mock_send.reset_mock()
 
             handle_message({"chat": {"id": uid}, "from": {"id": uid, "username": "poly_weekly_user"}, "text": "/psummary 7d"})
-            assert "POLYMARKET 7-DAY SUMMARY" in mock_send.call_args[0][0]
+            assert "PREDICTION TRADES" in mock_send.call_args[0][0]
+
+        # Bundle/admin user sees Crypto cross-switch button on /pweekly
+        from bot.access_control import ADMIN_CHAT_ID
+        with patch("bot.poly_paper_engine.check_open_poly_trades"), \
+             patch("bot.telegram_commands.send_telegram_message") as mock_admin_send:
+            handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/pweekly"})
+            admin_poly_cbs = [btn["callback_data"] for row in mock_admin_send.call_args[1]["reply_markup"]["inline_keyboard"] for btn in row]
+            assert "/weekly" in admin_poly_cbs
 

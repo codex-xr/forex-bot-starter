@@ -737,16 +737,16 @@ def _get_poly_trade_date(trade: PolyClosedTrade) -> str:
 
 
 def _build_poly_summary_keyboard(is_daily: bool) -> dict:
-    """Build inline action keyboard for daily (/psummary) or weekly (/pweekly) reports."""
+    """Build inline action keyboard for daily (/psummary) or weekly (/pweekly) prediction reports."""
     top_row = (
         [
-            {"text": "🔄 Refresh Summary", "callback_data": "/psummary"},
-            {"text": "🗓️ 7-Day PnL (/pweekly)", "callback_data": "/pweekly"},
+            {"text": "🔄 Refresh Prediction 24h", "callback_data": "/psummary"},
+            {"text": "🗓️ Prediction 7-Day (/pweekly)", "callback_data": "/pweekly"},
         ]
         if is_daily
         else [
-            {"text": "🔄 Refresh 7-Day", "callback_data": "/pweekly"},
-            {"text": "📅 Today (/psummary)", "callback_data": "/psummary"},
+            {"text": "🔄 Refresh Prediction 7-Day", "callback_data": "/pweekly"},
+            {"text": "🔮 Prediction 24h (/psummary)", "callback_data": "/psummary"},
         ]
     )
     return {
@@ -757,7 +757,7 @@ def _build_poly_summary_keyboard(is_daily: bool) -> dict:
                 {"text": "🔮 Scan Top 5 (/poly)", "callback_data": "/poly"},
             ],
             [
-                {"text": "💼 Wallet (/pwallet)", "callback_data": "/pwallet"},
+                {"text": "💼 Prediction Wallet (/pwallet)", "callback_data": "/pwallet"},
                 {"text": "🔮 Prediction Menu", "callback_data": "menu_poly"},
             ],
             [{"text": "📱 Main Menu (/menu)", "callback_data": "/menu"}],
@@ -768,6 +768,37 @@ def _build_poly_summary_keyboard(is_daily: bool) -> dict:
 def _fmt_poly_signed_usd(value: float) -> str:
     """Format signed USD amounts cleanly as +$12.34 or -$12.34."""
     return f"{'+' if value >= 0 else '-'}${abs(value):,.2f}"
+
+
+def _format_poly_side_split(period_trades: list[PolyClosedTrade]) -> str:
+    """Summarize YES vs NO prediction performance separately from crypto long/short."""
+    parts = []
+    for side in ("YES", "NO"):
+        side_trades = [t for t in period_trades if str(t.side).upper() == side]
+        if not side_trades:
+            continue
+        pnl = sum(t.pnl_usd for t in side_trades)
+        wins = sum(1 for t in side_trades if t.pnl_usd > 0)
+        losses = len(side_trades) - wins
+        icon = "🟢" if pnl >= 0 else "🔴"
+        parts.append(f"<code>{side}</code> {icon} <b>{_fmt_poly_signed_usd(pnl)}</b> (<code>{wins}W-{losses}L</code>)")
+    return f"⚖️ <b>YES vs NO Split:</b> {' | '.join(parts)}" if parts else ""
+
+
+def _format_poly_exit_breakdown(period_trades: list[PolyClosedTrade]) -> str:
+    """Summarize how prediction bets exited (Early TP1, $1 Resolution, Manual Cash-Out, Stop-Loss)."""
+    tp1_hits = sum(1 for t in period_trades if t.exit_reason == "TP1_HIT")
+    res_wins = sum(1 for t in period_trades if t.exit_reason == "RESOLVED_WIN")
+    manual_closes = sum(1 for t in period_trades if t.exit_reason == "MANUAL_CLOSE")
+    sl_hits = sum(1 for t in period_trades if t.exit_reason == "SL_HIT")
+    res_losses = sum(1 for t in period_trades if t.exit_reason == "RESOLVED_LOSS")
+    parts = [f"<code>{tp1_hits}</code> Early TP1", f"<code>{res_wins}</code> Full Resolution"]
+    if manual_closes:
+        parts.append(f"<code>{manual_closes}</code> Manual")
+    parts.append(f"<code>{sl_hits}</code> SL")
+    if res_losses:
+        parts.append(f"<code>{res_losses}</code> Resolved Loss")
+    return f"📌 <b>How Bets Settled:</b> {' | '.join(parts)}"
 
 
 def _format_poly_day_breakdown(
@@ -781,7 +812,7 @@ def _format_poly_day_breakdown(
         d_key = _get_poly_trade_date(trade)
         by_day.setdefault(d_key, []).append(trade)
 
-    lines = [f"📆 <b>Day-by-Day PnL (Last {len(dates)} Days):</b>"]
+    lines = [f"📆 <b>Prediction Day-by-Day PnL (Last {len(dates)} Days):</b>"]
     for d_obj in reversed(dates):
         d_key = d_obj.strftime("%Y-%m-%d")
         d_label = d_obj.strftime("%b %d (%a)")
@@ -814,9 +845,9 @@ def _format_poly_closed_lines(
         return []
     display_trades = trades if max_items is None or len(trades) <= max_items else list(reversed(trades[-max_items:]))
     if max_items is not None and len(trades) > max_items:
-        header = f"📋 <b>{header_label} (Latest {max_items} of {len(trades)}):</b>"
+        header = f"🎫 <b>{header_label} (Latest {max_items} of {len(trades)}):</b>"
     else:
-        header = f"📋 <b>{header_label} ({len(trades)}):</b>"
+        header = f"🎫 <b>{header_label} ({len(trades)}):</b>"
 
     lines = [header]
     for idx, t in enumerate(display_trades, 1):
@@ -831,9 +862,9 @@ def _format_poly_closed_lines(
         res_badge = f"✅ WIN ({t.exit_reason})" if t.pnl_usd > 0 else f"🛑 LOSS ({t.exit_reason})"
         p_icon = "🟢" if t.pnl_usd > 0 else "🔴"
         lines.append(
-            f"   <b>{idx}. {html.escape(short_q)}</b> (BUY {t.side}) — <b>{res_badge}</b>\n"
-            f"      ⏰ Taken: <code>{html.escape(t_taken)}</code>{conf_tag} | <code>{t.entry_price * 100:.1f}¢ → {t.exit_price * 100:.1f}¢</code>\n"
-            f"      💵 Result: {p_icon} <b>{_fmt_poly_signed_usd(t.pnl_usd)} ({t_sign}{t.pnl_pct:.1f}%)</b>"
+            f"   <b>{idx}. {html.escape(short_q)}</b> (BET {t.side}) — <b>{res_badge}</b>\n"
+            f"      ⏰ Taken: <code>{html.escape(t_taken)}</code>{conf_tag} | Stake: <code>${t.bet_size_usd:,.2f}</code> | <code>{t.entry_price * 100:.1f}¢ → {t.exit_price * 100:.1f}¢</code>\n"
+            f"      💵 Payout PnL: {p_icon} <b>{_fmt_poly_signed_usd(t.pnl_usd)} ({t_sign}{t.pnl_pct:.1f}%)</b>"
         )
     lines.append("")
     return lines
@@ -843,7 +874,7 @@ def _format_poly_ongoing_lines(open_positions: list[PolyPosition], time_ref_date
     """Format currently open Polymarket positions with live share prices and floating PnL."""
     if not open_positions:
         return []
-    lines = [f"⏳ <b>Ongoing Predictions Still On ({len(open_positions)}):</b>"]
+    lines = [f"⏳ <b>Live Open Prediction Bets ({len(open_positions)}):</b>"]
     total_floating_pnl = 0.0
     for idx, pos in enumerate(open_positions, 1):
         short_q = pos.question[:42] + "..." if len(pos.question) > 42 else pos.question
@@ -861,12 +892,12 @@ def _format_poly_ongoing_lines(open_positions: list[PolyPosition], time_ref_date
         fl_sign = "+" if fl_usd >= 0 else ""
         fl_icon = "🟢" if fl_usd >= 0 else "🔴"
         lines.append(
-            f"   <b>{idx}. {html.escape(short_q)}</b> (BUY {pos.side}) — ⚡ <b>ONGOING</b>\n"
-            f"      ⏰ Taken: <code>{html.escape(t_taken)}</code>{conf_tag} | <code>{pos.entry_price * 100:.1f}¢ → {curr_p * 100:.1f}¢</code>\n"
-            f"      📊 PnL So Far: {fl_icon} <b>{_fmt_poly_signed_usd(fl_usd)} ({fl_sign}{fl_pct:.1f}%)</b>"
+            f"   <b>{idx}. {html.escape(short_q)}</b> (BET {pos.side}) — ⚡ <b>LIVE</b>\n"
+            f"      ⏰ Taken: <code>{html.escape(t_taken)}</code>{conf_tag} | Stake: <code>${pos.bet_size_usd:,.2f}</code> | <code>{pos.entry_price * 100:.1f}¢ → {curr_p * 100:.1f}¢</code>\n"
+            f"      📊 Live Odds PnL: {fl_icon} <b>{_fmt_poly_signed_usd(fl_usd)} ({fl_sign}{fl_pct:.1f}%)</b>"
         )
     tot_fl_icon = "🟢" if total_floating_pnl >= 0 else "🔴"
-    lines.append(f"   📈 <b>Total Ongoing PnL So Far:</b> {tot_fl_icon} <b>{_fmt_poly_signed_usd(total_floating_pnl)}</b>")
+    lines.append(f"   📈 <b>Total Open Prediction PnL So Far:</b> {tot_fl_icon} <b>{_fmt_poly_signed_usd(total_floating_pnl)}</b>")
     lines.append("")
     return lines
 
@@ -883,24 +914,24 @@ def _format_poly_rankings(
     sorted_wins = sorted(wins, key=lambda t: t.pnl_usd, reverse=True)
     sorted_losses = sorted(losses, key=lambda t: t.pnl_usd)
 
-    lines = [f"🌟 <b>Top Winning Predictions {suffix_title}:</b>"]
+    lines = [f"🏆 <b>Top Winning Predictions {suffix_title}:</b>"]
     if sorted_wins:
         for t in sorted_wins[:4]:
             short_q = t.question[:40] + "..." if len(t.question) > 40 else t.question
             lines.append(
-                f"   • <b>{html.escape(short_q)}</b> (BUY {t.side})\n"
+                f"   • <b>{html.escape(short_q)}</b> (BET {t.side})\n"
                 f"     <code>{t.entry_price * 100:.1f}¢ → {t.exit_price * 100:.1f}¢</code> | 🟢 <b>+${t.pnl_usd:,.2f}</b> (+{t.pnl_pct:.1f}% | {t.exit_reason})"
             )
     else:
         lines.append(f"   • <i>None with positive PnL {period_noun}</i>")
 
     lines.append("")
-    lines.append(f"⚠️ <b>Underperforming Predictions {suffix_title}:</b>")
+    lines.append(f"📉 <b>Losing Predictions {suffix_title}:</b>")
     if sorted_losses:
         for t in sorted_losses[:3]:
             short_q = t.question[:40] + "..." if len(t.question) > 40 else t.question
             lines.append(
-                f"   • <b>{html.escape(short_q)}</b> (BUY {t.side})\n"
+                f"   • <b>{html.escape(short_q)}</b> (BET {t.side})\n"
                 f"     <code>{t.entry_price * 100:.1f}¢ → {t.exit_price * 100:.1f}¢</code> | 🔴 <b>-${abs(t.pnl_usd):,.2f}</b> ({t.pnl_pct:.1f}% | {t.exit_reason})"
             )
     else:
@@ -915,7 +946,7 @@ def _build_poly_period_summary_report(
     target_date: str | None = None,
     user_id: int | str | None = None,
 ) -> tuple[str, dict]:
-    """Build a 1-day or multi-day Polymarket summary report sharing one pipeline."""
+    """Build a 1-day or multi-day Polymarket prediction report distinct from crypto trading."""
     uid = _clean_uid(user_id)
     try:
         check_open_poly_trades(user_id=uid)
@@ -936,14 +967,14 @@ def _build_poly_period_summary_report(
             if t.exit_date == end_str or (t.entry_time and t.entry_time.startswith(end_str))
         ]
         lines = [
-            "📅 <b>POLYMARKET END-OF-DAY SUMMARY</b>",
-            f"<i>Date: {html.escape(end_str)} (UTC)</i>",
+            "🔮 <b>POLYMARKET END-OF-DAY SUMMARY</b>",
+            f"<i>Prediction Trades Only (Separate from Crypto) · {html.escape(end_str)} (UTC)</i>",
             "━━━━━━━━━━━━━━━━━━━━",
         ]
-        empty_msg = "ℹ️ <i>No predictions were taken or closed on this day yet.</i>"
+        empty_msg = "ℹ️ <i>No prediction bets were taken or settled on this day yet.</i>"
         pnl_label = "Daily Realized PnL:"
-        count_label = "Predictions Today:"
-        closed_header = "Closed Predictions Today"
+        count_label = "Prediction Bets Today:"
+        closed_header = "Settled Predictions Today"
         time_ref_date = end_str
         max_closed = None
         suffix_title = "Today"
@@ -952,14 +983,14 @@ def _build_poly_period_summary_report(
         date_set = {d.strftime("%Y-%m-%d") for d in dates}
         period_trades = [t for t in ustate.closed_trades if _get_poly_trade_date(t) in date_set]
         lines = [
-            f"🗓️ <b>POLYMARKET {len(dates)}-DAY SUMMARY</b>",
-            f"<i>Period: {html.escape(start_str)} → {html.escape(end_str)} (UTC)</i>",
+            f"🔮 <b>POLYMARKET {len(dates)}-DAY SUMMARY — PREDICTION TRADES</b>",
+            f"<i>Prediction Markets Only (Separate from Crypto) · {html.escape(start_str)} → {html.escape(end_str)} (UTC)</i>",
             "━━━━━━━━━━━━━━━━━━━━",
         ]
-        empty_msg = f"ℹ️ <i>No predictions were taken or closed in the past {len(dates)} days yet.</i>"
-        pnl_label = f"{len(dates)}-Day Realized PnL:"
-        count_label = f"Predictions ({len(dates)}d):"
-        closed_header = f"Closed Predictions ({len(dates)}d)"
+        empty_msg = f"ℹ️ <i>No prediction bets were taken or settled in the past {len(dates)} days yet.</i>"
+        pnl_label = f"Prediction {len(dates)}-Day Realized PnL:"
+        count_label = f"Prediction Bets ({len(dates)}d):"
+        closed_header = f"Settled Predictions ({len(dates)}d)"
         time_ref_date = ""
         max_closed = 12
         suffix_title = f"({len(dates)}d)"
@@ -973,18 +1004,17 @@ def _build_poly_period_summary_report(
         all_losses = [t for t in all_closed if t.pnl_usd < 0]
         all_wr = (len(all_wins) / len(all_closed) * 100.0) if all_closed else 0.0
         all_pnl = sum(t.pnl_usd for t in all_closed)
-        all_sign = "+" if all_pnl >= 0 else ""
 
         lines.append(empty_msg)
         lines.append("")
-        lines.append(f"💼 <b>Current Prediction Balance:</b> <code>${ustate.virtual_balance:,.2f}</code>")
-        lines.append(f"💵 <b>Bet Amount Per Pick:</b> <code>${ustate.bet_size_usd:,.2f}</code>")
-        lines.append("⚡ <b>Active Predictions Running:</b> <code>0</code>")
+        lines.append(f"🏦 <b>Prediction Wallet Balance:</b> <code>${ustate.virtual_balance:,.2f}</code>")
+        lines.append(f"💵 <b>Bet Stake Per Pick:</b> <code>${ustate.bet_size_usd:,.2f}</code>")
+        lines.append("🔮 <b>Active Prediction Bets:</b> <code>0</code>")
         if all_closed:
             lines.append("")
             lines.append("🏆 <b>All-Time Prediction Record:</b>")
-            lines.append(f"• <b>Closed Bets:</b> <code>{len(all_closed)}</code> (<code>{len(all_wins)}W - {len(all_losses)}L</code> | <b>{all_wr:.1f}% WR</b>)")
-            lines.append(f"• <b>Total Realized PnL:</b> <code>{all_sign}${all_pnl:,.2f}</code>")
+            lines.append(f"• <b>Settled Bets:</b> <code>{len(all_closed)}</code> (<code>{len(all_wins)}W - {len(all_losses)}L</code> | <b>{all_wr:.1f}% WR</b>)")
+            lines.append(f"• <b>Total Prediction PnL:</b> <code>{_fmt_poly_signed_usd(all_pnl)}</code>")
         return "\n".join(lines).strip(), kb
 
     total_closed = len(period_trades)
@@ -994,24 +1024,21 @@ def _build_poly_period_summary_report(
 
     period_pnl_usd = sum(t.pnl_usd for t in period_trades)
     pnl_icon = "🟢" if period_pnl_usd >= 0 else "🔴"
+    total_staked = sum(t.bet_size_usd for t in period_trades)
+    roi_pct = (period_pnl_usd / total_staked) * 100.0 if total_staked > 0 else 0.0
+    roi_sign = "+" if roi_pct >= 0 else ""
 
-    lines.append(f"💰 <b>{pnl_label}</b> {pnl_icon} <b>{_fmt_poly_signed_usd(period_pnl_usd)}</b>")
-    lines.append(f"💼 <b>Current Balance:</b> <code>${ustate.virtual_balance:,.2f}</code>")
-    lines.append(f"🎯 <b>Win Rate:</b> <code>{win_rate:.1f}%</code> (<b>{len(wins)}</b> Wins / <b>{len(losses)}</b> Losses)")
-    lines.append(f"📊 <b>{count_label}</b> <code>{total_closed + len(open_positions)}</code> (<code>{total_closed}</code> Closed | <code>{len(open_positions)}</code> Ongoing)")
-    if not is_daily and total_closed > 0:
-        tp1_hits = sum(1 for t in period_trades if t.exit_reason == "TP1_HIT")
-        res_wins = sum(1 for t in period_trades if t.exit_reason == "RESOLVED_WIN")
-        manual_closes = sum(1 for t in period_trades if t.exit_reason == "MANUAL_CLOSE")
-        sl_hits = sum(1 for t in period_trades if t.exit_reason == "SL_HIT")
-        res_losses = sum(1 for t in period_trades if t.exit_reason == "RESOLVED_LOSS")
-        exit_parts = [f"<code>{tp1_hits}</code> TP1", f"<code>{res_wins}</code> Resolved Win"]
-        if manual_closes:
-            exit_parts.append(f"<code>{manual_closes}</code> Manual")
-        exit_parts.append(f"<code>{sl_hits}</code> SL")
-        if res_losses:
-            exit_parts.append(f"<code>{res_losses}</code> Resolved Loss")
-        lines.append(f"📌 <b>Exit Breakdown:</b> {' | '.join(exit_parts)}")
+    lines.append(f"🎟️ <b>{pnl_label}</b> {pnl_icon} <b>{_fmt_poly_signed_usd(period_pnl_usd)}</b>")
+    lines.append(f"🏦 <b>Prediction Wallet Balance:</b> <code>${ustate.virtual_balance:,.2f}</code>")
+    lines.append(f"🎯 <b>Prediction Win Rate:</b> <code>{win_rate:.1f}%</code> (<b>{len(wins)}</b> Wins / <b>{len(losses)}</b> Losses)")
+    if total_closed > 0:
+        lines.append(f"💵 <b>Total Staked:</b> <code>${total_staked:,.2f}</code> (<b>ROI: {roi_sign}{roi_pct:.1f}%</b>)")
+    lines.append(f"📊 <b>{count_label}</b> <code>{total_closed + len(open_positions)}</code> (<code>{total_closed}</code> Settled | <code>{len(open_positions)}</code> Live)")
+    side_split_line = _format_poly_side_split(period_trades)
+    if side_split_line:
+        lines.append(side_split_line)
+    if total_closed > 0:
+        lines.append(_format_poly_exit_breakdown(period_trades))
     lines.append("")
 
     if not is_daily:
@@ -1023,8 +1050,8 @@ def _build_poly_period_summary_report(
         lines.extend(_format_poly_rankings(wins, losses, suffix_title, period_noun))
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append(f"⚡ <b>Predictions Still Running:</b> <code>{len(open_positions)}</code>")
-    lines.append("<i>Send <code>/pstatus</code> to inspect active predictions.</i>")
+    lines.append(f"🔮 <b>Open Prediction Bets Running:</b> <code>{len(open_positions)}</code>")
+    lines.append("<i>Send <code>/pstatus</code> to inspect open prediction bets &amp; cash-out targets.</i>")
 
     return "\n".join(lines).strip(), kb
 

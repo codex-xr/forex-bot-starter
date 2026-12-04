@@ -925,10 +925,11 @@ class TestPendingLimitOrders:
         _save_paper_store(store)
 
         report = get_weekly_summary_report(days=7, target_date="2026-12-04", user_id=user)
-        assert "7-DAY PERFORMANCE SUMMARY" in report
+        assert "CRYPTO &amp; MEMECOIN — 7-DAY PERFORMANCE SUMMARY" in report
         assert "2026-11-28 → 2026-12-04 (UTC)" in report
         assert "+$130.00" in report
         assert "999" not in report
+        assert "Long vs Short:" in report
         assert "Day-by-Day PnL (Last 7 Days):" in report
         assert "BTC" in report
         assert "SOL" in report
@@ -938,14 +939,16 @@ class TestPendingLimitOrders:
         kb_flat = [btn["callback_data"] for row in get_crypto_menu_keyboard()["inline_keyboard"] for btn in row]
         assert "/weekly" in kb_flat
 
-        # Admin /weekly and /summary 7d handlers dispatch weekly report
+        # Admin /weekly and /summary 7d handlers dispatch weekly report with Prediction cross-switch
         with patch("bot.paper_engine.check_open_trades"), \
              patch("bot.telegram_commands.send_telegram_message") as mock_send:
             handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/weekly"})
-            assert "7-DAY PERFORMANCE SUMMARY" in mock_send.call_args[0][0]
+            assert "CRYPTO &amp; MEMECOIN — 7-DAY PERFORMANCE SUMMARY" in mock_send.call_args[0][0]
+            admin_cbs = [btn["callback_data"] for row in mock_send.call_args[1]["reply_markup"]["inline_keyboard"] for btn in row]
+            assert "/pweekly" in admin_cbs
             mock_send.reset_mock()
             handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/summary 7d"})
-            assert "7-DAY PERFORMANCE SUMMARY" in mock_send.call_args[0][0]
+            assert "CRYPTO &amp; MEMECOIN — 7-DAY PERFORMANCE SUMMARY" in mock_send.call_args[0][0]
 
 
 
