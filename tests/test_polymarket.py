@@ -145,12 +145,12 @@ class TestKalshiSignalEngine:
             "title": "Arsenal wins",
             "yes_sub_title": "Arsenal",
             "status": "active",
-            "yes_bid_dollars": "0.6050",
-            "yes_ask_dollars": "0.6150",
+            "yes_bid_dollars": "0.3850",
+            "yes_ask_dollars": "0.3950",
             "volume_24h_fp": "120000.00",
             "open_interest_fp": "45000.00",
-            "oneDayPriceChange": 0.04,
-            "oneWeekPriceChange": 0.06,
+            "oneDayPriceChange": -0.04,
+            "oneWeekPriceChange": -0.06,
         }]
         msg, picks = scan_kalshi_signals(query="football", limit=5, min_confidence=65, user_id=777002)
         assert len(picks) == 1
@@ -369,8 +369,8 @@ class TestThreeTierAccessControlAndMenus:
         assert side_rng is None
 
         # 3. Correlated sports game props (same DALSEA game) & same-day BTC brackets deduplicate cleanly
-        nfl1 = dict(SAMPLE_MARKET_RAW, ticker="KXNFLTOTAL-26DEC07DALSEA-55", event_ticker="KXNFLTOTAL-26DEC07DALSEA", title="Over 54.5 points", yes_sub_title="Over 54.5", _event_category="Sports", strike_type="", yes_bid_dollars="0.58", yes_ask_dollars="0.59", volume_24h_fp="120000.0")
-        nfl2 = dict(SAMPLE_MARKET_RAW, ticker="KXNFLSPREAD-26DEC07DALSEA-SEA7", event_ticker="KXNFLSPREAD-26DEC07DALSEA", title="Seattle wins by over 6.5 points", yes_sub_title="Seattle by 6.5+", _event_category="Sports", strike_type="", yes_bid_dollars="0.56", yes_ask_dollars="0.57", volume_24h_fp="95000.0")
+        nfl1 = dict(SAMPLE_MARKET_RAW, ticker="KXNFLTOTAL-26DEC07DALSEA-55", event_ticker="KXNFLTOTAL-26DEC07DALSEA", title="Over 54.5 points", yes_sub_title="Over 54.5", _event_category="Sports", strike_type="", yes_bid_dollars="0.41", yes_ask_dollars="0.42", oneHourPriceChange=-0.015, oneDayPriceChange=-0.06, oneWeekPriceChange=-0.11, volume_24h_fp="120000.0")
+        nfl2 = dict(SAMPLE_MARKET_RAW, ticker="KXNFLSPREAD-26DEC07DALSEA-SEA7", event_ticker="KXNFLSPREAD-26DEC07DALSEA", title="Seattle wins by over 6.5 points", yes_sub_title="Seattle by 6.5+", _event_category="Sports", strike_type="", yes_bid_dollars="0.43", yes_ask_dollars="0.44", oneHourPriceChange=-0.015, oneDayPriceChange=-0.06, oneWeekPriceChange=-0.11, volume_24h_fp="95000.0")
         btc1 = dict(SAMPLE_MARKET_RAW, ticker="KXBTCD-26DEC0717-T60000", event_ticker="KXBTCD-26DEC0717", title="Bitcoin price on Dec 7, 2026?", yes_sub_title="$60,000 or above", yes_bid_dollars="0.55", yes_ask_dollars="0.56", volume_24h_fp="160000.0")
         btc2 = dict(SAMPLE_MARKET_RAW, ticker="KXBTCD-26DEC0717-T62000", event_ticker="KXBTCD-26DEC0717", title="Bitcoin price on Dec 7, 2026?", yes_sub_title="$62,000 or above", yes_bid_dollars="0.56", yes_ask_dollars="0.57", volume_24h_fp="150000.0")
 
@@ -534,4 +534,120 @@ class TestThreeTierAccessControlAndMenus:
             k_kb = mock_kalshi_send.call_args_list[-1][1]["reply_markup"]["inline_keyboard"]
             assert len(k_kb[0][0]["callback_data"].encode("utf-8")) <= 64
             assert k_kb[0][0]["callback_data"] == "poly_enter:1"
+
+
+class TestKalshiSignalTrapGuards:
+    def test_rejects_flat_consensus_dead_zone_and_wide_spread(self):
+        # Zero-momentum 55c favorite must NOT receive free points in default scans
+        flat_leader = {
+            "ticker": "KXCPI-26DEC-T0.2",
+            "title": "CPI above 0.2%?",
+            "_event_category": "Economics",
+            "status": "active",
+            "yes_bid_dollars": "0.5450",
+            "yes_ask_dollars": "0.5550",
+            "volume_24h_fp": "85000.00",
+            "open_interest_fp": "25000.00",
+            "oneHourPriceChange": 0.0,
+            "oneDayPriceChange": 0.0,
+            "oneWeekPriceChange": 0.0,
+        }
+        assert evaluate_kalshi_market(flat_leader, check_crypto_live=False) is None
+
+        # Wide 5c spread rejected in strict mode even with momentum
+        wide_book = dict(flat_leader, yes_bid_dollars="0.5250", yes_ask_dollars="0.5750", oneDayPriceChange=0.04)
+        assert evaluate_kalshi_market(wide_book, check_crypto_live=False) is None
+
+        # Tight 1c spread + real momentum leader passes cleanly
+        good_leader = dict(flat_leader, oneDayPriceChange=0.03, oneWeekPriceChange=0.04)
+        sig = evaluate_kalshi_market(good_leader, check_crypto_live=False)
+        assert sig is not None and sig.side == "YES" and sig.confidence >= 70
+
+    def test_blocks_sports_yes_retail_trap_allows_sports_no(self):
+        # Sports YES hype rejected automatically; Sports NO sharp fade accepted; explicit YES override allowed
+        sports_yes = {
+            "ticker": "KXNFLGAME-26DEC14KCBUF-KC",
+            "event_ticker": "KXNFLGAME-26DEC14KCBUF",
+            "_event_category": "Sports",
+            "title": "Kansas City wins",
+            "yes_sub_title": "Kansas City",
+            "status": "active",
+            "yes_bid_dollars": "0.5800",
+            "yes_ask_dollars": "0.5900",
+            "volume_24h_fp": "120000.00",
+            "open_interest_fp": "40000.00",
+            "oneHourPriceChange": 0.015,
+            "oneDayPriceChange": 0.05,
+            "oneWeekPriceChange": 0.07,
+        }
+        assert evaluate_kalshi_market(sports_yes, check_crypto_live=False) is None
+        assert evaluate_kalshi_market(sports_yes, check_crypto_live=False, preferred_side="YES") is not None
+
+        sports_no = dict(
+            sports_yes,
+            yes_bid_dollars="0.4100",
+            yes_ask_dollars="0.4200",
+            oneHourPriceChange=-0.015,
+            oneDayPriceChange=-0.05,
+            oneWeekPriceChange=-0.07,
+        )
+        sig_no = evaluate_kalshi_market(sports_no, check_crypto_live=False)
+        assert sig_no is not None and sig_no.side == "NO"
+
+    def test_entertainment_novelty_excluded_by_default(self):
+        rt_market = {
+            "ticker": "KXRT-TOY-94",
+            "title": "Toy Story 5 Rotten Tomatoes score above 94?",
+            "status": "active",
+            "yes_bid_dollars": "0.4500",
+            "yes_ask_dollars": "0.4600",
+            "volume_24h_fp": "45000.00",
+            "open_interest_fp": "18000.00",
+            "oneHourPriceChange": 0.01,
+            "oneDayPriceChange": 0.04,
+            "oneWeekPriceChange": 0.05,
+        }
+        assert evaluate_kalshi_market(rt_market, check_crypto_live=False) is None
+        sig_explicit = evaluate_kalshi_market(rt_market, check_crypto_live=False, allow_novelty=True)
+        assert sig_explicit is not None and sig_explicit.category == "Entertainment"
+
+    @patch("bot.poly_paper_engine.send_telegram_message")
+    @patch("bot.poly_paper_engine.get_live_share_price")
+    def test_macro_pre_close_exit_protects_before_announcement(self, mock_live_price, mock_send):
+        import time as _time
+        from datetime import datetime, timedelta, timezone
+        from bot.polymarket_engine import PolymarketSignal
+
+        soon_iso = (datetime.now(timezone.utc) + timedelta(minutes=45)).isoformat().replace("+00:00", "Z")
+        macro_raw = {
+            "ticker": "KXCPI-26DEC-T0.2",
+            "title": "Will CPI rise more than 0.2%?",
+            "_event_category": "Economics",
+            "close_time": soon_iso,
+            "status": "active",
+            "yes_bid_dollars": "0.5500",
+            "yes_ask_dollars": "0.5600",
+            "volume_24h_fp": "95000.00",
+            "open_interest_fp": "30000.00",
+            "oneHourPriceChange": 0.01,
+            "oneDayPriceChange": 0.03,
+            "oneWeekPriceChange": 0.05,
+        }
+        sig = evaluate_kalshi_market(macro_raw, check_crypto_live=False)
+        assert sig is not None
+        assert sig.close_ts > _time.time()
+
+        ok, _, pos = open_poly_trade(sig, user_id=777020)
+        assert ok and pos is not None and pos.close_ts == sig.close_ts
+
+        # Simulate market still open just inside 2h pre-release window -> PRE_CLOSE_EXIT closes cleanly
+        mock_live_price.return_value = (0.585, False, None)
+        alerts = check_open_poly_trades(user_id=777020)
+        assert len(alerts) == 1
+        assert "PRE-RELEASE EXIT" in alerts[0]
+        from bot.poly_paper_engine import _load_poly_store
+        state = _load_poly_store(force=True).get_user_state("777020")
+        assert len(state.positions) == 0
+        assert state.closed_trades[-1].exit_reason == "PRE_CLOSE_EXIT"
+
 

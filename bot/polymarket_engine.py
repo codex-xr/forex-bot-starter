@@ -196,6 +196,7 @@ class PolymarketSignal:
     slug: str = ""
     event_title: str = ""
     group_item: str = ""
+    close_ts: float = 0.0
 
     @property
     def url(self) -> str:
@@ -263,6 +264,15 @@ KalshiSignal = PolymarketSignal
 
 
 def _detect_category(question: str, raw_market: dict) -> str:
+    ev_title = str(raw_market.get("_event_title") or "").strip()
+    ticker = str(raw_market.get("ticker") or raw_market.get("id") or "").upper()
+    q_combined = f"{question} {ev_title} {ticker}".lower()
+
+    if ticker.startswith(("KXRT", "KXOSCAR", "KXEMMY", "KXGRAMMY", "KXBOX", "KXMENTION")) or any(
+        k in q_combined for k in ("rotten tomatoes", "box office", "best picture", "grammy", "emmy", "oscar winner")
+    ):
+        return "Entertainment"
+
     cat_field = str(raw_market.get("_event_category") or raw_market.get("category") or "").strip()
     if cat_field and cat_field.lower() not in ("other", "general", "none"):
         if cat_field.lower() in ("elections", "politics"):
@@ -271,21 +281,19 @@ def _detect_category(question: str, raw_market: dict) -> str:
             return "Economics & Macro"
         if cat_field.lower() == "climate and weather":
             return "Weather & Climate"
+        if cat_field.lower() in ("entertainment", "culture", "mentions"):
+            return "Entertainment"
         return cat_field
 
-    ev_title = str(raw_market.get("_event_title") or "").strip()
-    ticker = str(raw_market.get("ticker") or raw_market.get("id") or "").upper()
-    q = f"{question} {ev_title} {ticker}".lower()
-
-    if any(k in q for k in ("bitcoin", "btc", "ethereum", "eth", "solana", "sol", "crypto", "xrp", "doge", "satoshi", "kxbtc", "kxeth", "kxsol")):
+    if any(k in q_combined for k in ("bitcoin", "btc", "ethereum", "eth", "solana", "sol", "crypto", "xrp", "doge", "satoshi", "kxbtc", "kxeth", "kxsol")):
         return "Crypto"
-    if any(k in q for k in ("vs", "nba", "nfl", "ncaa", "premier league", "ufc", "champions league", "touchdown", "rebounds", "heisman", "kxnfl", "kxnba", "kxncaa", "kxepl", "kxnhl", "kxmlb")):
+    if any(k in q_combined for k in ("vs", "nba", "nfl", "ncaa", "premier league", "ufc", "champions league", "touchdown", "rebounds", "heisman", "kxnfl", "kxnba", "kxncaa", "kxepl", "kxnhl", "kxmlb")):
         return "Sports"
-    if any(k in q for k in ("trump", "election", "president", "senate", "congress", "governor", "prime minister", "tariffs", "executive order", "kxeo", "kxpres")):
+    if any(k in q_combined for k in ("trump", "election", "president", "senate", "congress", "governor", "prime minister", "tariffs", "executive order", "kxeo", "kxpres")):
         return "Politics"
-    if any(k in q for k in ("fed", "interest rate", "inflation", "cpi", "recession", "gdp", "s&p", "nasdaq", "kxcpi", "kxfed", "kxinx", "kxgdp")):
+    if any(k in q_combined for k in ("fed", "interest rate", "inflation", "cpi", "recession", "gdp", "s&p", "nasdaq", "kxcpi", "kxfed", "kxinx", "kxgdp")):
         return "Economics & Macro"
-    if any(k in q for k in ("temperature", "rain", "snow", "kxhigh", "kxlow", "weather")):
+    if any(k in q_combined for k in ("temperature", "rain", "snow", "kxhigh", "kxlow", "weather")):
         return "Weather & Climate"
     return "Trending Events"
 
@@ -757,6 +765,7 @@ def _extract_prices_vol_and_horizon(
 
     # Validate expiration / horizon (prop-firm friendly: skip nearly expired or multi-year locks)
     days_to_end: float | None = None
+    close_ts = 0.0
     end_date_str = str(raw.get("close_time") or raw.get("expected_expiration_time") or raw.get("endDate") or "").strip()
     if end_date_str:
         try:
@@ -768,7 +777,8 @@ def _extract_prices_vol_and_horizon(
             min_secs_left = 600 if allow_relaxed else 1800
             if not preferred_side and end_dt.timestamp() < (now_ts + min_secs_left):
                 return None
-            days_to_end = (end_dt.timestamp() - now_ts) / 86400.0
+            close_ts = float(end_dt.timestamp())
+            days_to_end = (close_ts - now_ts) / 86400.0
         except Exception:
             pass
 
@@ -802,7 +812,7 @@ def _extract_prices_vol_and_horizon(
     if not ((min_p <= yes_price <= max_p) or (min_p <= no_price <= max_p)):
         return None
 
-    max_spread = 0.08 if allow_relaxed else 0.065
+    max_spread = 0.055 if allow_relaxed else 0.04
     if spread > max_spread:
         return None
 
@@ -839,6 +849,7 @@ def _extract_prices_vol_and_horizon(
         "day_change": day_change,
         "week_change": week_change,
         "days_to_end": days_to_end,
+        "close_ts": close_ts,
         "min_p": min_p,
         "max_p": max_p,
     }
@@ -849,6 +860,7 @@ def evaluate_kalshi_market(
     check_crypto_live: bool = False,
     allow_relaxed: bool = False,
     preferred_side: str | None = None,
+    allow_novelty: bool = False,
 ) -> PolymarketSignal | None:
     """
     Scores a Kalshi market contract and returns a signal with Confidence %,
@@ -876,6 +888,8 @@ def evaluate_kalshi_market(
     max_p = norm["max_p"]
 
     category = _detect_category(question, raw)
+    if not allow_novelty and not preferred_side and category == "Entertainment":
+        return None
     strike_type = str(raw.get("strike_type") or "").strip().lower()
 
     vol_liq_ratio = vol_24h / max(liquidity, 1000.0)
@@ -893,6 +907,18 @@ def evaluate_kalshi_market(
         vol_reason = f"Liquid Kalshi market ({vol_24h:,.0f} contracts/24h)"
 
     pref = preferred_side.strip().upper() if preferred_side else None
+    crypto_side: str | None = None
+    crypto_reason: str = ""
+    crypto_checked = False
+
+    def _ensure_crypto_bias() -> tuple[str | None, str]:
+        nonlocal crypto_side, crypto_reason, crypto_checked
+        if not crypto_checked:
+            crypto_checked = True
+            if check_crypto_live and category == "Crypto":
+                crypto_side, crypto_reason = _get_crypto_spot_bias(question, strike_type=strike_type)
+        return crypto_side, crypto_reason
+
     passing_candidates: list[dict] = []
     for side_cand, p_cand, h_mom, d_mom, w_mom in (
         ("YES", yes_price, hour_change, day_change, week_change),
@@ -901,6 +927,10 @@ def evaluate_kalshi_market(
         if pref and side_cand != pref:
             continue
         if p_cand < min_p or p_cand > max_p:
+            continue
+        # Historically, retail hype pushes Sports YES into heavy negative expectancy (3/25 wins);
+        # restrict automated Sports signals to sharp NO fades unless explicitly requested.
+        if category == "Sports" and side_cand == "YES" and pref != "YES":
             continue
 
         if not allow_relaxed:
@@ -918,10 +948,16 @@ def evaluate_kalshi_market(
         score = 52.0 + vol_bonus
 
         if 0.52 <= p_cand <= max_p:
+            c_side, _ = _ensure_crypto_bias()
+            has_leader_mom = (d_mom >= 0.015 or w_mom >= 0.025)
+            has_relaxed_mom = (d_mom >= 0.008 or w_mom >= 0.015 or vol_24h >= 15000)
+            has_crypto_edge = (c_side == side_cand)
+            if not allow_relaxed and not (has_leader_mom or has_crypto_edge):
+                continue
+            if allow_relaxed and not (has_relaxed_mom or has_crypto_edge):
+                continue
             score += 8.0
-            cand_reasons.append(f"Consensus leader ({p_cand * 100:.0f}¢) with orderbook support")
-            if d_mom == 0.0 and w_mom == 0.0 and vol_24h >= 1500:
-                score += 4.5
+            cand_reasons.append(f"Momentum leader ({p_cand * 100:.0f}¢) with orderbook support")
         else:
             if d_mom >= 0.025 and w_mom >= 0.02:
                 score += 7.0
@@ -974,9 +1010,7 @@ def evaluate_kalshi_market(
     if not passing_candidates:
         return None
 
-    crypto_side, crypto_reason = (None, "")
-    if check_crypto_live and category == "Crypto":
-        crypto_side, crypto_reason = _get_crypto_spot_bias(question, strike_type=strike_type)
+    crypto_side, crypto_reason = _ensure_crypto_bias()
 
     for cand in passing_candidates:
         if cand["entry"] < 0.52:
@@ -1057,6 +1091,7 @@ def evaluate_kalshi_market(
         slug=market_id,
         event_title=ev_title,
         group_item=group_item,
+        close_ts=float(norm.get("close_ts") or 0.0),
     )
     _SIGNALS_BY_MARKET_ID[market_id] = sig
     return sig
@@ -1123,12 +1158,21 @@ def scan_kalshi_signals(
     filtered_markets.sort(key=lambda m: float(m.get("_pre_vol") or m.get("volume_24h_fp") or 0.0), reverse=True)
     _enrich_candidates_with_candles(filtered_markets, max_enrich=10)
 
+    allow_novelty_q = any(
+        k in clean_query for k in ("entertain", "movie", "film", "rotten", "oscar", "grammy", "emmy", "award", "mention")
+    )
+
     def _score_markets(markets_list: list[dict], allow_relaxed: bool, min_conf: int) -> list[PolymarketSignal]:
         out: list[PolymarketSignal] = []
         for m in markets_list:
             q_text = f"{m.get('title') or m.get('question') or ''} {m.get('yes_sub_title') or ''}".lower()
             is_crypto_q = any(k in q_text for k in ("bitcoin", "btc", "ethereum", "eth", "solana", "sol", "xrp", "doge"))
-            sig = evaluate_kalshi_market(m, check_crypto_live=is_crypto_q, allow_relaxed=allow_relaxed)
+            sig = evaluate_kalshi_market(
+                m,
+                check_crypto_live=is_crypto_q,
+                allow_relaxed=allow_relaxed,
+                allow_novelty=allow_novelty_q,
+            )
             if sig and sig.confidence >= min_conf:
                 out.append(sig)
         return out

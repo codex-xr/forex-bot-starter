@@ -40,6 +40,7 @@ class PolyPosition:
     entry_time: str
     entry_ts: float
     user_id: str = DEFAULT_POLY_USER_ID
+    close_ts: float = 0.0
 
 
 @dataclass
@@ -323,6 +324,7 @@ def open_poly_trade(
         entry_time=now.strftime("%Y-%m-%d %H:%M UTC"),
         entry_ts=now.timestamp(),
         user_id=uid,
+        close_ts=float(getattr(signal, "close_ts", 0.0) or 0.0),
     )
 
     ustate.positions[pos_id] = pos
@@ -423,6 +425,7 @@ def close_poly_trade(
         "SL_HIT": "🛑 <b>KALSHI STOP LOSS HIT — RISK CAPPED</b>",
         "RESOLVED_WIN": "🏆 <b>KALSHI EVENT RESOLVED — FULL $1.00 WIN!</b> 🎉",
         "RESOLVED_LOSS": "❌ <b>KALSHI EVENT RESOLVED — LOSS</b>",
+        "PRE_CLOSE_EXIT": "🛡️ <b>KALSHI PRE-RELEASE EXIT — GAP RISK AVOIDED</b>",
         "MANUAL_CLOSE": "💼 <b>KALSHI PREDICTION CASHED OUT</b>",
     }
     header = header_Map.get(reason, "💼 <b>KALSHI PREDICTION CLOSED</b>")
@@ -506,6 +509,13 @@ def check_open_poly_trades(user_id: int | str | None = None) -> list[str]:
             elif curr_price <= pos.sl:
                 trigger_reason = "SL_HIT"
                 exit_p = pos.sl
+            elif (
+                getattr(pos, "category", "") == "Economics & Macro"
+                and getattr(pos, "close_ts", 0.0) > 0
+                and (pos.close_ts - time.time()) <= 7200
+            ):
+                trigger_reason = "PRE_CLOSE_EXIT"
+                exit_p = curr_price
 
             if trigger_reason:
                 ok, alert_msg, _ = close_poly_trade(
@@ -595,6 +605,18 @@ def get_poly_status_report(user_id: int | str | None = None) -> tuple[str, dict 
                 continue
         elif curr_p <= pos.sl:
             ok, alert_msg, _ = close_poly_trade(pos_id, exit_price=pos.sl, reason="SL_HIT", user_id=uid)
+            if ok:
+                try:
+                    send_telegram_message(alert_msg, chat_id=uid)
+                except Exception:
+                    pass
+                continue
+        elif (
+            getattr(pos, "category", "") == "Economics & Macro"
+            and getattr(pos, "close_ts", 0.0) > 0
+            and (pos.close_ts - time.time()) <= 7200
+        ):
+            ok, alert_msg, _ = close_poly_trade(pos_id, exit_price=curr_p, reason="PRE_CLOSE_EXIT", user_id=uid)
             if ok:
                 try:
                     send_telegram_message(alert_msg, chat_id=uid)
