@@ -251,10 +251,10 @@ def set_poly_bet_size(amount: float, user_id: int | str | None = None) -> tuple[
     ustate.bet_size_usd = round(float(amount), 2)
     _save_poly_store(store)
     return True, (
-        f"✅ <b>Polymarket Bet Amount Updated!</b>\n\n"
+        f"✅ <b>Kalshi Bet Amount Updated!</b>\n\n"
         f"• <b>New Bet Per Pick:</b> <code>${ustate.bet_size_usd:,.2f}</code>\n"
         f"• <b>Prediction Wallet Balance:</b> <code>${ustate.virtual_balance:,.2f}</code>\n\n"
-        f"<i>Every new prediction you enter via <code>/poly</code> or <code>/penter</code> will now use <code>${ustate.bet_size_usd:,.2f}</code>.</i>"
+        f"<i>Every new prediction you enter via <code>/poly</code>, <code>/kalshi</code>, or <code>/penter</code> will now use <code>${ustate.bet_size_usd:,.2f}</code>.</i>"
     )
 
 
@@ -269,7 +269,7 @@ def reset_poly_wallet(starting_balance: float = 100.0, user_id: int | str | None
     ustate.closed_trades.clear()
     _save_poly_store(store)
     return True, (
-        f"🔄 <b>Polymarket Paper Wallet Reset!</b>\n\n"
+        f"🔄 <b>Kalshi Paper Wallet Reset!</b>\n\n"
         f"• <b>Starting Balance:</b> <code>${ustate.virtual_balance:,.2f}</code>\n"
         f"• <b>Default Bet Size:</b> <code>${ustate.bet_size_usd:,.2f}</code>\n"
         f"• <b>Open Bets & History:</b> Cleared"
@@ -330,8 +330,9 @@ def open_poly_trade(
 
     side_emoji = "🟢" if signal.side == "YES" else "🔴"
     msg = (
-        f"🎯 <b>POLYMARKET PAPER BET OPENED!</b>\n\n"
+        f"🎯 <b>KALSHI PAPER BET OPENED!</b>\n\n"
         f"📌 <b>{html.escape(signal.question)}</b>\n"
+        f"• <b>Ticker:</b> <code>{html.escape(signal.market_id)}</code>\n"
         f"• <b>Pick:</b> {side_emoji} <b>BUY {signal.side}</b> (<code>{signal.confidence}%</code> Confidence)\n"
         f"• <b>Bet Amount:</b> <code>${bet_amt:,.2f}</code> (<code>{shares:.2f} shares</code>)\n"
         f"• <b>Entry Odds:</b> <code>{signal.entry_price * 100:.1f}¢</code> (<code>${signal.entry_price:.3f}</code>)\n"
@@ -353,7 +354,7 @@ def close_poly_trade(
     ustate = store.get_user_state(uid)
 
     if not ustate.positions:
-        return False, "ℹ️ You have no open Polymarket predictions to close.", None
+        return False, "ℹ️ You have no open Kalshi prediction bets to close.", None
 
     clean_t = str(target).strip().lstrip("#")
     found_key = None
@@ -418,13 +419,13 @@ def close_poly_trade(
 
     is_win = pnl_usd >= 0
     header_Map = {
-        "TP1_HIT": "✅ <b>POLYMARKET TP1 HIT — PROFIT LOCKED!</b> 💰",
-        "SL_HIT": "🛑 <b>POLYMARKET STOP LOSS HIT — RISK CAPPED</b>",
-        "RESOLVED_WIN": "🏆 <b>POLYMARKET EVENT RESOLVED — FULL $1.00 WIN!</b> 🎉",
-        "RESOLVED_LOSS": "❌ <b>POLYMARKET EVENT RESOLVED — LOSS</b>",
-        "MANUAL_CLOSE": "💼 <b>POLYMARKET PREDICTION CASHED OUT</b>",
+        "TP1_HIT": "✅ <b>KALSHI TP1 HIT — PROFIT LOCKED!</b> 💰",
+        "SL_HIT": "🛑 <b>KALSHI STOP LOSS HIT — RISK CAPPED</b>",
+        "RESOLVED_WIN": "🏆 <b>KALSHI EVENT RESOLVED — FULL $1.00 WIN!</b> 🎉",
+        "RESOLVED_LOSS": "❌ <b>KALSHI EVENT RESOLVED — LOSS</b>",
+        "MANUAL_CLOSE": "💼 <b>KALSHI PREDICTION CASHED OUT</b>",
     }
-    header = header_Map.get(reason, "💼 <b>POLYMARKET PREDICTION CLOSED</b>")
+    header = header_Map.get(reason, "💼 <b>KALSHI PREDICTION CLOSED</b>")
     sign = "+" if pnl_usd >= 0 else ""
     emoji_pnl = "🟢" if is_win else "🔴"
 
@@ -447,7 +448,7 @@ def close_all_poly_trades(user_id: int | str | None = None) -> tuple[int, str]:
     store = _load_poly_store(force=True)
     ustate = store.get_user_state(uid)
     if not ustate.positions:
-        return 0, "ℹ️ You have no open Polymarket predictions to close."
+        return 0, "ℹ️ You have no open Kalshi prediction bets to close."
 
     keys = list(ustate.positions.keys())
     total_pnl = 0.0
@@ -462,7 +463,7 @@ def close_all_poly_trades(user_id: int | str | None = None) -> tuple[int, str]:
     new_bal = store.get_user_state(uid).virtual_balance
     sign = "+" if total_pnl >= 0 else ""
     return count, (
-        f"✅ <b>Cashed Out All {count} Polymarket Predictions!</b>\n\n"
+        f"✅ <b>Cashed Out All {count} Kalshi Predictions!</b>\n\n"
         f"• <b>Net Realized PnL:</b> <code>{sign}${total_pnl:,.2f}</code>\n"
         f"• <b>Prediction Wallet Balance:</b> <code>${new_bal:,.2f}</code>"
     )
@@ -539,15 +540,15 @@ def get_poly_status_report(user_id: int | str | None = None) -> tuple[str, dict 
 
     if not ustate.positions:
         msg = (
-            f"🔮 <b>Polymarket Active Predictions (/pstatus)</b>\n"
+            f"🔮 <b>Kalshi Active Predictions (/pstatus)</b>\n"
             f"• <b>Wallet Balance:</b> <code>${ustate.virtual_balance:,.2f}</code>\n"
             f"• <b>Bet Size Per Pick:</b> <code>${ustate.bet_size_usd:,.2f}</code>\n\n"
             f"<i>You currently have no open predictions.</i>\n"
-            f"Send <code>/poly</code> to scan the Top 5 high-confidence picks!"
+            f"Send <code>/kalshi</code> (or <code>/poly</code>) to scan the Top 5 high-confidence picks!"
         )
         kb = {
             "inline_keyboard": [
-                [{"text": "🔮 Scan Top 5 Predictions (/poly)", "callback_data": "/poly"}],
+                [{"text": "🔮 Scan Top 5 Kalshi (/poly)", "callback_data": "/poly"}],
                 [
                     {"text": "📈 Daily Summary (/psummary)", "callback_data": "/psummary"},
                     {"text": "🗓️ 7-Day PnL (/pweekly)", "callback_data": "/pweekly"},
@@ -561,7 +562,7 @@ def get_poly_status_report(user_id: int | str | None = None) -> tuple[str, dict 
         return msg, kb
 
     lines = [
-        "🔮 <b>Active Polymarket Predictions (Watched 24/7)</b>",
+        "🔮 <b>Active Kalshi Predictions (Watched 24/7)</b>",
         f"💼 <b>Wallet Balance:</b> <code>${ustate.virtual_balance:,.2f}</code> | 🎯 <b>Bet Size:</b> <code>${ustate.bet_size_usd:,.2f}</code>",
         "",
     ]
@@ -617,8 +618,11 @@ def get_poly_status_report(user_id: int | str | None = None) -> tuple[str, dict 
         )
         lines.append("")
         short_q = pos.question[:22] + "..." if len(pos.question) > 22 else pos.question
+        cb_close = f"poly_close:{pos_id}"
+        if len(cb_close.encode("utf-8")) > 64:
+            cb_close = f"poly_close:{idx}"
         buttons.append([
-            {"text": f"💰 Cash Out #{idx}: {pos.side} ({sign}${pnl_usd:.2f})", "callback_data": f"poly_close:{pos_id}"}
+            {"text": f"💰 Cash Out #{idx}: {pos.side} ({sign}${pnl_usd:.2f})", "callback_data": cb_close}
         ])
 
     net_sign = "+" if total_floating_pnl >= 0 else ""
@@ -657,7 +661,7 @@ def get_poly_wallet_report(user_id: int | str | None = None) -> tuple[str, dict]
     growth_sign = "+" if net_growth_pct >= 0 else ""
 
     lines = [
-        "💼 <b>Polymarket Prediction Wallet (/pwallet)</b>",
+        "💼 <b>Kalshi Prediction Wallet (/pwallet)</b>",
         "",
         f"• <b>Current Balance:</b> <code>${ustate.virtual_balance:,.2f}</code> (<b>{growth_sign}{net_growth_pct:.1f}%</b>)",
         f"• <b>Starting Balance:</b> <code>${ustate.initial_balance:,.2f}</code>",
@@ -967,8 +971,8 @@ def _build_poly_period_summary_report(
             if t.exit_date == end_str or (t.entry_time and t.entry_time.startswith(end_str))
         ]
         lines = [
-            "🔮 <b>POLYMARKET END-OF-DAY SUMMARY</b>",
-            f"<i>Prediction Trades Only (Separate from Crypto) · {html.escape(end_str)} (UTC)</i>",
+            "🔮 <b>KALSHI END-OF-DAY SUMMARY</b>",
+            f"<i>Kalshi Prediction Trades Only (Separate from Crypto) · {html.escape(end_str)} (UTC)</i>",
             "━━━━━━━━━━━━━━━━━━━━",
         ]
         empty_msg = "ℹ️ <i>No prediction bets were taken or settled on this day yet.</i>"
@@ -983,8 +987,8 @@ def _build_poly_period_summary_report(
         date_set = {d.strftime("%Y-%m-%d") for d in dates}
         period_trades = [t for t in ustate.closed_trades if _get_poly_trade_date(t) in date_set]
         lines = [
-            f"🔮 <b>POLYMARKET {len(dates)}-DAY SUMMARY — PREDICTION TRADES</b>",
-            f"<i>Prediction Markets Only (Separate from Crypto) · {html.escape(start_str)} → {html.escape(end_str)} (UTC)</i>",
+            f"🔮 <b>KALSHI {len(dates)}-DAY SUMMARY — PREDICTION TRADES</b>",
+            f"<i>Kalshi Prediction Markets Only (Separate from Crypto) · {html.escape(start_str)} → {html.escape(end_str)} (UTC)</i>",
             "━━━━━━━━━━━━━━━━━━━━",
         ]
         empty_msg = f"ℹ️ <i>No prediction bets were taken or settled in the past {len(dates)} days yet.</i>"

@@ -212,7 +212,7 @@ def parse_duration(duration_str: str) -> tuple[int | None, str]:
 
 TIER_LABELS = {
     "crypto": "📈 Crypto & Memecoins Only",
-    "poly": "🔮 Polymarket Predictions Only",
+    "poly": "🔮 Kalshi Predictions Only",
     "both": "👑 All-Access Bundle (Crypto + Predictions)",
 }
 
@@ -221,7 +221,7 @@ def normalize_access_tier(tier_str: str | None) -> str:
     if not tier_str:
         return "crypto"
     s = _clean_target(str(tier_str)).lower()
-    if s in ("poly", "polymarket", "predict", "prediction", "predictions", "p"):
+    if s in ("poly", "polymarket", "kalshi", "predict", "prediction", "predictions", "p", "k"):
         return "poly"
     if s in ("both", "all", "bundle", "full", "vip_all", "b"):
         return "both"
@@ -249,7 +249,7 @@ def generate_key(duration_str: str = "30d", note: str = "", access_tier: str | N
         resolved_tier = normalize_access_tier(access_tier)
     elif clean_note:
         first_word = clean_note.split()[0].lower()
-        if first_word in ("crypto", "poly", "polymarket", "predict", "prediction", "predictions", "both", "all", "bundle"):
+        if first_word in ("crypto", "poly", "polymarket", "kalshi", "predict", "prediction", "predictions", "both", "all", "bundle"):
             resolved_tier = normalize_access_tier(first_word)
             clean_note = " ".join(clean_note.split()[1:]).strip()
 
@@ -730,7 +730,7 @@ def get_user_plan_report(chat_id: int | str) -> str:
     if is_admin(clean_id):
         return (
             "👑 <b>Account Status: Master Administrator</b>\n\n"
-            "• <b>Privilege:</b> Permanent Full Access (Crypto + Polymarket Predictions)\n"
+            "• <b>Privilege:</b> Permanent Full Access (Crypto + Kalshi Predictions)\n"
             "• <b>Admin Controls:</b> <code>/genkey</code>, <code>/users</code>, <code>/revoke</code>, <code>/unban</code>, <code>/grant</code>, <code>/keys</code>, <code>/broadcast</code>, <code>/schedule</code>, <code>/schedules</code>"
         )
 

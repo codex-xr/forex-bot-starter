@@ -10,9 +10,17 @@ from bot.access_control import (
 )
 from bot.polymarket_engine import (
     PolymarketSignal,
+    KalshiSignal,
     evaluate_polymarket_market,
+    evaluate_kalshi_market,
     scan_polymarket_signals,
+    scan_kalshi_signals,
     get_cached_signal,
+    get_live_share_price,
+    _MARKET_CACHE,
+    _CANDLE_MOM_CACHE,
+    _RECENT_SIGNALS_BY_USER,
+    _SIGNALS_BY_MARKET_ID,
 )
 from bot.poly_paper_engine import (
     _load_poly_store,
@@ -44,30 +52,38 @@ def clean_test_state(monkeypatch):
     _STORE["schedules"].clear()
     store = _load_poly_store()
     store.users.clear()
+    _MARKET_CACHE.clear()
+    _CANDLE_MOM_CACHE.clear()
+    _RECENT_SIGNALS_BY_USER.clear()
+    _SIGNALS_BY_MARKET_ID.clear()
 
 
 SAMPLE_MARKET_RAW = {
-    "id": "550011",
-    "question": "Will Bitcoin reach $100,000 this month?",
-    "category": "Crypto",
-    "outcomes": '["Yes", "No"]',
-    "outcomePrices": '["0.38", "0.62"]',
-    "volume24hr": 185000.0,
-    "liquidityNum": 62000.0,
+    "ticker": "KXBTCD-26DEC1017-T99999.99",
+    "event_ticker": "KXBTCD-26DEC1017",
+    "title": "Bitcoin price on Dec 10, 2026?",
+    "yes_sub_title": "$100,000 or above",
+    "strike_type": "greater",
+    "status": "active",
+    "_event_category": "Crypto",
+    "yes_bid_dollars": "0.3750",
+    "yes_ask_dollars": "0.3850",
+    "no_bid_dollars": "0.6150",
+    "no_ask_dollars": "0.6250",
+    "yes_bid_size_fp": "120.00",
+    "yes_ask_size_fp": "150.00",
+    "volume_24h_fp": "185000.00",
+    "open_interest_fp": "62000.00",
+    "previous_price_dollars": "0.3200",
+    "oneHourPriceChange": 0.015,
     "oneDayPriceChange": 0.06,
     "oneWeekPriceChange": 0.11,
-    "bestBid": 0.375,
-    "bestAsk": 0.385,
-    "active": True,
-    "closed": False,
-    "acceptingOrders": True,
-    "slug": "will-bitcoin-reach-100000",
 }
 
 
-class TestPolymarketSignalEngine:
+class TestKalshiSignalEngine:
     def test_evaluate_market_includes_confidence_pct_and_targets(self):
-        sig = evaluate_polymarket_market(SAMPLE_MARKET_RAW, check_crypto_live=False)
+        sig = evaluate_kalshi_market(SAMPLE_MARKET_RAW, check_crypto_live=False)
         assert sig is not None
         assert 70 <= sig.confidence <= 95
         assert sig.action in ("BUY YES", "BUY NO")
@@ -77,27 +93,33 @@ class TestPolymarketSignalEngine:
         assert sig.sl < sig.entry_price
         assert sig.tp1_roi_pct > 0
         assert sig.sl_roi_pct < 0
+        assert sig.url == "https://kalshi.com/markets/KXBTCD-26DEC1017-T99999.99"
 
         msg = sig.to_message(index=1, bet_size=10.0)
         assert f"{sig.confidence}%</code> CONFIDENCE" in msg
+        assert "KALSHI SIGNAL" in msg
         assert "TP 1 (Cash-Out):" in msg
         assert "Stop Loss:" in msg
 
-    @patch("bot.polymarket_engine.fetch_raw_polymarket_markets")
-    def test_scan_returns_top_5_sorted_by_confidence(self, mock_fetch):
+    @patch("bot.polymarket_engine._enrich_candidates_with_candles")
+    @patch("bot.polymarket_engine.fetch_raw_kalshi_markets")
+    def test_scan_returns_top_5_sorted_by_confidence(self, mock_fetch, mock_candles):
         markets = []
         for i in range(8):
             m = dict(SAMPLE_MARKET_RAW)
-            m["id"] = str(600000 + i)
-            m["question"] = f"Will Event #{i} happen by Friday?"
-            m["slug"] = f"will-event-{i}-happen"
-            m["volume24hr"] = 25000.0 * (i + 1)
+            m["ticker"] = f"KXCPI-26DEC-{i}"
+            m["event_ticker"] = f"KXCPI-26DEC-{i}"
+            m["title"] = f"Will Macro Event #{i} happen by Friday?"
+            m["yes_sub_title"] = ""
+            m["_event_category"] = "Economics"
+            m["volume_24h_fp"] = str(25000.0 * (i + 1))
             markets.append(m)
         mock_fetch.return_value = markets
 
-        msg, picks = scan_polymarket_signals(limit=5, min_confidence=65, user_id=777001, bet_size=10.0)
+        msg, picks = scan_kalshi_signals(limit=5, min_confidence=65, user_id=777001, bet_size=10.0)
         assert len(picks) == 5
         assert "TOP 5 HIGH-EDGE PICKS" in msg
+        assert "KALSHI PREDICTION ENGINE" in msg
         # Check descending confidence order
         for idx in range(len(picks) - 1):
             assert picks[idx].confidence >= picks[idx + 1].confidence
@@ -112,28 +134,27 @@ class TestPolymarketSignalEngine:
         assert cached_direct is not None
         assert cached_direct.market_id == picks[0].market_id
 
-    @patch("bot.polymarket_engine.fetch_raw_polymarket_markets")
-    def test_football_alias_matches_soccer_without_literal_word(self, mock_fetch):
+    @patch("bot.polymarket_engine._enrich_candidates_with_candles")
+    @patch("bot.polymarket_engine.fetch_raw_kalshi_markets")
+    def test_football_alias_matches_soccer_without_literal_word(self, mock_fetch, mock_candles):
         mock_fetch.return_value = [{
-            "id": "880011",
-            "question": "Will Arsenal win on 2026-11-22?",
-            "category": "Sports",
-            "outcomes": '["Yes", "No"]',
-            "outcomePrices": '["0.61", "0.39"]',
-            "volume24hr": 120000.0,
-            "liquidityNum": 45000.0,
+            "ticker": "KXEPLGAME-26DEC12ARSMCI-ARS",
+            "event_ticker": "KXEPLGAME-26DEC12ARSMCI",
+            "_event_title": "Arsenal vs Manchester City",
+            "_event_category": "Sports",
+            "title": "Arsenal wins",
+            "yes_sub_title": "Arsenal",
+            "status": "active",
+            "yes_bid_dollars": "0.6050",
+            "yes_ask_dollars": "0.6150",
+            "volume_24h_fp": "120000.00",
+            "open_interest_fp": "45000.00",
             "oneDayPriceChange": 0.04,
             "oneWeekPriceChange": 0.06,
-            "bestBid": 0.605,
-            "bestAsk": 0.615,
-            "active": True,
-            "closed": False,
-            "acceptingOrders": True,
-            "slug": "epl-ars-match",
         }]
-        msg, picks = scan_polymarket_signals(query="football", limit=5, min_confidence=65, user_id=777002)
+        msg, picks = scan_kalshi_signals(query="football", limit=5, min_confidence=65, user_id=777002)
         assert len(picks) == 1
-        assert picks[0].market_id == "880011"
+        assert picks[0].market_id == "KXEPLGAME-26DEC12ARSMCI-ARS"
 
 
 class TestSeparatePolymarketPaperWallet:
@@ -154,7 +175,7 @@ class TestSeparatePolymarketPaperWallet:
         assert ok_open is True
         assert pos is not None
         assert pos.bet_size_usd == 20.0
-        assert "POLYMARKET PAPER BET OPENED" in open_msg
+        assert "KALSHI PAPER BET OPENED" in open_msg
 
         # Close manually at TP1 price -> verify profit added to $100 wallet
         ok_close, close_msg, closed = close_poly_trade("1", exit_price=sig.tp1, reason="MANUAL_CLOSE", user_id=uid)
@@ -185,11 +206,11 @@ class TestSeparatePolymarketPaperWallet:
 
         # Verify daily summary report (/psummary) lists today's closed prediction, confidence, and profit
         sum_text, sum_kb = get_poly_daily_summary_report(user_id=uid)
-        assert "POLYMARKET END-OF-DAY SUMMARY" in sum_text
+        assert "KALSHI END-OF-DAY SUMMARY" in sum_text
         assert "Daily Realized PnL:" in sum_text
         assert f"Conf: <code>{sig.confidence}%</code>" in sum_text
         assert "Top Winning Predictions Today:" in sum_text
-        assert "Will Bitcoin reach $100,000" in sum_text
+        assert "Bitcoin price on Dec 10, 2026" in sum_text
         assert sum_kb is not None
 
         # Simulate a second trade hitting SL where live price gapped way down to 0.02 -> must exit at pos.sl!
@@ -321,46 +342,76 @@ class TestThreeTierAccessControlAndMenus:
         assert "Signal Confidence:" in close_msg
         assert "84%" in close_msg
 
-    def test_blocks_dead_submarkets_and_deduplicates_ornn_and_crypto_brackets(self):
-        # 1. Dead NBA player prop with $6 24h volume (or None 24h volume + huge lifetime vol) must be rejected
+    def test_blocks_parlays_dead_books_long_dated_and_deduplicates_sports_and_btc(self):
+        # 1. Dead/zero-liquidity book & multi-leg KXMVECROSS parlay must be rejected
         dead_prop = {
-            "id": "990001",
-            "question": "Keyonte George: Points O/U 19.5",
-            "category": "Sports",
-            "outcomes": '["Yes", "No"]',
-            "outcomePrices": '["0.58", "0.42"]',
-            "volume24hr": 6.0,
-            "volumeNum": 50000.0,
-            "liquidityNum": 5000.0,
-            "bestBid": 0.57,
-            "bestAsk": 0.59,
-            "active": True,
-            "closed": False,
-            "acceptingOrders": True,
-            "slug": "nba-prop-dead",
+            "ticker": "KXNBAPTS-26DEC07-G19",
+            "title": "Keyonte George: 20+ points",
+            "status": "active",
+            "yes_bid_dollars": "0.5700",
+            "yes_ask_dollars": "0.5900",
+            "volume_24h_fp": "6.00",
+            "open_interest_fp": "5000.00",
         }
-        assert evaluate_polymarket_market(dead_prop, check_crypto_live=False) is None
+        assert evaluate_kalshi_market(dead_prop, check_crypto_live=False) is None
 
-        dead_none_24h = dict(dead_prop, id="990002", volume24hr=None)
-        assert evaluate_polymarket_market(dead_none_24h, check_crypto_live=False) is None
+        parlay = dict(SAMPLE_MARKET_RAW, ticker="KXMVECROSSCATEGORY-S2026ABC-123")
+        assert evaluate_kalshi_market(parlay, check_crypto_live=False) is None
 
-        # 2. Range bracket "between $60,000 and $62,000" must NOT get bullish bias when BTC is near edge
+        # Ultra-long-dated 2045 contract rejected by prop-firm horizon guard
+        long_dated = dict(SAMPLE_MARKET_RAW, ticker="KXNEXTPM-45JAN01-ABC", close_time="2045-01-01T15:00:00Z")
+        assert evaluate_kalshi_market(long_dated, check_crypto_live=False) is None
+
+        # 2. Range bracket ("between" strike_type) must NOT get biased directional push when spot near edge
         from bot.polymarket_engine import _get_crypto_spot_bias, _CRYPTO_SPOT_CACHE
         _CRYPTO_SPOT_CACHE["BTC_USD"] = (10**12, ("bearish", 61662.0, 48.0, 1.4))
-        side_rng, _ = _get_crypto_spot_bias("Will the price of Bitcoin be between $60,000 and $62,000 on November 27?")
+        side_rng, _ = _get_crypto_spot_bias("BTC price on Dec 10? ($60,000 to $62,000)", strike_type="between")
         assert side_rng is None
 
-        # 3. Topic family deduplication collapses duplicate Ornn contracts & same-day BTC brackets
-        ornn1 = dict(SAMPLE_MARKET_RAW, id="991001", question="Will the average Ornn B200 rental price in Dec be above $3?", slug="ornn-b200-dec", outcomePrices='["0.65", "0.35"]')
-        ornn2 = dict(SAMPLE_MARKET_RAW, id="991002", question="Will the average Ornn H200 rental price in Jan be above $2?", slug="ornn-h200-jan", outcomePrices='["0.64", "0.36"]', volume24hr=120000.0)
-        btc1 = dict(SAMPLE_MARKET_RAW, id="991003", question="Will the price of Bitcoin be between $60,000 and $62,000 on November 27?", slug="btc-60-62-nov27", outcomePrices='["0.55", "0.45"]', volume24hr=160000.0)
-        btc2 = dict(SAMPLE_MARKET_RAW, id="991004", question="Will the price of Bitcoin be above $62,000 on November 27?", slug="btc-above-62-nov27", outcomePrices='["0.56", "0.44"]', volume24hr=150000.0)
+        # 3. Correlated sports game props (same DALSEA game) & same-day BTC brackets deduplicate cleanly
+        nfl1 = dict(SAMPLE_MARKET_RAW, ticker="KXNFLTOTAL-26DEC07DALSEA-55", event_ticker="KXNFLTOTAL-26DEC07DALSEA", title="Over 54.5 points", yes_sub_title="Over 54.5", _event_category="Sports", strike_type="", yes_bid_dollars="0.58", yes_ask_dollars="0.59", volume_24h_fp="120000.0")
+        nfl2 = dict(SAMPLE_MARKET_RAW, ticker="KXNFLSPREAD-26DEC07DALSEA-SEA7", event_ticker="KXNFLSPREAD-26DEC07DALSEA", title="Seattle wins by over 6.5 points", yes_sub_title="Seattle by 6.5+", _event_category="Sports", strike_type="", yes_bid_dollars="0.56", yes_ask_dollars="0.57", volume_24h_fp="95000.0")
+        btc1 = dict(SAMPLE_MARKET_RAW, ticker="KXBTCD-26DEC0717-T60000", event_ticker="KXBTCD-26DEC0717", title="Bitcoin price on Dec 7, 2026?", yes_sub_title="$60,000 or above", yes_bid_dollars="0.55", yes_ask_dollars="0.56", volume_24h_fp="160000.0")
+        btc2 = dict(SAMPLE_MARKET_RAW, ticker="KXBTCD-26DEC0717-T62000", event_ticker="KXBTCD-26DEC0717", title="Bitcoin price on Dec 7, 2026?", yes_sub_title="$62,000 or above", yes_bid_dollars="0.56", yes_ask_dollars="0.57", volume_24h_fp="150000.0")
 
-        with patch("bot.polymarket_engine.fetch_raw_polymarket_markets", return_value=[ornn1, ornn2, btc1, btc2]):
-            msg, picks = scan_polymarket_signals(limit=5, min_confidence=65, user_id=777009)
+        with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
+             patch("bot.polymarket_engine.fetch_raw_kalshi_markets", return_value=[nfl1, nfl2, btc1, btc2]):
+            msg, picks = scan_kalshi_signals(limit=5, min_confidence=65, user_id=777009)
         assert len(picks) == 2
         assert "Market Odds" in msg
         assert "(Setup Score)" in msg
+
+    def test_kalshi_settlement_and_legacy_numeric_fallback(self):
+        # Kalshi settled finalized market resolves accurately even when bid/ask resets to 0.00/1.00
+        settled_resp = MagicMock()
+        settled_resp.status_code = 200
+        settled_resp.json.return_value = {
+            "market": {
+                "ticker": "KXBTCD-26DEC0717-T62000",
+                "status": "finalized",
+                "result": "no",
+                "yes_bid_dollars": "0.0000",
+                "yes_ask_dollars": "1.0000",
+            }
+        }
+        with patch("bot.polymarket_engine.requests.get", return_value=settled_resp) as mock_get:
+            p_yes, res_y, win_y = get_live_share_price("KXBTCD-26DEC0717-T62000", "YES")
+            assert p_yes == 0.0 and res_y is True and win_y == "NO"
+            assert "kalshi.com" in mock_get.call_args[0][0]
+
+        # Older numeric Polymarket bet still resolves cleanly via legacy fallback
+        legacy_resp = MagicMock()
+        legacy_resp.status_code = 200
+        legacy_resp.json.return_value = {
+            "id": "550011",
+            "outcomes": '["Yes", "No"]',
+            "outcomePrices": '["0.99", "0.01"]',
+            "closed": True,
+        }
+        with patch("bot.polymarket_engine.requests.get", return_value=legacy_resp) as mock_get2:
+            p_leg, res_leg, win_leg = get_live_share_price("550011", "YES")
+            assert res_leg is True and win_leg == "YES" and p_leg == 0.99
+            assert "gamma-api.polymarket.com" in mock_get2.call_args[0][0]
 
     def test_poly_weekly_summary_report_and_tier_routing(self):
         from bot.telegram_commands import get_poly_menu_keyboard
@@ -401,8 +452,8 @@ class TestThreeTierAccessControlAndMenus:
         ]
 
         text, kb = get_poly_weekly_summary_report(days=7, target_date="2026-12-04", user_id=uid)
-        assert "POLYMARKET 7-DAY SUMMARY — PREDICTION TRADES" in text
-        assert "Prediction Markets Only (Separate from Crypto)" in text
+        assert "KALSHI 7-DAY SUMMARY — PREDICTION TRADES" in text
+        assert "Kalshi Prediction Markets Only (Separate from Crypto)" in text
         assert "2026-11-28 → 2026-12-04 (UTC)" in text
         assert "+$30.00" in text
         assert "Old market 8 days ago" not in text
@@ -451,4 +502,36 @@ class TestThreeTierAccessControlAndMenus:
             handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/pweekly"})
             admin_poly_cbs = [btn["callback_data"] for row in mock_admin_send.call_args[1]["reply_markup"]["inline_keyboard"] for btn in row]
             assert "/weekly" in admin_poly_cbs
+
+        # Verify /kalshi scan button respects Telegram 64-byte callback_data limit even for huge tickers
+        long_ticker = "KXNFLRECYDS-26DEC07DALSEA-SEAJSMITHNJIGBAEXTRAVERYVERYLONG12345"
+        long_sig = KalshiSignal(
+            market_id=long_ticker,
+            question="Long ticker contract test?",
+            category="Sports",
+            action="BUY YES",
+            side="YES",
+            confidence=82,
+            entry_price=0.58,
+            fair_price=0.66,
+            edge_pct=8.0,
+            tp1=0.72,
+            tp2=0.84,
+            sl=0.45,
+            tp1_roi_pct=24.1,
+            tp2_roi_pct=44.8,
+            sl_roi_pct=-22.4,
+            volume_24h=50000.0,
+            liquidity=25000.0,
+            reason="Test",
+            slug=long_ticker,
+            event_title="Long Event",
+        )
+        with patch("bot.poly_paper_engine.check_open_poly_trades"), \
+             patch("bot.telegram_commands.scan_polymarket_signals", return_value=("scan_msg", [long_sig])), \
+             patch("bot.telegram_commands.send_telegram_message") as mock_kalshi_send:
+            handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/kalshi"})
+            k_kb = mock_kalshi_send.call_args_list[-1][1]["reply_markup"]["inline_keyboard"]
+            assert len(k_kb[0][0]["callback_data"].encode("utf-8")) <= 64
+            assert k_kb[0][0]["callback_data"] == "poly_enter:1"
 

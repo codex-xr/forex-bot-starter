@@ -163,15 +163,15 @@ def get_crypto_menu_keyboard(is_admin_user: bool = False) -> dict:
 
 
 def get_poly_menu_keyboard(is_admin_user: bool = False) -> dict:
-    """Builds interactive Telegram inline buttons for the Polymarket Prediction Menu."""
+    """Builds interactive Telegram inline buttons for the Kalshi Prediction Menu."""
     keyboard = [
         [
-            {"text": "🔮 Scan Top 5 Predictions (/poly)", "callback_data": "/poly"},
+            {"text": "🔮 Scan Top 5 Kalshi (/poly)", "callback_data": "/poly"},
         ],
         [
             {"text": "🚀 Crypto (/poly crypto)", "callback_data": "/poly crypto"},
             {"text": "🏆 Sports (/poly sports)", "callback_data": "/poly sports"},
-            {"text": "🇺🇸 Trump (/poly trump)", "callback_data": "/poly trump"},
+            {"text": "🏦 Macro (/poly macro)", "callback_data": "/poly macro"},
         ],
         [
             {"text": "📊 Active Bets (/pstatus)", "callback_data": "/pstatus"},
@@ -250,8 +250,8 @@ Choose which terminal you want to open below:
 • Institutional Crypto & Memecoin signals (<code>/c1</code>, <code>/c2</code>, <code>/m1</code>, <code>/m2</code>)
 • Dedicated Crypto Paper Wallet, 24/7 TP1/SL Watcher, <code>/summary</code> (24h) &amp; <code>/weekly</code> (7d)
 
-🔮 <b>2. Prediction Market Menu (Polymarket)</b>
-• High-Edge Polymarket Predictions with Confidence % (<code>/poly</code>)
+🔮 <b>2. Prediction Market Menu (Kalshi / Goat Funded)</b>
+• High-Edge Kalshi Predictions with Confidence % (<code>/poly</code> or <code>/kalshi</code>)
 • Separate Prediction Wallet (<code>$100</code> balance, <code>/pstatus</code>, <code>/pwallet</code>), <code>/psummary</code> (24h) &amp; <code>/pweekly</code> (7d)
 
 👇 <b>Tap a menu below to begin:</b>"""
@@ -283,19 +283,19 @@ Tap any button below or type a command:
 • <code>/resetaccount [amt]</code> — Full crypto paper account reset"""
 
 
-POLY_MENU_TEXT = """🔮 <b>Polymarket Prediction Signal Menu</b>
+POLY_MENU_TEXT = """🔮 <b>Kalshi Prediction Signal Menu (Goat Funded)</b>
 
 Tap any button below or use the simple commands:
 
 🎯 <b>Prediction Commands:</b>
-• <code>/poly</code> — Scan Top 5 highest-confidence Polymarket predictions (or <code>/poly crypto</code>, <code>/poly sports</code>, <code>/poly trump</code>)
+• <code>/kalshi</code> or <code>/poly</code> — Scan Top 5 highest-confidence Kalshi predictions (or <code>/poly crypto</code>, <code>/poly sports</code>, <code>/poly macro</code>)
 • <code>/polybet &lt;amount&gt;</code> — Set bet amount per prediction (default: <code>$10</code>)
 • <code>/penter &lt;number&gt;</code> — Enter a prediction from your scan (e.g. <code>/penter 1</code>) or tap the <b>Enter Bet</b> button under any signal
-• <code>/pstatus</code> — View active predictions, live odds & floating profit/loss
-• <code>/psummary</code> — End-of-day prediction summary & daily profit/loss
-• <code>/pweekly</code> — Past 7 days prediction summary & day-by-day profit/loss (or <code>/psummary 7d</code>)
+• <code>/pstatus</code> — View active predictions, live Kalshi odds &amp; floating profit/loss
+• <code>/psummary</code> — End-of-day prediction summary &amp; daily profit/loss
+• <code>/pweekly</code> — Past 7 days prediction summary &amp; day-by-day profit/loss (or <code>/psummary 7d</code>)
 • <code>/pclose &lt;number&gt;</code> — Cash out a prediction early (or <code>/pclose all</code>)
-• <code>/pwallet</code> — View your separate Polymarket balance, bet size & win rate (or <code>/pwallet reset 100</code>)
+• <code>/pwallet</code> — View your separate Kalshi balance, bet size &amp; win rate (or <code>/pwallet reset 100</code>)
 • <code>/time</code> — View recommended daily scan times"""
 
 
@@ -367,7 +367,7 @@ def _send_tier_locked_message(chat_id: int | str, required_tier: str) -> None:
         msg = (
             "🔒 <b>Prediction Market Signals Locked</b>\n\n"
             "Your current VIP subscription is for <b>📈 Crypto & Memecoins Only</b>.\n\n"
-            "To unlock the <b>🔮 Polymarket Prediction Engine</b>, please redeem a Prediction or Bundle key:\n"
+            "To unlock the <b>🔮 Kalshi Prediction Engine</b>, please redeem a Prediction or Bundle key:\n"
             "👉 <code>/redeem &lt;PREDICTION_KEY&gt;</code>\n\n"
             "<i>Contact the Administrator to get a Prediction Market access code!</i>"
         )
@@ -378,7 +378,7 @@ def _send_tier_locked_message(chat_id: int | str, required_tier: str) -> None:
     else:
         msg = (
             "🔒 <b>Crypto & Memecoin Signals Locked</b>\n\n"
-            "Your current VIP subscription is for <b>🔮 Polymarket Predictions Only</b>.\n\n"
+            "Your current VIP subscription is for <b>🔮 Kalshi Predictions Only</b>.\n\n"
             "To unlock the <b>📈 Crypto & Memecoin Signal Engine</b>, please redeem a Crypto or Bundle key:\n"
             "👉 <code>/redeem &lt;CRYPTO_KEY&gt;</code>\n\n"
             "<i>Contact the Administrator to get a Crypto access code!</i>"
@@ -651,10 +651,11 @@ _CRYPTO_WEEKLY_COMMANDS = {
     "/cweekly", "/cryptoweekly", "/crypto7d",
 }
 _CRYPTO_SUMMARY_COMMANDS = _CRYPTO_DAILY_COMMANDS | _CRYPTO_WEEKLY_COMMANDS
-_POLY_DAILY_COMMANDS = {"/psummary", "/polysummary", "/pdaily", "/ppnl"}
+_POLY_DAILY_COMMANDS = {"/psummary", "/polysummary", "/pdaily", "/ppnl", "/ksummary", "/kalshisummary", "/kdaily", "/kpnl"}
 _POLY_WEEKLY_COMMANDS = {
     "/pweekly", "/p7d", "/polyweekly", "/p7dsummary", "/pweek",
     "/predweekly", "/pred7d", "/predictionweekly", "/predictionsweekly", "/p7days",
+    "/kweekly", "/k7d", "/kalshiweekly", "/k7dsummary", "/kweek",
 }
 _POLY_SUMMARY_COMMANDS = _POLY_DAILY_COMMANDS | _POLY_WEEKLY_COMMANDS
 _WEEKLY_COMMANDS = _CRYPTO_WEEKLY_COMMANDS | _POLY_WEEKLY_COMMANDS
@@ -788,7 +789,7 @@ def handle_message(message: dict) -> None:
             )
             return
 
-        if command in {"/polymenu", "/pmenu", "/predictionmenu"}:
+        if command in {"/polymenu", "/pmenu", "/predictionmenu", "/kalshimenu", "/kmenu"}:
             if not _verify_tier_access(chat_id, user_info, "poly"):
                 return
             send_telegram_message(
@@ -983,25 +984,25 @@ def handle_message(message: dict) -> None:
                 return
 
         # -------------------------------------------------------------
-        # 3. Polymarket Prediction Engine Commands (Requires 'poly' Tier)
+        # 3. Kalshi Prediction Engine Commands (Requires 'poly' Tier)
         # -------------------------------------------------------------
         if command in (
             {
-                "/poly", "/p1", "/predict", "/predictions",
-                "/polybet", "/pbet",
-                "/penter", "/polyenter",
-                "/pstatus", "/polystatus", "/pbets",
-                "/pclose", "/polyclose", "/pcashout",
-                "/pwallet", "/polywallet", "/pstats", "/preset",
+                "/poly", "/p1", "/predict", "/predictions", "/kalshi", "/k1",
+                "/polybet", "/pbet", "/kalshibet", "/kbet",
+                "/penter", "/polyenter", "/kenter",
+                "/pstatus", "/polystatus", "/pbets", "/kstatus", "/kbets",
+                "/pclose", "/polyclose", "/pcashout", "/kclose",
+                "/pwallet", "/polywallet", "/pstats", "/preset", "/kwallet", "/kstats", "/kreset",
             }
             | _POLY_SUMMARY_COMMANDS
         ):
             if not _verify_tier_access(chat_id, user_info, "poly"):
                 return
 
-            if command in {"/poly", "/p1", "/predict", "/predictions"}:
+            if command in {"/poly", "/p1", "/predict", "/predictions", "/kalshi", "/k1"}:
                 topic = " ".join(parts[1:]).strip() if len(parts) > 1 else ""
-                send_telegram_message("🔮 Scanning Polymarket live odds & order flow. One moment...", chat_id=chat_id)
+                send_telegram_message("🔮 Scanning live Kalshi markets &amp; order flow (Goat Funded feed). One moment...", chat_id=chat_id)
                 try:
                     check_open_poly_trades(user_id=chat_id)
                 except Exception:
@@ -1018,11 +1019,12 @@ def handle_message(message: dict) -> None:
                 )
                 buttons = []
                 for idx, sig in enumerate(picks, start=1):
-                    short_q = sig.question[:24] + "..." if len(sig.question) > 24 else sig.question
                     btn_label = f"🎯 Enter #{idx}: {sig.action} @ {sig.entry_price * 100:.0f}¢ (${bet_amt:g})"
                     cb_val = f"poly_enter:{sig.market_id}:{sig.side}"
                     if len(cb_val.encode("utf-8")) > 64:
                         cb_val = f"poly_enter:{sig.market_id}"
+                    if len(cb_val.encode("utf-8")) > 64:
+                        cb_val = f"poly_enter:{idx}"
                     buttons.append([{"text": btn_label, "callback_data": cb_val}])
 
                 buttons.append([
@@ -1036,7 +1038,7 @@ def handle_message(message: dict) -> None:
                 send_telegram_message(scan_msg, chat_id=chat_id, reply_markup={"inline_keyboard": buttons})
                 return
 
-            if command in {"/polybet", "/pbet"}:
+            if command in {"/polybet", "/pbet", "/kalshibet", "/kbet"}:
                 if not subcmd:
                     psettings = get_poly_settings(user_id=chat_id)
                     bet_kb = [
@@ -1052,7 +1054,7 @@ def handle_message(message: dict) -> None:
                         ],
                     ]
                     send_telegram_message(
-                        f"💵 <b>Current Polymarket Bet Amount:</b> <code>${psettings['bet_size_usd']:,.2f}</code> per pick\n"
+                        f"💵 <b>Current Kalshi Bet Amount:</b> <code>${psettings['bet_size_usd']:,.2f}</code> per pick\n"
                         f"• <b>Prediction Wallet Balance:</b> <code>${psettings['virtual_balance']:,.2f}</code>\n\n"
                         f"Tap a button below or type: <code>/polybet &lt;amount&gt;</code>\n"
                         f"Example: <code>/polybet 10</code>",
@@ -1067,13 +1069,13 @@ def handle_message(message: dict) -> None:
                     send_telegram_message(
                         msg,
                         chat_id=chat_id,
-                        reply_markup={"inline_keyboard": [[{"text": "🔮 Scan Predictions (/poly)", "callback_data": "/poly"}]]},
+                        reply_markup={"inline_keyboard": [[{"text": "🔮 Scan Kalshi (/poly)", "callback_data": "/poly"}]]},
                     )
                 except ValueError:
                     send_telegram_message("❌ Invalid bet amount. Example: <code>/polybet 10</code>", chat_id=chat_id)
                 return
 
-            if command in {"/penter", "/polyenter"}:
+            if command in {"/penter", "/polyenter", "/kenter"}:
                 if not subcmd:
                     send_telegram_message(
                         "⚠️ Specify which prediction number from your <code>/poly</code> scan to enter.\n\n"
@@ -1102,12 +1104,12 @@ def handle_message(message: dict) -> None:
                 )
                 return
 
-            if command in {"/pstatus", "/polystatus", "/pbets"}:
+            if command in {"/pstatus", "/polystatus", "/pbets", "/kstatus", "/kbets"}:
                 status_text, status_kb = get_poly_status_report(user_id=chat_id)
                 send_telegram_message(status_text, chat_id=chat_id, reply_markup=status_kb)
                 return
 
-            if command in {"/pclose", "/polyclose", "/pcashout"}:
+            if command in {"/pclose", "/polyclose", "/pcashout", "/kclose"}:
                 if not subcmd:
                     send_telegram_message(
                         "⚠️ Specify the prediction number from <code>/pstatus</code> to cash out, or use <code>/pclose all</code>.\n"
@@ -1123,8 +1125,8 @@ def handle_message(message: dict) -> None:
                 send_telegram_message(close_msg, chat_id=chat_id)
                 return
 
-            if command == "/preset" or (command in {"/pwallet", "/polywallet"} and subcmd.lower() == "reset"):
-                amt_str = parts[2] if (command != "/preset" and len(parts) > 2) else (subcmd if command == "/preset" else "100")
+            if command in {"/preset", "/kreset"} or (command in {"/pwallet", "/polywallet", "/kwallet"} and subcmd.lower() == "reset"):
+                amt_str = parts[2] if (command not in {"/preset", "/kreset"} and len(parts) > 2) else (subcmd if command in {"/preset", "/kreset"} else "100")
                 start_bal = 100.0
                 if amt_str and amt_str.lower() != "reset":
                     try:
@@ -1145,7 +1147,7 @@ def handle_message(message: dict) -> None:
                 _send_poly_summary(chat_id, is_weekly=is_weekly, target_date=target_date)
                 return
 
-            if command in {"/pwallet", "/polywallet", "/pstats"}:
+            if command in {"/pwallet", "/polywallet", "/pstats", "/kwallet", "/kstats"}:
                 wallet_text, wallet_kb = get_poly_wallet_report(user_id=chat_id)
                 send_telegram_message(wallet_text, chat_id=chat_id, reply_markup=wallet_kb)
                 return
