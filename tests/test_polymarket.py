@@ -21,6 +21,7 @@ from bot.polymarket_engine import (
     _CANDLE_MOM_CACHE,
     _RECENT_SIGNALS_BY_USER,
     _SIGNALS_BY_MARKET_ID,
+    _SERIES_TITLE_CACHE,
 )
 from bot.poly_paper_engine import (
     _load_poly_store,
@@ -54,6 +55,7 @@ def clean_test_state(monkeypatch):
     store.users.clear()
     _MARKET_CACHE.clear()
     _CANDLE_MOM_CACHE.clear()
+    _SERIES_TITLE_CACHE.clear()
     _RECENT_SIGNALS_BY_USER.clear()
     _SIGNALS_BY_MARKET_ID.clear()
 
@@ -93,7 +95,7 @@ class TestKalshiSignalEngine:
         assert sig.sl < sig.entry_price
         assert sig.tp1_roi_pct > 0
         assert sig.sl_roi_pct < 0
-        assert sig.url == "https://kalshi.com/markets/KXBTCD-26DEC1017-T99999.99"
+        assert sig.url == "https://kalshi.com/markets/kxbtcd/bitcoin-price-on-dec-10-2026-100-000-or-above/kxbtcd-26dec1017"
 
         msg = sig.to_message(index=1, bet_size=10.0)
         assert f"{sig.confidence}%</code> CONFIDENCE" in msg
@@ -649,5 +651,113 @@ class TestKalshiSignalTrapGuards:
         state = _load_poly_store(force=True).get_user_state("777020")
         assert len(state.positions) == 0
         assert state.closed_trades[-1].exit_reason == "PRE_CLOSE_EXIT"
+
+    def test_kalshi_canonical_event_urls_and_series_enrichment(self, monkeypatch):
+        from bot.polymarket_engine import _kalshi_slugify
+
+        assert _kalshi_slugify("S&P 500 range") == "sp-500-range"
+        assert _kalshi_slugify("Men's College Basketball Game") == "mens-college-basketball-game"
+
+        nfl_base = {
+            "ticker": "KXNFLGAME-26DEC20ATLWAS-ATL",
+            "event_ticker": "KXNFLGAME-26DEC20ATLWAS",
+            "_series_ticker": "KXNFLGAME",
+            "title": "Atlanta wins",
+            "yes_sub_title": "Atlanta",
+            "_event_title": "Atlanta vs Washington",
+            "_event_category": "Sports",
+            "status": "active",
+            "yes_bid_dollars": "0.3000",
+            "yes_ask_dollars": "0.3100",
+            "volume_24h_fp": "370628.00",
+            "open_interest_fp": "374138.00",
+            "oneHourPriceChange": -0.01,
+            "oneDayPriceChange": -0.03,
+            "oneWeekPriceChange": -0.04,
+        }
+
+        # Without _series_title, uses event_title slug and lowercase event_ticker (never -ATL suffix)
+        sig_ev = evaluate_kalshi_market(nfl_base, check_crypto_live=False)
+        assert sig_ev is not None
+        assert sig_ev.url == "https://kalshi.com/markets/kxnflgame/atlanta-vs-washington/kxnflgame-26dec20atlwas"
+
+        # With _series_title, uses canonical Kalshi series slug
+        sig_ser = evaluate_kalshi_market({**nfl_base, "_series_title": "NFL Game"}, check_crypto_live=False)
+        assert sig_ser is not None
+        assert sig_ser.url == "https://kalshi.com/markets/kxnflgame/nfl-game/kxnflgame-26dec20atlwas"
+
+        # Legacy numeric Polymarket bets preserve polymarket.com links
+        legacy_sig = PolymarketSignal(
+            market_id="550011",
+            question="Will Fed cut rates?",
+            category="Economics & Macro",
+            action="BUY YES",
+            side="YES",
+            confidence=80,
+            entry_price=0.60,
+            fair_price=0.66,
+            edge_pct=6.0,
+            tp1=0.75,
+            tp2=0.88,
+            sl=0.46,
+            tp1_roi_pct=25.0,
+            tp2_roi_pct=46.7,
+            sl_roi_pct=-23.3,
+            volume_24h=100000.0,
+            liquidity=50000.0,
+            reason="Test",
+            slug="fed-cut-rates",
+        )
+        assert legacy_sig.url == "https://polymarket.com/event/fed-cut-rates"
+
+        # Cached pre-deploy payload (without new fields, with old slug=market_id) still repairs URL cleanly
+        old_cached = PolymarketSignal(
+            market_id="KXNFLGAME-26DEC20ATLWAS-ATL",
+            question="Atlanta wins",
+            category="Sports",
+            action="BUY NO",
+            side="NO",
+            confidence=73,
+            entry_price=0.695,
+            fair_price=0.735,
+            edge_pct=4.0,
+            tp1=0.867,
+            tp2=0.970,
+            sl=0.545,
+            tp1_roi_pct=24.7,
+            tp2_roi_pct=39.6,
+            sl_roi_pct=-21.6,
+            volume_24h=370628.0,
+            liquidity=374138.0,
+            reason="Test",
+            slug="KXNFLGAME-26DEC20ATLWAS-ATL",
+            event_title="Atlanta vs Washington",
+        )
+        assert old_cached.url == "https://kalshi.com/markets/kxnflgame/atlanta-vs-washington/kxnflgame-26dec20atlwas"
+
+        # scan_kalshi_signals enriches series_title concurrently and keeps distinct matchups separate
+        nfl_game_2 = {
+            **nfl_base,
+            "ticker": "KXNFLGAME-26DEC26CININD-CIN",
+            "event_ticker": "KXNFLGAME-26DEC26CININD",
+            "title": "Cincinnati wins",
+            "yes_sub_title": "Cincinnati",
+            "_event_title": "Cincinnati vs Indianapolis",
+        }
+        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+        series_resp = MagicMock()
+        series_resp.status_code = 200
+        series_resp.json.return_value = {"series": {"ticker": "KXNFLGAME", "title": "NFL Game"}}
+
+        with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
+             patch("bot.polymarket_engine.fetch_raw_kalshi_markets", return_value=[nfl_base, nfl_game_2]), \
+             patch("bot.polymarket_engine.requests.get", return_value=series_resp):
+            _msg, picks = scan_kalshi_signals(limit=5, min_confidence=65, user_id=777099, bet_size=10.0)
+            assert len(picks) == 2
+            assert {p.url for p in picks} == {
+                "https://kalshi.com/markets/kxnflgame/nfl-game/kxnflgame-26dec20atlwas",
+                "https://kalshi.com/markets/kxnflgame/nfl-game/kxnflgame-26dec26cinind",
+            }
+
 
 

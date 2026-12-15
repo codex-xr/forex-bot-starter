@@ -171,6 +171,61 @@ def _parse_json_list(val: object) -> list:
     return []
 
 
+_SERIES_TITLE_CACHE: dict[str, tuple[float, str]] = {}
+_SERIES_TITLE_TTL_SECONDS = 21600.0
+
+
+def _kalshi_slugify(text: str, fallback: str = "") -> str:
+    """Convert a Kalshi series or event title into a lowercase URL path slug."""
+    raw = str(text or "").strip().lower()
+    if raw:
+        raw = re.sub(r"['’&]", "", raw)
+        slug = re.sub(r"[^a-z0-9]+", "-", raw).strip("-")
+        if slug:
+            return slug
+    fb = str(fallback or "").strip().lower()
+    return re.sub(r"[^a-z0-9-]+", "-", fb).strip("-")
+
+
+def _infer_kalshi_event_and_series(
+    market_id: str,
+    event_ticker: str = "",
+    series_ticker: str = "",
+) -> tuple[str, str]:
+    """Resolve (event_ticker, series_ticker) from explicit metadata or a Kalshi ticker."""
+    clean_id = str(market_id or "").strip()
+    ev_t = str(event_ticker or "").strip()
+    if not ev_t and clean_id:
+        parts = clean_id.split("-")
+        # Kalshi contract tickers normally append a strike/team suffix to the event_ticker
+        ev_t = "-".join(parts[:-1]) if len(parts) >= 3 else clean_id
+    ser_t = str(series_ticker or "").strip() or (ev_t.split("-")[0] if ev_t else clean_id.split("-")[0])
+    return ev_t, ser_t
+
+
+def _fetch_kalshi_series_title(series_ticker: str) -> str:
+    """Fetch and cache the Kalshi series title used for canonical /markets/<series>/<slug>/<event> URLs."""
+    clean_s = str(series_ticker or "").strip().upper()
+    if not clean_s:
+        return ""
+    now = time.time()
+    cached = _SERIES_TITLE_CACHE.get(clean_s)
+    if cached and (now - cached[0]) < _SERIES_TITLE_TTL_SECONDS:
+        return cached[1]
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return ""
+    title = ""
+    try:
+        resp = requests.get(f"{KALSHI_BASE_URL}/series/{clean_s}", headers=_REQ_HEADERS, timeout=3.0)
+        if resp.status_code == 200:
+            title = str((resp.json().get("series") or {}).get("title") or "").strip()
+    except Exception:
+        pass
+    if title:
+        _SERIES_TITLE_CACHE[clean_s] = (now, title)
+    return title
+
+
 @dataclass(frozen=True)
 class PolymarketSignal:
     """Prediction signal contract (powered by live Kalshi markets, compatible with Goat Funded)."""
@@ -197,6 +252,9 @@ class PolymarketSignal:
     event_title: str = ""
     group_item: str = ""
     close_ts: float = 0.0
+    event_ticker: str = ""
+    series_ticker: str = ""
+    series_title: str = ""
 
     @property
     def url(self) -> str:
@@ -204,8 +262,27 @@ class PolymarketSignal:
         if self.market_id.isdigit() and self.slug:
             return f"https://polymarket.com/event/{self.slug}"
         clean_ticker = self.market_id.strip()
-        if clean_ticker:
-            return f"https://kalshi.com/markets/{clean_ticker}"
+        if not clean_ticker:
+            return "https://kalshi.com/markets"
+        ev_t, ser_t = _infer_kalshi_event_and_series(
+            clean_ticker,
+            event_ticker=self.event_ticker,
+            series_ticker=self.series_ticker,
+        )
+        ser_lower = re.sub(r"[^a-z0-9-]+", "-", ser_t.lower()).strip("-")
+        ev_lower = re.sub(r"[^a-z0-9.\-]+", "-", ev_t.lower()).strip("-")
+        cached_st = ""
+        if not self.series_title and ser_t:
+            cached = _SERIES_TITLE_CACHE.get(ser_t.upper())
+            if cached and (time.time() - cached[0]) < _SERIES_TITLE_TTL_SECONDS:
+                cached_st = cached[1]
+        legacy_slug = "" if self.slug == clean_ticker else self.slug
+        slug_part = _kalshi_slugify(
+            self.series_title or cached_st or self.event_title or legacy_slug,
+            fallback=ser_lower or ev_lower,
+        )
+        if ser_lower and slug_part and ev_lower:
+            return f"https://kalshi.com/markets/{ser_lower}/{slug_part}/{ev_lower}"
         return "https://kalshi.com/markets"
 
     def to_message(self, index: int | None = None, bet_size: float = 10.0) -> str:
@@ -1069,6 +1146,18 @@ def evaluate_kalshi_market(
     if not reasons:
         reasons.append(f"Undervalued {side} odds at {entry * 100:.0f}¢ on liquid Kalshi book")
 
+    ev_ticker, ser_ticker = _infer_kalshi_event_and_series(
+        market_id,
+        event_ticker=str(raw.get("event_ticker") or ""),
+        series_ticker=str(raw.get("_series_ticker") or raw.get("series_ticker") or ""),
+    )
+    series_title = str(raw.get("_series_title") or "").strip()
+    if not series_title and ser_ticker:
+        cached_st = _SERIES_TITLE_CACHE.get(ser_ticker.upper())
+        if cached_st and (time.time() - cached_st[0]) < _SERIES_TITLE_TTL_SECONDS:
+            series_title = cached_st[1]
+    url_slug = _kalshi_slugify(series_title or ev_title, fallback=ser_ticker or ev_ticker)
+
     sig = PolymarketSignal(
         market_id=market_id,
         question=question,
@@ -1088,10 +1177,13 @@ def evaluate_kalshi_market(
         volume_24h=vol_24h,
         liquidity=liquidity,
         reason=" | ".join(reasons[:3]),
-        slug=market_id,
+        slug=url_slug,
         event_title=ev_title,
         group_item=group_item,
         close_ts=float(norm.get("close_ts") or 0.0),
+        event_ticker=ev_ticker,
+        series_ticker=ser_ticker,
+        series_title=series_title,
     )
     _SIGNALS_BY_MARKET_ID[market_id] = sig
     return sig
@@ -1193,8 +1285,8 @@ def scan_kalshi_signals(
     top_picks: list[PolymarketSignal] = []
     seen_families: set[str] = set()
     for sig in candidates:
-        ev_t = event_ticker_by_id.get(sig.market_id, "")
-        ev_key = ev_t or sig.slug or re.sub(r"[^a-z0-9]", "", sig.question.lower())[:45]
+        ev_t = sig.event_ticker or event_ticker_by_id.get(sig.market_id, "")
+        ev_key = ev_t or re.sub(r"[^a-z0-9]", "", sig.question.lower())[:45]
         q_low = sig.question.lower()
         family_key = ev_key
         if ev_t and "-" in ev_t and sig.category == "Sports":
@@ -1225,15 +1317,21 @@ def scan_kalshi_signals(
         if len(top_picks) >= limit:
             break
 
-    # Enrich short sports/matchup titles (e.g. "Cleveland wins" -> "Cleveland wins — Atlanta at Cleveland")
+    # Enrich short sports/matchup titles and missing series slugs concurrently for top picks
     missing_ev = [
-        (i, s, event_ticker_by_id.get(s.market_id, ""))
+        (i, s, s.event_ticker or event_ticker_by_id.get(s.market_id, ""))
         for i, s in enumerate(top_picks)
-        if event_ticker_by_id.get(s.market_id)
+        if (s.event_ticker or event_ticker_by_id.get(s.market_id))
         and len(s.question) < 38
         and ("vs" not in s.question.lower() and "at" not in s.event_title.lower())
     ]
-    if missing_ev:
+    missing_series_tickers = sorted({
+        (s.series_ticker or (s.event_ticker or s.market_id).split("-")[0]).upper()
+        for s in top_picks
+        if not s.series_title and not os.getenv("PYTEST_CURRENT_TEST")
+        and (s.series_ticker or s.event_ticker or s.market_id)
+    })
+    if missing_ev or missing_series_tickers:
         def _get_ev_title(ev_tick: str) -> str:
             try:
                 resp = requests.get(f"{KALSHI_EVENTS_URL}/{ev_tick}", headers=_REQ_HEADERS, timeout=3.0)
@@ -1243,16 +1341,40 @@ def scan_kalshi_signals(
                 pass
             return ""
 
-        with ThreadPoolExecutor(max_workers=min(5, len(missing_ev))) as pool:
-            fmap = {pool.submit(_get_ev_title, ev_tick): (i, s) for i, s, ev_tick in missing_ev}
-            for fut in as_completed(fmap):
-                i, s = fmap[fut]
-                et = fut.result()
-                if et and et.lower() not in s.question.lower():
-                    new_q = f"{s.question} — {et}"
-                    updated = replace(s, question=new_q, event_title=et)
-                    top_picks[i] = updated
-                    _SIGNALS_BY_MARKET_ID[updated.market_id] = updated
+        ev_title_by_idx: dict[int, str] = {}
+        ser_title_by_ticker: dict[str, str] = {}
+        max_workers = max(1, min(8, len(missing_ev) + len(missing_series_tickers)))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            ev_futs = {pool.submit(_get_ev_title, ev_tick): i for i, _s, ev_tick in missing_ev}
+            ser_futs = {pool.submit(_fetch_kalshi_series_title, st): st for st in missing_series_tickers}
+            for fut in as_completed(list(ev_futs) + list(ser_futs)):
+                if fut in ev_futs:
+                    ev_title_by_idx[ev_futs[fut]] = fut.result()
+                else:
+                    ser_title_by_ticker[ser_futs[fut]] = fut.result()
+
+        for i, s in enumerate(top_picks):
+            et = ev_title_by_idx.get(i, "")
+            ser_key = (s.series_ticker or (s.event_ticker or s.market_id).split("-")[0]).upper()
+            st = ser_title_by_ticker.get(ser_key, "") or s.series_title
+            new_q = s.question
+            new_ev = s.event_title
+            if et and et.lower() not in s.question.lower():
+                new_q = f"{s.question} — {et}"
+                new_ev = et
+            elif et and not s.event_title:
+                new_ev = et
+            new_slug = _kalshi_slugify(st or new_ev, fallback=ser_key or s.event_ticker or s.market_id)
+            if (new_q != s.question) or (new_ev != s.event_title) or (st != s.series_title) or (new_slug != s.slug):
+                updated = replace(
+                    s,
+                    question=new_q,
+                    event_title=new_ev,
+                    series_title=st,
+                    slug=new_slug,
+                )
+                top_picks[i] = updated
+                _SIGNALS_BY_MARKET_ID[updated.market_id] = updated
 
     if user_id is not None:
         uid_str = str(user_id)
