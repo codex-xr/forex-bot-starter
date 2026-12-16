@@ -17,6 +17,7 @@ try:
     from bot.telegram import register_telegram_commands
     from bot.web_security import (
         claim_update_lock,
+        fetch_webhook_debug_logs,
         resolve_pinned_webhook_url,
         sanitize_secrets,
         verify_cron_auth,
@@ -29,6 +30,7 @@ except Exception as import_err:
     run_cron_cycle = None
     register_telegram_commands = None
     claim_update_lock = None
+    fetch_webhook_debug_logs = None
     resolve_pinned_webhook_url = None
     sanitize_secrets = lambda x: str(x or "")
     verify_cron_auth = None
@@ -127,6 +129,18 @@ class handler(BaseHTTPRequestHandler):
     def do_GET(self):
         load_dotenv()
         path = self.path.split("?", 1)[0].rstrip("/")
+
+        if "debug" in self.path or "logs" in self.path:
+            if _IMPORT_ERROR is not None or not verify_cron_auth or not fetch_webhook_debug_logs:
+                self._send_json(500, {"ok": False, "error": "Security helper unavailable"})
+                return
+            ok_auth, status_auth, err_auth = verify_cron_auth(self.headers, require_configured=True)
+            if not ok_auth:
+                self._send_json(status_auth, {"ok": False, "error": err_auth})
+                return
+            logs = fetch_webhook_debug_logs(limit=30)
+            self._send_json(200, {"total_logs": len(logs), "logs": logs})
+            return
 
         if path.endswith("/set_webhook"):
             if _IMPORT_ERROR is not None or not verify_cron_auth or not resolve_pinned_webhook_url:

@@ -15,11 +15,12 @@ if ROOT_DIR not in sys.path:
 try:
     from bot.telegram_commands import handle_message, handle_callback_query
     from bot.web_security import (
+        claim_update_lock,
+        fetch_webhook_debug_logs,
+        redact_command_text,
         sanitize_secrets,
         verify_cron_auth,
         verify_webhook_secret,
-        claim_update_lock,
-        redact_command_text,
     )
 except Exception as import_err:
     print(f"[Vercel Startup Error]: {import_err}")
@@ -29,6 +30,7 @@ except Exception as import_err:
     verify_cron_auth = None
     verify_webhook_secret = None
     claim_update_lock = None
+    fetch_webhook_debug_logs = None
     redact_command_text = lambda x: str(x or "")
     _IMPORT_ERROR = traceback.format_exc()
 else:
@@ -147,24 +149,14 @@ class handler(BaseHTTPRequestHandler):
         load_dotenv()
         path_only = self.path.split("?", 1)[0].rstrip("/")
         if "debug" in self.path or "logs" in self.path:
-            if not verify_cron_auth:
+            if not verify_cron_auth or not fetch_webhook_debug_logs:
                 self._send_json(500, {"ok": False, "error": "Security helper unavailable"})
                 return
             ok_auth, status_auth, err_auth = verify_cron_auth(self.headers, require_configured=True)
             if not ok_auth:
                 self._send_json(status_auth, {"ok": False, "error": err_auth})
                 return
-            logs = []
-            try:
-                url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
-                token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
-                if url and token:
-                    r = requests.post(url, headers={"Authorization": f"Bearer {token}"}, json=["LRANGE", "webhook_debug_logs", 0, 29], timeout=3)
-                    if r.status_code == 200:
-                        raw_items = r.json().get("result", [])
-                        logs = [json.loads(x) if isinstance(x, str) else x for x in raw_items]
-            except Exception as e:
-                logs = [{"error": sanitize_secrets(e)}]
+            logs = fetch_webhook_debug_logs(limit=30)
             self._send_json(200, {"total_logs": len(logs), "logs": logs})
             return
 

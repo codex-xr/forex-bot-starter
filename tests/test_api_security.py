@@ -180,6 +180,8 @@ class TestApiHandlersSecurity:
         monkeypatch.delenv("CRON_SECRET", raising=False)
         assert _make_handler(sw_handler, "GET", "/api/set_webhook")[0] == 403
         assert _make_handler(idx_handler, "GET", "/api/set_webhook")[0] == 403
+        assert _make_handler(idx_handler, "GET", "/api/webhook?debug=1")[0] == 403
+        assert _make_handler(idx_handler, "GET", "/api/index?logs=1")[0] == 403
 
         monkeypatch.setenv("CRON_SECRET", "admin_cron")
         monkeypatch.setenv("APP_BASE_URL", "https://bot.example.com")

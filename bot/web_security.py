@@ -144,6 +144,33 @@ def release_redis_lock(lock_key: str) -> None:
         pass
 
 
+def fetch_webhook_debug_logs(limit: int = 30) -> list[dict]:
+    """Fetch redacted recent webhook debug logs from Upstash Redis when authorized."""
+    import json
+
+    url, token = _redis_credentials()
+    if not url or not token:
+        return []
+    logs: list[dict] = []
+    try:
+        r = requests.post(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            json=["LRANGE", "webhook_debug_logs", 0, max(0, int(limit) - 1)],
+            timeout=3,
+        )
+        if r.status_code == 200:
+            raw_items = r.json().get("result", []) or []
+            for item in raw_items:
+                try:
+                    logs.append(json.loads(item) if isinstance(item, str) else item)
+                except Exception:
+                    continue
+    except Exception as exc:
+        logs = [{"error": sanitize_secrets(exc)}]
+    return logs
+
+
 def claim_update_lock(update: dict) -> bool:
     """
     Deduplicate Telegram webhook retries by update_id.
