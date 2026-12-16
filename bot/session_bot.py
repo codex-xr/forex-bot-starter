@@ -1,5 +1,6 @@
 import argparse
 from dataclasses import dataclass
+import html
 import sys
 import time
 
@@ -69,7 +70,7 @@ def scan_symbol_report(symbol: str, min_confidence: int, session_key: str | None
     try:
         prices = fetch_live_candles(symbol, interval="4h", outputsize=300)
     except Exception as exc:
-        return f"{symbol}: Data unavailable ({exc})", None
+        return f"{html.escape(str(symbol))}: Data unavailable ({html.escape(str(exc))})", None
 
     report = analyze_setup(
         symbol,
@@ -97,7 +98,7 @@ def build_session_scan(session_key: str, min_confidence: int) -> tuple[str, list
 
     # Fetch and analyze symbols concurrently in parallel (sub-second response)
     sym_results = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(watchlist))) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(watchlist)))) as executor:
         future_to_sym = {
             executor.submit(scan_symbol_report, sym, min_confidence, session_key): sym
             for sym in watchlist
@@ -107,11 +108,11 @@ def build_session_scan(session_key: str, min_confidence: int) -> tuple[str, list
             try:
                 sym_results[sym] = future.result()
             except Exception as e:
-                sym_results[sym] = (f"{sym}: Data unavailable ({e})", None)
+                sym_results[sym] = (f"{html.escape(str(sym))}: Data unavailable ({html.escape(str(e))})", None)
 
     setups = []
     for symbol in watchlist:
-        msg, report = sym_results.get(symbol, (f"{symbol}: Data unavailable", None))
+        msg, report = sym_results.get(symbol, (f"{html.escape(str(symbol))}: Data unavailable", None))
         lines.append(msg)
         lines.append("")
         if report and getattr(report, "action", "") in ("BUY", "SELL"):
@@ -132,7 +133,7 @@ def run_session(session_key: str, min_confidence: int) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Telegram forex session scanner")
+    parser = argparse.ArgumentParser(description="Telegram crypto & memecoin session scanner")
     parser.add_argument(
         "--session",
         choices=SESSIONS.keys(),

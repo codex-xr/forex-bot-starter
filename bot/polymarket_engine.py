@@ -56,19 +56,33 @@ _SECTION_TAG_MAP: dict[str, tuple[list[str], str, list[str]]] = {
         ],
     ),
     "macro": (
-        ["KXCPI", "KXFEDDECISION", "KXFED", "KXINX", "KXGDP", "KXHIGHNY"],
+        ["KXCPI", "KXFEDDECISION", "KXFED", "KXINX", "KXGDP"],
         "Economics",
         [
             "fed", "federal reserve", "interest rate", "rate cut", "inflation", "cpi",
             "recession", "gdp", "s&p", "nasdaq", "payroll", "unemployment", "treasury",
-            "temperature", "oil", "gold",
+            "oil", "gold",
+        ],
+    ),
+    "weather": (
+        ["KXHIGHNY", "KXHIGHCHI", "KXHIGHLAX", "KXHIGHMIA", "KXRAINNYC"],
+        "Weather & Climate",
+        [
+            "temperature", "weather", "rain", "snow", "hurricane", "high temp", "degrees",
+        ],
+    ),
+    "mma": (
+        ["KXUFCFIGHT", "KXUFC"],
+        "Sports",
+        [
+            "ufc", "mma", "fighter", "bout", "knockout",
         ],
     ),
 }
 
 _BROAD_SECTION_ALIASES: set[str] = {
     "crypto", "cryptos", "coin", "coins", "defi", "web3",
-    "sports", "sport",
+    "sports", "sport", "mma", "ufc",
     "trump", "donald trump", "maga",
     "politics", "political", "election", "elections", "geopolitics",
     "macro", "finance", "economy", "economics", "stocks", "weather",
@@ -88,13 +102,17 @@ def _resolve_section_key(query: str) -> str | None:
         return None
     if q in ("crypto", "cryptos", "coin", "coins", "defi", "web3"):
         return "crypto"
-    if q in ("sports", "sport", "football", "soccer", "nba", "nfl", "ufc", "mma", "tennis", "f1", "mlb", "nhl", "ncaa"):
+    if q in ("ufc", "mma"):
+        return "mma"
+    if q in ("sports", "sport", "football", "soccer", "nba", "nfl", "tennis", "f1", "mlb", "nhl", "ncaa"):
         return "sports"
     if q in ("trump", "donald trump", "maga"):
         return "trump"
     if q in ("politics", "political", "election", "elections", "geopolitics"):
         return "politics"
-    if q in ("macro", "finance", "economy", "economics", "fed", "stocks", "weather"):
+    if q in ("weather", "climate"):
+        return "weather"
+    if q in ("macro", "finance", "economy", "economics", "fed", "stocks"):
         return "macro"
     return None
 
@@ -102,9 +120,25 @@ def _resolve_section_key(query: str) -> str | None:
 # Cache recent signals and short-lived Kalshi feeds
 _RECENT_SIGNALS_BY_USER: dict[str, list["PolymarketSignal"]] = {}
 _SIGNALS_BY_MARKET_ID: dict[str, "PolymarketSignal"] = {}
+_SIGNALS_TS_BY_MARKET_ID: dict[str, float] = {}
 _MARKET_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _CANDLE_MOM_CACHE: dict[str, tuple[float, tuple[float, float, float]]] = {}
 _CRYPTO_SPOT_CACHE: dict[str, tuple[float, tuple[str, float, float, float] | None]] = {}
+
+
+def _detect_crypto_coin(text: str) -> str | None:
+    low = str(text or "").lower()
+    if re.search(r"\b(?:bitcoin|btc)\b", low):
+        return "BTC"
+    if re.search(r"\b(?:ethereum|eth)\b", low):
+        return "ETH"
+    if re.search(r"\b(?:solana|sol)\b", low):
+        return "SOL"
+    if re.search(r"\b(?:xrp|ripple)\b", low):
+        return "XRP"
+    if re.search(r"\b(?:doge|dogecoin)\b", low):
+        return "DOGE"
+    return None
 
 
 def _save_recent_signals_to_cloud(uid_key: str, signals: list["PolymarketSignal"]) -> None:
@@ -309,15 +343,16 @@ class PolymarketSignal:
 
         side_emoji = "🟢" if self.side == "YES" else "🔴"
 
+        safe_url = html.escape(self.url, quote=True)
         if self.group_item and self.event_title and self.event_title.lower() != self.question.lower():
             location_lines = (
-                f"🔍 <b>Find on Kalshi / Goat Funded:</b> <a href=\"{self.url}\">{safe_event} ↗</a>\n"
+                f"🔍 <b>Find on Kalshi / Goat Funded:</b> <a href=\"{safe_url}\">{safe_event} ↗</a>\n"
                 f"📌 <b>Contract Option:</b> <code>{safe_group}</code> ({safe_q})\n"
             )
             action_line = f"🎯 <b>Action:</b> {side_emoji} <b>{html.escape(self.action)}</b> on <code>{safe_group}</code>\n"
         else:
             location_lines = (
-                f"🔍 <b>Find on Kalshi / Goat Funded:</b> <a href=\"{self.url}\">{safe_q} ↗</a>\n"
+                f"🔍 <b>Find on Kalshi / Goat Funded:</b> <a href=\"{safe_url}\">{safe_q} ↗</a>\n"
             )
             action_line = f"🎯 <b>Action:</b> {side_emoji} <b>{html.escape(self.action)}</b>\n"
 
@@ -376,9 +411,23 @@ def _detect_category(question: str, raw_market: dict) -> str:
 
 
 def _extract_all_target_prices(question: str) -> list[float]:
-    """Extracts all numeric dollar price targets (e.g. '$60,000', '$100k') in appearance order."""
+    """Extracts all numeric dollar price targets (e.g. '$60,000', '$53,700 to 53,799.99', '$100k') in appearance order."""
+    low = question.lower()
+    range_m = re.search(
+        r"\$\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\s*(k)?\s*(?:to|-|–)\s*\$?\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\s*(k)?",
+        low,
+    )
+    if range_m:
+        try:
+            v1 = float(range_m.group(1).replace(",", "")) * (1000.0 if range_m.group(2) == "k" else 1.0)
+            v2 = float(range_m.group(3).replace(",", "")) * (1000.0 if range_m.group(4) == "k" else 1.0)
+            if v1 > 0 and v2 > 0:
+                return [v1, v2]
+        except ValueError:
+            pass
+
     found: list[tuple[int, float]] = []
-    for m in re.finditer(r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\s*(k)?\b", question.lower()):
+    for m in re.finditer(r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\s*(k)?\b", low):
         try:
             val = float(m.group(1).replace(",", ""))
             if m.group(2) == "k":
@@ -396,23 +445,19 @@ def _extract_target_price(question: str) -> float | None:
     return targets[0] if targets else None
 
 
-def _get_crypto_spot_bias(question: str, strike_type: str = "") -> tuple[str | None, str]:
+def _get_crypto_spot_bias(
+    question: str,
+    strike_type: str = "",
+    floor_strike: float | None = None,
+    cap_strike: float | None = None,
+) -> tuple[str | None, str]:
     """
     Cross-checks crypto Kalshi contracts with live Binance spot price,
     target distance, and 4H/15m trend momentum.
     """
     q = question.lower()
-    target_sym = None
-    if "bitcoin" in q or "btc" in q:
-        target_sym = "BTC_USD"
-    elif "ethereum" in q or "eth" in q:
-        target_sym = "ETH_USD"
-    elif "solana" in q or "sol" in q:
-        target_sym = "SOL_USD"
-    elif "xrp" in q or "ripple" in q:
-        target_sym = "XRP_USD"
-    elif "doge" in q:
-        target_sym = "DOGE_USD"
+    coin = _detect_crypto_coin(q)
+    target_sym = f"{coin}_USD" if coin else None
 
     if not target_sym:
         return None, ""
@@ -441,6 +486,8 @@ def _get_crypto_spot_bias(question: str, strike_type: str = "") -> tuple[str | N
         coin_name = target_sym.split("_")[0]
 
         targets = _extract_all_target_prices(question)
+        if floor_strike is not None and cap_strike is not None and floor_strike > 0 and cap_strike > floor_strike:
+            targets = [float(floor_strike), float(cap_strike)]
         is_range_question = (
             strike_type == "between"
             or (len(targets) >= 2 and ("between" in q or " to " in q or "-" in q))
@@ -461,6 +508,11 @@ def _get_crypto_spot_bias(question: str, strike_type: str = "") -> tuple[str | N
             strike_type == "less"
             or any(w in q for w in ("below", "under", "dip", "drop", "crash", "less than", "or below"))
         )
+        if not targets:
+            if strike_type == "greater" and floor_strike is not None and floor_strike > 0:
+                targets = [float(floor_strike)]
+            elif strike_type == "less" and cap_strike is not None and cap_strike > 0:
+                targets = [float(cap_strike)]
         target_price = targets[0] if targets else None
 
         if target_price and target_price > 0 and curr_spot > 0:
@@ -585,17 +637,17 @@ def fetch_raw_kalshi_markets(limit: int = 100, query: str = "") -> list[dict]:
 
     now_i = int(now)
     tasks: list[tuple] = []
-    if section_key in ("crypto", "macro"):
+    if section_key in ("crypto", "macro", "weather"):
         # Targeted series fetch avoids downloading thousands of unrelated sports contracts
         for series_ticker in _SECTION_TAG_MAP[section_key][0]:
             tasks.append((_fetch_kalshi_series_markets, series_ticker, 250))
         tasks.append((_fetch_kalshi_events_with_markets, 120))
-    elif section_key == "sports":
+    elif section_key in ("sports", "mma"):
         tasks.extend([
             (_fetch_kalshi_markets_window, now_i + 1800, now_i + 86400, 1000),
             (_fetch_kalshi_markets_window, now_i + 86400, now_i + 10 * 86400, 600),
         ])
-        for series_ticker in _SECTION_TAG_MAP["sports"][0]:
+        for series_ticker in _SECTION_TAG_MAP[section_key][0]:
             tasks.append((_fetch_kalshi_series_markets, series_ticker, 80))
     else:
         tasks.extend([
@@ -715,6 +767,7 @@ def _fetch_kalshi_candlestick_momentum(raw: dict) -> tuple[float, float, float]:
     day_chg = fallback_day
     week_chg = 0.0
 
+    fetched_ok = False
     try:
         resp = requests.get(
             f"{KALSHI_BASE_URL}/series/{series_ticker}/markets/{ticker}/candlesticks",
@@ -723,6 +776,7 @@ def _fetch_kalshi_candlestick_momentum(raw: dict) -> tuple[float, float, float]:
             timeout=4.0,
         )
         if resp.status_code == 200:
+            fetched_ok = True
             candles = resp.json().get("candlesticks", []) or []
             pts: list[tuple[int, float]] = []
             for c in candles:
@@ -760,12 +814,23 @@ def _fetch_kalshi_candlestick_momentum(raw: dict) -> tuple[float, float, float]:
         pass
 
     result = (hour_chg, day_chg, week_chg)
-    _CANDLE_MOM_CACHE[ticker] = (now, result)
+    if fetched_ok:
+        _CANDLE_MOM_CACHE[ticker] = (now, result)
     return result
 
 
 def _enrich_candidates_with_candles(markets_list: list[dict], max_enrich: int = 14) -> None:
     """Enrich top diversified Kalshi candidates concurrently with 1h/24h/7d candle momentum."""
+    now = time.time()
+    for m in markets_list:
+        if "_kalshi_mom" in m:
+            continue
+        ticker = str(m.get("ticker") or m.get("id") or "").strip()
+        if ticker and ticker in _CANDLE_MOM_CACHE:
+            ts_c, mom_c = _CANDLE_MOM_CACHE[ticker]
+            if (now - ts_c) < 900.0:
+                m["_kalshi_mom"] = mom_c
+
     to_fetch: list[dict] = []
     per_event_counts: dict[str, int] = {}
     for m in markets_list:
@@ -790,7 +855,8 @@ def _enrich_candidates_with_candles(markets_list: list[dict], max_enrich: int = 
         for fut in as_completed(fut_map):
             m = fut_map[fut]
             try:
-                m["_kalshi_mom"] = fut.result()
+                res_mom = fut.result()
+                m["_kalshi_mom"] = res_mom
             except Exception:
                 pass
 
@@ -885,7 +951,7 @@ def _extract_prices_vol_and_horizon(
         spread = abs(best_ask - best_bid)
 
     min_p = 0.22 if allow_relaxed else 0.38
-    max_p = 0.82 if allow_relaxed else 0.74
+    max_p = 0.78 if allow_relaxed else 0.74
     if not ((min_p <= yes_price <= max_p) or (min_p <= no_price <= max_p)):
         return None
 
@@ -902,6 +968,8 @@ def _extract_prices_vol_and_horizon(
 
     if "_kalshi_mom" in raw and isinstance(raw["_kalshi_mom"], tuple):
         hour_change, day_change, week_change = raw["_kalshi_mom"]
+    elif market_id in _CANDLE_MOM_CACHE and (time.time() - _CANDLE_MOM_CACHE[market_id][0]) < 900.0:
+        hour_change, day_change, week_change = _CANDLE_MOM_CACHE[market_id][1]
     else:
         prev_p = _safe_float(raw.get("previous_price_dollars"), -1.0)
         default_day = round(yes_price - prev_p, 4) if 0.0 < prev_p < 1.0 else 0.0
@@ -988,12 +1056,20 @@ def evaluate_kalshi_market(
     crypto_reason: str = ""
     crypto_checked = False
 
+    floor_s = _safe_float(raw.get("floor_strike"), 0.0)
+    cap_s = _safe_float(raw.get("cap_strike"), 0.0)
+
     def _ensure_crypto_bias() -> tuple[str | None, str]:
         nonlocal crypto_side, crypto_reason, crypto_checked
         if not crypto_checked:
             crypto_checked = True
             if check_crypto_live and category == "Crypto":
-                crypto_side, crypto_reason = _get_crypto_spot_bias(question, strike_type=strike_type)
+                crypto_side, crypto_reason = _get_crypto_spot_bias(
+                    question,
+                    strike_type=strike_type,
+                    floor_strike=floor_s if floor_s > 0 else None,
+                    cap_strike=cap_s if cap_s > 0 else None,
+                )
         return crypto_side, crypto_reason
 
     passing_candidates: list[dict] = []
@@ -1186,6 +1262,7 @@ def evaluate_kalshi_market(
         series_title=series_title,
     )
     _SIGNALS_BY_MARKET_ID[market_id] = sig
+    _SIGNALS_TS_BY_MARKET_ID[market_id] = time.time()
     return sig
 
 
@@ -1258,7 +1335,7 @@ def scan_kalshi_signals(
         out: list[PolymarketSignal] = []
         for m in markets_list:
             q_text = f"{m.get('title') or m.get('question') or ''} {m.get('yes_sub_title') or ''}".lower()
-            is_crypto_q = any(k in q_text for k in ("bitcoin", "btc", "ethereum", "eth", "solana", "sol", "xrp", "doge"))
+            is_crypto_q = _detect_crypto_coin(q_text) is not None
             sig = evaluate_kalshi_market(
                 m,
                 check_crypto_live=is_crypto_q,
@@ -1294,14 +1371,8 @@ def scan_kalshi_signals(
             match_token = ev_t.split("-", 1)[1]
             if len(match_token) >= 6:
                 family_key = f"game:{match_token}"
-        elif any(c in q_low for c in ("bitcoin", "btc", "ethereum", "eth", "solana", "sol", "xrp", "doge")):
-            coin = (
-                "btc" if ("bitcoin" in q_low or "btc" in q_low)
-                else "eth" if ("ethereum" in q_low or "eth" in q_low)
-                else "sol" if ("solana" in q_low or "sol" in q_low)
-                else "xrp" if "xrp" in q_low
-                else "doge"
-            )
+        elif _detect_crypto_coin(q_low) is not None:
+            coin = _detect_crypto_coin(q_low).lower()
             m_date = re.search(
                 r"\b(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|september|oct|october|nov|november|dec|december)\s+\d{1,2}\b",
                 q_low,
@@ -1323,7 +1394,7 @@ def scan_kalshi_signals(
         for i, s in enumerate(top_picks)
         if (s.event_ticker or event_ticker_by_id.get(s.market_id))
         and len(s.question) < 38
-        and ("vs" not in s.question.lower() and "at" not in s.event_title.lower())
+        and ("vs" not in s.question.lower() and " at " not in s.event_title.lower())
     ]
     missing_series_tickers = sorted({
         (s.series_ticker or (s.event_ticker or s.market_id).split("-")[0]).upper()
@@ -1375,6 +1446,7 @@ def scan_kalshi_signals(
                 )
                 top_picks[i] = updated
                 _SIGNALS_BY_MARKET_ID[updated.market_id] = updated
+                _SIGNALS_TS_BY_MARKET_ID[updated.market_id] = time.time()
 
     if user_id is not None:
         uid_str = str(user_id)
@@ -1424,20 +1496,43 @@ def get_cached_signal(user_id: int | str | None, index_or_market_id: str) -> Pol
     else:
         target = raw_ref
 
-    cached = _SIGNALS_BY_MARKET_ID.get(target)
-    if cached and (pref_side is None or cached.side == pref_side):
-        return cached
+    now_ts = time.time()
+
+    def _is_valid_cached(sig: PolymarketSignal | None, max_age: float | None = None) -> bool:
+        if sig is None:
+            return False
+        if pref_side is not None and sig.side != pref_side:
+            return False
+        if getattr(sig, "close_ts", 0.0) and now_ts >= float(sig.close_ts):
+            return False
+        if max_age is not None:
+            ts_rec = _SIGNALS_TS_BY_MARKET_ID.get(sig.market_id)
+            if ts_rec is not None and (now_ts - ts_rec) > max_age:
+                return False
+        return True
+
+    uid_key = str(user_id) if user_id is not None else "global"
+    user_list = _RECENT_SIGNALS_BY_USER.get(uid_key)
+    if not user_list and user_id is not None:
+        user_list = _load_recent_signals_from_cloud(uid_key)
+        if user_list:
+            _RECENT_SIGNALS_BY_USER[uid_key] = user_list
+    if not user_list:
+        user_list = _RECENT_SIGNALS_BY_USER.get("global")
 
     if target.isdigit() and int(target) <= 20:
         idx = int(target) - 1
-        uid_key = str(user_id) if user_id is not None else "global"
-        user_list = _RECENT_SIGNALS_BY_USER.get(uid_key) or _RECENT_SIGNALS_BY_USER.get("global")
-        if not user_list and user_id is not None:
-            user_list = _load_recent_signals_from_cloud(uid_key)
-            if user_list:
-                _RECENT_SIGNALS_BY_USER[uid_key] = user_list
-        if user_list and 0 <= idx < len(user_list):
+        if user_list and 0 <= idx < len(user_list) and _is_valid_cached(user_list[idx]):
             return user_list[idx]
+
+    if user_list and target:
+        for s in user_list:
+            if s.market_id == target and _is_valid_cached(s):
+                return s
+
+    cached = _SIGNALS_BY_MARKET_ID.get(target)
+    if _is_valid_cached(cached, max_age=1800.0):
+        return cached
 
     # Cold-start recovery by fetching Kalshi market ticker directly
     if target and not (target.isdigit() and int(target) <= 20):
@@ -1446,7 +1541,7 @@ def get_cached_signal(user_id: int | str | None, index_or_market_id: str) -> Pol
             sig = evaluate_kalshi_market(m, check_crypto_live=False, preferred_side=pref_side)
             if not sig:
                 sig = evaluate_kalshi_market(m, check_crypto_live=False, allow_relaxed=True, preferred_side=pref_side)
-            if sig:
+            if sig and (not getattr(sig, "close_ts", 0.0) or now_ts < float(sig.close_ts)):
                 return sig
     return None
 
@@ -1510,10 +1605,12 @@ def get_live_share_price(market_id: str, side: str) -> tuple[float | None, bool,
     if "ticker" in m or "yes_bid_dollars" in m or "result" in m:
         status = str(m.get("status") or "").strip().lower()
         result = str(m.get("result") or "").strip().lower()
-        is_closed = status in {"closed", "settled", "finalized", "determined"}
+        is_closed = status in {"closed", "settled", "finalized", "determined", "amended"}
         winning_side = result.upper() if (is_closed and result in ("yes", "no")) else None
         if is_closed and winning_side is not None:
             return (1.0 if clean_side == winning_side else 0.0), True, winning_side
+        if is_closed:
+            return None, False, None
 
         yb = _safe_float(m.get("yes_bid_dollars"), -1.0)
         ya = _safe_float(m.get("yes_ask_dollars"), -1.0)
@@ -1521,12 +1618,22 @@ def get_live_share_price(market_id: str, side: str) -> tuple[float | None, bool,
         na = _safe_float(m.get("no_ask_dollars"), -1.0)
         last_y = _safe_float(m.get("last_price_dollars"), -1.0)
 
+        has_valid_yes_book = (0.0 <= yb <= ya <= 1.0) and (yb > 0.0 or ya < 1.0) and ((ya - yb) <= 0.50)
+        has_valid_no_book = (0.0 <= nb <= na <= 1.0) and (nb > 0.0 or na < 1.0) and ((na - nb) <= 0.50)
+
         if clean_side == "YES":
-            curr_price = round((yb + ya) / 2.0, 4) if (0.0 < yb <= ya < 1.0) else (last_y if 0.0 <= last_y <= 1.0 else None)
+            if has_valid_yes_book:
+                curr_price = round((yb + ya) / 2.0, 4)
+            elif 0.0 < last_y < 1.0:
+                curr_price = last_y
+            else:
+                curr_price = None
         else:
-            if 0.0 < nb <= na < 1.0:
+            if has_valid_no_book:
                 curr_price = round((nb + na) / 2.0, 4)
-            elif 0.0 <= last_y <= 1.0:
+            elif has_valid_yes_book:
+                curr_price = round(1.0 - ((yb + ya) / 2.0), 4)
+            elif 0.0 < last_y < 1.0:
                 curr_price = round(1.0 - last_y, 4)
             else:
                 curr_price = None

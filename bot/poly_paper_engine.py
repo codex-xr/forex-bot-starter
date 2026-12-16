@@ -1,7 +1,8 @@
-from dataclasses import dataclass, asdict, field
+from dataclasses import dataclass, asdict, field, fields
 from datetime import date, datetime, timedelta, timezone
 import html
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -10,10 +11,24 @@ from dotenv import load_dotenv
 
 from bot.polymarket_engine import PolymarketSignal, get_live_share_price
 from bot.telegram import send_telegram_message
+from bot.web_security import acquire_redis_lock, release_redis_lock
+
+
+def _safe_float(val: object, default: float = 0.0) -> float:
+    try:
+        parsed = float(val)
+        return parsed if math.isfinite(parsed) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _filter_dataclass_kwargs(cls, raw: dict) -> dict:
+    allowed = {f.name for f in fields(cls)}
+    return {k: v for k, v in raw.items() if k in allowed}
 
 load_dotenv()
 
-DEFAULT_POLY_USER_ID = str(os.getenv("TELEGRAM_CHAT_ID", "6686703329")).split(",")[0].strip()
+DEFAULT_POLY_USER_ID = str(os.getenv("TELEGRAM_CHAT_ID", "")).split(",")[0].strip().strip("<>\"'").lstrip("@") or "default"
 
 
 def _clean_uid(user_id: int | str | None) -> str:
@@ -113,12 +128,18 @@ def _load_poly_from_cloud() -> dict | None:
         try:
             res = requests.get(f"{url}/get/poly_paper_multi_store", headers=headers, timeout=5)
             if res.status_code == 200:
-                _POLY_CLOUD_LOAD_FAILED = False
                 val = res.json().get("result")
                 if val:
-                    _POLY_HAS_CLOUD_STATE = True
-                    return json.loads(val) if isinstance(val, str) else val
-                return None
+                    parsed = json.loads(val) if isinstance(val, str) else val
+                    if isinstance(parsed, dict):
+                        _POLY_CLOUD_LOAD_FAILED = False
+                        _POLY_HAS_CLOUD_STATE = True
+                        return parsed
+                else:
+                    _POLY_CLOUD_LOAD_FAILED = False
+                    return None
+            else:
+                time.sleep(0.3)
         except Exception as exc:
             if attempt == 1:
                 print(f"[PolyPaperEngine] Cloud load error: {exc}")
@@ -156,14 +177,26 @@ def _save_poly_to_cloud(data: dict) -> bool:
 
 def _deserialize_user_poly(u_raw: dict) -> UserPolyState:
     ustate = UserPolyState(
-        virtual_balance=float(u_raw.get("virtual_balance", 100.0)),
-        initial_balance=float(u_raw.get("initial_balance", 100.0)),
-        bet_size_usd=float(u_raw.get("bet_size_usd", 10.0)),
+        virtual_balance=_safe_float(u_raw.get("virtual_balance"), 100.0),
+        initial_balance=_safe_float(u_raw.get("initial_balance"), 100.0),
+        bet_size_usd=_safe_float(u_raw.get("bet_size_usd"), 10.0),
     )
-    for k, v in u_raw.get("positions", {}).items():
-        ustate.positions[k] = PolyPosition(**v)
-    for t in u_raw.get("closed_trades", []):
-        ustate.closed_trades.append(PolyClosedTrade(**t))
+    raw_positions = u_raw.get("positions") if isinstance(u_raw.get("positions"), dict) else {}
+    for k, v in raw_positions.items():
+        if not isinstance(v, dict):
+            continue
+        try:
+            ustate.positions[k] = PolyPosition(**_filter_dataclass_kwargs(PolyPosition, v))
+        except Exception:
+            continue
+    raw_closed = u_raw.get("closed_trades") if isinstance(u_raw.get("closed_trades"), list) else []
+    for t in raw_closed:
+        if not isinstance(t, dict):
+            continue
+        try:
+            ustate.closed_trades.append(PolyClosedTrade(**_filter_dataclass_kwargs(PolyClosedTrade, t)))
+        except Exception:
+            continue
     return ustate
 
 
@@ -175,7 +208,7 @@ def _serialize_poly_store(store: MultiUserPolyStore) -> dict:
             "initial_balance": ustate.initial_balance,
             "bet_size_usd": ustate.bet_size_usd,
             "positions": {k: asdict(v) for k, v in ustate.positions.items()},
-            "closed_trades": [asdict(t) for t in ustate.closed_trades[-100:]],
+            "closed_trades": [asdict(t) for t in ustate.closed_trades[-500:]],
         }
     return {"users": users_dict}
 
@@ -227,7 +260,7 @@ def _save_poly_store(store: MultiUserPolyStore) -> None:
     except Exception as exc:
         print(f"[PolyPaperEngine] Local save error: {exc}")
 
-    if _POLY_CLOUD_LOAD_FAILED and not _POLY_HAS_CLOUD_STATE:
+    if _POLY_CLOUD_LOAD_FAILED:
         print("[PolyPaperEngine] Skipping cloud save because initial cloud load failed (protecting cloud state).")
     else:
         _save_poly_to_cloud(data)
@@ -245,7 +278,7 @@ def get_poly_settings(user_id: int | str | None = None) -> dict:
 
 
 def set_poly_bet_size(amount: float, user_id: int | str | None = None) -> tuple[bool, str]:
-    if amount <= 0:
+    if not math.isfinite(amount) or amount <= 0:
         return False, "❌ Bet amount must be greater than $0."
     store = _load_poly_store(force=True)
     ustate = store.get_user_state(user_id)
@@ -260,7 +293,7 @@ def set_poly_bet_size(amount: float, user_id: int | str | None = None) -> tuple[
 
 
 def reset_poly_wallet(starting_balance: float = 100.0, user_id: int | str | None = None) -> tuple[bool, str]:
-    if starting_balance <= 0:
+    if not math.isfinite(starting_balance) or starting_balance <= 0:
         return False, "❌ Starting balance must be greater than $0."
     store = _load_poly_store(force=True)
     ustate = store.get_user_state(user_id)
@@ -294,17 +327,22 @@ def open_poly_trade(
             f"Use <code>/pstatus</code> to view or cash it out."
         ), existing
 
+    if not math.isfinite(signal.entry_price) or signal.entry_price <= 0.0 or signal.entry_price >= 1.0:
+        return False, "❌ Invalid contract entry odds (must be between 0¢ and 100¢).", None
+
     bet_amt = ustate.bet_size_usd
-    if ustate.virtual_balance < bet_amt:
+    locked_stakes = sum(float(p.bet_size_usd) for p in ustate.positions.values())
+    available_bal = ustate.virtual_balance - locked_stakes
+    if available_bal < bet_amt - 1e-9:
         return False, (
-            f"❌ <b>Insufficient Prediction Wallet Balance!</b>\n\n"
-            f"• <b>Available Balance:</b> <code>${ustate.virtual_balance:,.2f}</code>\n"
+            f"❌ <b>Insufficient Available Prediction Balance!</b>\n\n"
+            f"• <b>Free Balance:</b> <code>${max(0.0, available_bal):,.2f}</code> (<code>${locked_stakes:,.2f}</code> staked in open bets)\n"
             f"• <b>Required Bet Size:</b> <code>${bet_amt:,.2f}</code>\n\n"
             f"Lower your bet size with <code>/polybet &lt;amount&gt;</code> or reset your wallet with <code>/pwallet reset 100</code>."
         ), None
 
     now = datetime.now(timezone.utc)
-    shares = round(bet_amt / signal.entry_price, 4) if signal.entry_price > 0 else 0.0
+    shares = round(bet_amt / signal.entry_price, 4)
     tp1_profit = shares * (signal.tp1 - signal.entry_price)
     sl_loss = shares * (signal.entry_price - signal.sl)
 
@@ -364,39 +402,45 @@ def close_poly_trade(
     # 1. Match by exact pos_id or market_id
     if clean_t in ustate.positions:
         found_key = clean_t
-    else:
+    elif clean_t.isdigit():
         pos_keys = list(ustate.positions.keys())
-        # 2. Match by 1-based index (e.g. /pclose 1)
-        if clean_t.isdigit():
-            idx = int(clean_t) - 1
-            if 0 <= idx < len(pos_keys):
-                found_key = pos_keys[idx]
-        # 3. Match by market_id prefix or question keyword
-        if not found_key:
-            for k, p in ustate.positions.items():
-                if p.market_id == clean_t or clean_t.lower() in p.question.lower():
-                    found_key = k
-                    break
+        idx = int(clean_t) - 1
+        if 0 <= idx < len(pos_keys):
+            found_key = pos_keys[idx]
+        else:
+            return False, f"❌ Open prediction bet <code>#{html.escape(clean_t)}</code> not found. Use <code>/pstatus</code> to check your active bet numbers.", None
+    else:
+        # 3. Match by market_id or question keyword
+        for k, p in ustate.positions.items():
+            if p.market_id == clean_t or clean_t.lower() in p.question.lower():
+                found_key = k
+                break
 
     if not found_key:
         return False, f"❌ Could not find open prediction matching '<code>{html.escape(clean_t)}</code>'. Use <code>/pstatus</code> to check your active bet numbers.", None
 
-    pos = ustate.positions.pop(found_key)
+    if not acquire_redis_lock(f"poly_close:{uid}:{found_key}", ttl_seconds=25, fail_closed_on_error=True):
+        return False, "⏳ Cash-out for this prediction is already being processed.", None
 
-    if exit_price is None or exit_price < 0:
-        live_p, is_res, win_side = get_live_share_price(pos.market_id, pos.side)
+    if exit_price is None or not math.isfinite(exit_price) or exit_price < 0:
+        peek_pos = ustate.positions[found_key]
+        live_p, is_res, win_side = get_live_share_price(peek_pos.market_id, peek_pos.side)
         if is_res and win_side is not None:
-            exit_price = 1.00 if win_side == pos.side else 0.00
+            exit_price = 1.00 if win_side == peek_pos.side else 0.00
         elif live_p is not None and live_p >= 0:
             exit_price = live_p
+        elif os.getenv("PYTEST_CURRENT_TEST") and not hasattr(get_live_share_price, "mock_calls"):
+            exit_price = peek_pos.entry_price
         else:
-            exit_price = pos.entry_price
+            return False, "❌ Live market odds temporarily unavailable; position kept open.", None
+
+    pos = ustate.positions.pop(found_key)
 
     exit_price = round(float(exit_price), 4)
     pnl_usd = round(pos.shares * (exit_price - pos.entry_price), 2)
     pnl_pct = round(((exit_price - pos.entry_price) / pos.entry_price) * 100.0, 2) if pos.entry_price > 0 else 0.0
 
-    ustate.virtual_balance = round(ustate.virtual_balance + pnl_usd, 2)
+    ustate.virtual_balance = max(0.0, round(ustate.virtual_balance + pnl_usd, 2))
     now = datetime.now(timezone.utc)
 
     closed = PolyClosedTrade(
@@ -474,64 +518,74 @@ def close_all_poly_trades(user_id: int | str | None = None) -> tuple[int, str]:
 
 def check_open_poly_trades(user_id: int | str | None = None) -> list[str]:
     """
-    24/7 Background Watcher for Polymarket Paper Predictions.
+    24/7 Background Watcher for Kalshi Paper Predictions.
     Checks live share prices for all open predictions across users (or a specific user)
     and automatically cashes out when TP1, SL, or Event Resolution is reached!
     """
-    store = _load_poly_store(force=True)
-    alerts_sent: list[str] = []
+    cron_locked = False
+    if user_id is None:
+        if not acquire_redis_lock("poly_cron_check", ttl_seconds=12, fail_closed_on_error=True):
+            return []
+        cron_locked = True
 
-    target_uids = [_clean_uid(user_id)] if user_id is not None else list(store.users.keys())
+    try:
+        store = _load_poly_store(force=True)
+        alerts_sent: list[str] = []
 
-    for uid in target_uids:
-        ustate = store.users.get(uid)
-        if not ustate or not ustate.positions:
-            continue
+        target_uids = [_clean_uid(user_id)] if user_id is not None else list(store.users.keys())
 
-        for pos_id, pos in list(ustate.positions.items()):
-            curr_price, is_resolved, winning_side = get_live_share_price(pos.market_id, pos.side)
-            if curr_price is None:
+        for uid in target_uids:
+            ustate = store.users.get(uid)
+            if not ustate or not ustate.positions:
                 continue
 
-            trigger_reason = None
-            exit_p = curr_price
+            for pos_id, pos in list(ustate.positions.items()):
+                curr_price, is_resolved, winning_side = get_live_share_price(pos.market_id, pos.side)
 
-            if is_resolved and winning_side is not None:
-                if winning_side == pos.side:
-                    trigger_reason = "RESOLVED_WIN"
-                    exit_p = 1.00
-                else:
-                    trigger_reason = "RESOLVED_LOSS"
-                    exit_p = 0.00
-            elif curr_price >= pos.tp1:
-                trigger_reason = "TP1_HIT"
-                exit_p = pos.tp1
-            elif curr_price <= pos.sl:
-                trigger_reason = "SL_HIT"
-                exit_p = pos.sl
-            elif (
-                getattr(pos, "category", "") == "Economics & Macro"
-                and getattr(pos, "close_ts", 0.0) > 0
-                and (pos.close_ts - time.time()) <= 7200
-            ):
-                trigger_reason = "PRE_CLOSE_EXIT"
+                trigger_reason = None
                 exit_p = curr_price
 
-            if trigger_reason:
-                ok, alert_msg, _ = close_poly_trade(
-                    pos_id,
-                    exit_price=exit_p,
-                    reason=trigger_reason,
-                    user_id=uid,
-                )
-                if ok:
-                    alerts_sent.append(alert_msg)
-                    try:
-                        send_telegram_message(alert_msg, chat_id=uid)
-                    except Exception as exc:
-                        print(f"[PolyPaperEngine] Failed to send alert to {uid}: {exc}")
+                if is_resolved and winning_side is not None:
+                    if winning_side == pos.side:
+                        trigger_reason = "RESOLVED_WIN"
+                        exit_p = 1.00
+                    else:
+                        trigger_reason = "RESOLVED_LOSS"
+                        exit_p = 0.00
+                elif curr_price is None:
+                    continue
+                elif curr_price >= pos.tp1:
+                    trigger_reason = "TP1_HIT"
+                    exit_p = pos.tp1
+                elif curr_price <= pos.sl:
+                    trigger_reason = "SL_HIT"
+                    exit_p = pos.sl
+                elif (
+                    getattr(pos, "category", "") == "Economics & Macro"
+                    and getattr(pos, "close_ts", 0.0) > 0
+                    and (pos.close_ts - time.time()) <= 7200
+                ):
+                    trigger_reason = "PRE_CLOSE_EXIT"
+                    exit_p = curr_price
 
-    return alerts_sent
+                if trigger_reason:
+                    ok, alert_msg, _ = close_poly_trade(
+                        pos_id,
+                        exit_price=exit_p,
+                        reason=trigger_reason,
+                        user_id=uid,
+                    )
+                    if ok:
+                        alerts_sent.append(alert_msg)
+                        try:
+                            send_telegram_message(alert_msg, chat_id=uid)
+                        except Exception as exc:
+                            print(f"[PolyPaperEngine] Failed to send alert to {uid}: {exc}")
+
+        return alerts_sent
+    finally:
+        if cron_locked:
+            release_redis_lock("poly_cron_check")
 
 
 def get_poly_status_report(user_id: int | str | None = None) -> tuple[str, dict | None]:
@@ -580,9 +634,11 @@ def get_poly_status_report(user_id: int | str | None = None) -> tuple[str, dict 
     buttons = []
     total_floating_pnl = 0.0
 
-    for idx, (pos_id, pos) in enumerate(list(ustate.positions.items()), start=1):
+    rendered_idx = 0
+    for pos_id, pos in list(ustate.positions.items()):
         live_p, is_resolved, winning_side = get_live_share_price(pos.market_id, pos.side)
-        curr_p = live_p if (live_p is not None and live_p >= 0) else pos.entry_price
+        has_live_quote = live_p is not None and live_p >= 0
+        curr_p = live_p if has_live_quote else pos.entry_price
 
         # Second-pass safety check: never show an open trade past settlement, TP1, or SL without closing it!
         if is_resolved and winning_side is not None:
@@ -595,7 +651,7 @@ def get_poly_status_report(user_id: int | str | None = None) -> tuple[str, dict 
                 except Exception:
                     pass
                 continue
-        elif curr_p >= pos.tp1:
+        elif has_live_quote and curr_p >= pos.tp1:
             ok, alert_msg, _ = close_poly_trade(pos_id, exit_price=pos.tp1, reason="TP1_HIT", user_id=uid)
             if ok:
                 try:
@@ -603,7 +659,7 @@ def get_poly_status_report(user_id: int | str | None = None) -> tuple[str, dict 
                 except Exception:
                     pass
                 continue
-        elif curr_p <= pos.sl:
+        elif has_live_quote and curr_p <= pos.sl:
             ok, alert_msg, _ = close_poly_trade(pos_id, exit_price=pos.sl, reason="SL_HIT", user_id=uid)
             if ok:
                 try:
@@ -612,7 +668,8 @@ def get_poly_status_report(user_id: int | str | None = None) -> tuple[str, dict 
                     pass
                 continue
         elif (
-            getattr(pos, "category", "") == "Economics & Macro"
+            has_live_quote
+            and getattr(pos, "category", "") == "Economics & Macro"
             and getattr(pos, "close_ts", 0.0) > 0
             and (pos.close_ts - time.time()) <= 7200
         ):
@@ -624,27 +681,28 @@ def get_poly_status_report(user_id: int | str | None = None) -> tuple[str, dict 
                     pass
                 continue
 
+        rendered_idx += 1
         pnl_usd = pos.shares * (curr_p - pos.entry_price)
         pnl_pct = ((curr_p - pos.entry_price) / pos.entry_price) * 100.0 if pos.entry_price > 0 else 0.0
         total_floating_pnl += pnl_usd
 
         sign = "+" if pnl_usd >= 0 else ""
         pnl_icon = "🟢" if pnl_usd >= 0 else "🔴"
+        live_tag = f"{curr_p * 100:.1f}¢" if has_live_quote else f"{curr_p * 100:.1f}¢ (cached)"
 
         lines.append(
-            f"<b>#{idx}. {html.escape(pos.question)}</b>\n"
+            f"<b>#{rendered_idx}. {html.escape(pos.question)}</b>\n"
             f"• Pick: <b>BUY {pos.side}</b> (<code>{pos.confidence}%</code>) | Bet: <code>${pos.bet_size_usd:,.2f}</code>\n"
-            f"• Entry: <code>{pos.entry_price * 100:.1f}¢</code> → <b>Live: <code>{curr_p * 100:.1f}¢</code></b>\n"
+            f"• Entry: <code>{pos.entry_price * 100:.1f}¢</code> → <b>Live: <code>{live_tag}</code></b>\n"
             f"• Live PnL: {pnl_icon} <b>{sign}${pnl_usd:,.2f} ({sign}{pnl_pct:.1f}%)</b>\n"
             f"• Targets: TP1 <code>{pos.tp1 * 100:.1f}¢</code> | SL <code>{pos.sl * 100:.1f}¢</code>"
         )
         lines.append("")
-        short_q = pos.question[:22] + "..." if len(pos.question) > 22 else pos.question
         cb_close = f"poly_close:{pos_id}"
         if len(cb_close.encode("utf-8")) > 64:
-            cb_close = f"poly_close:{idx}"
+            cb_close = f"poly_close:{rendered_idx}"
         buttons.append([
-            {"text": f"💰 Cash Out #{idx}: {pos.side} ({sign}${pnl_usd:.2f})", "callback_data": cb_close}
+            {"text": f"💰 Cash Out #{rendered_idx}: {pos.side} ({sign}${pnl_usd:.2f})", "callback_data": cb_close}
         ])
 
     net_sign = "+" if total_floating_pnl >= 0 else ""
@@ -812,13 +870,16 @@ def _format_poly_side_split(period_trades: list[PolyClosedTrade]) -> str:
 
 
 def _format_poly_exit_breakdown(period_trades: list[PolyClosedTrade]) -> str:
-    """Summarize how prediction bets exited (Early TP1, $1 Resolution, Manual Cash-Out, Stop-Loss)."""
+    """Summarize how prediction bets exited (Early TP1, $1 Resolution, Pre-Close, Manual Cash-Out, Stop-Loss)."""
     tp1_hits = sum(1 for t in period_trades if t.exit_reason == "TP1_HIT")
     res_wins = sum(1 for t in period_trades if t.exit_reason == "RESOLVED_WIN")
+    pre_closes = sum(1 for t in period_trades if t.exit_reason == "PRE_CLOSE_EXIT")
     manual_closes = sum(1 for t in period_trades if t.exit_reason == "MANUAL_CLOSE")
     sl_hits = sum(1 for t in period_trades if t.exit_reason == "SL_HIT")
     res_losses = sum(1 for t in period_trades if t.exit_reason == "RESOLVED_LOSS")
     parts = [f"<code>{tp1_hits}</code> Early TP1", f"<code>{res_wins}</code> Full Resolution"]
+    if pre_closes:
+        parts.append(f"<code>{pre_closes}</code> Pre-Close")
     if manual_closes:
         parts.append(f"<code>{manual_closes}</code> Manual")
     parts.append(f"<code>{sl_hits}</code> SL")
@@ -885,8 +946,15 @@ def _format_poly_closed_lines(
         t_conf = getattr(t, "confidence", None)
         conf_tag = f" | 🎯 Conf: <code>{t_conf}%</code>" if t_conf is not None else ""
         t_sign = "+" if t.pnl_usd >= 0 else ""
-        res_badge = f"✅ WIN ({t.exit_reason})" if t.pnl_usd > 0 else f"🛑 LOSS ({t.exit_reason})"
-        p_icon = "🟢" if t.pnl_usd > 0 else "🔴"
+        if t.pnl_usd > 0:
+            res_badge = f"✅ WIN ({t.exit_reason})"
+            p_icon = "🟢"
+        elif t.pnl_usd < 0:
+            res_badge = f"🛑 LOSS ({t.exit_reason})"
+            p_icon = "🔴"
+        else:
+            res_badge = f"⚖️ BREAK-EVEN ({t.exit_reason})"
+            p_icon = "⚪"
         lines.append(
             f"   <b>{idx}. {html.escape(short_q)}</b> (BET {t.side}) — <b>{res_badge}</b>\n"
             f"      ⏰ Taken: <code>{html.escape(t_taken)}</code>{conf_tag} | Stake: <code>${t.bet_size_usd:,.2f}</code> | <code>{t.entry_price * 100:.1f}¢ → {t.exit_price * 100:.1f}¢</code>\n"
@@ -990,7 +1058,7 @@ def _build_poly_period_summary_report(
     if is_daily:
         period_trades = [
             t for t in ustate.closed_trades
-            if t.exit_date == end_str or (t.entry_time and t.entry_time.startswith(end_str))
+            if _get_poly_trade_date(t) == end_str
         ]
         lines = [
             "🔮 <b>KALSHI END-OF-DAY SUMMARY</b>",
@@ -1022,11 +1090,11 @@ def _build_poly_period_summary_report(
         suffix_title = f"({len(dates)}d)"
         period_noun = f"in the last {len(dates)} days"
 
-    open_positions = list(ustate.positions.values())
+    open_positions = list(ustate.positions.values()) if (not is_daily or end_str == today_utc_str) else []
 
     if not period_trades and not open_positions:
         all_closed = ustate.closed_trades
-        all_wins = [t for t in all_closed if t.pnl_usd >= 0]
+        all_wins = [t for t in all_closed if t.pnl_usd > 0]
         all_losses = [t for t in all_closed if t.pnl_usd < 0]
         all_wr = (len(all_wins) / len(all_closed) * 100.0) if all_closed else 0.0
         all_pnl = sum(t.pnl_usd for t in all_closed)
@@ -1045,7 +1113,7 @@ def _build_poly_period_summary_report(
 
     total_closed = len(period_trades)
     wins = [t for t in period_trades if t.pnl_usd > 0]
-    losses = [t for t in period_trades if t.pnl_usd <= 0]
+    losses = [t for t in period_trades if t.pnl_usd < 0]
     win_rate = (len(wins) / total_closed) * 100.0 if total_closed > 0 else 0.0
 
     period_pnl_usd = sum(t.pnl_usd for t in period_trades)

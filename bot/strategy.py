@@ -19,6 +19,8 @@ class MovingAverageCrossover:
             raise ValueError("fast_window must be smaller than slow_window")
 
     def generate(self, prices: pd.DataFrame) -> pd.Series:
+        if prices is None or prices.empty or "close" not in prices.columns:
+            return pd.Series(dtype=object)
         fast = prices["close"].rolling(self.fast_window).mean()
         slow = prices["close"].rolling(self.slow_window).mean()
 

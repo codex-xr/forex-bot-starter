@@ -1,4 +1,5 @@
 import argparse
+import html
 from pathlib import Path
 
 from bot.broker import Order, PaperBroker
@@ -30,9 +31,9 @@ def run_backtest(data_path: Path) -> None:
         broker.place_order(order)
 
         send_telegram_message(
-            f"<b>Forex Bot Signal</b>\n"
-            f"Pair: <b>{order.symbol}</b>\n"
-            f"Signal: <b>{order.side.upper()}</b>\n"
+            f"<b>Trading Bot Signal</b>\n"
+            f"Pair: <b>{html.escape(str(order.symbol))}</b>\n"
+            f"Signal: <b>{html.escape(str(order.side).upper())}</b>\n"
             f"Units: <code>{order.units}</code>\n"
             f"Price: <code>{order.price:.5f}</code>\n"
             f"Mode: Backtest"
@@ -50,7 +51,9 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.mode != "backtest":
-        raise SystemExit("Only backtest mode is implemented in this safe starter.")
+        raise SystemExit("Only backtest mode is implemented in this starter CLI.")
+    if not args.data.exists():
+        raise SystemExit(f"Data file not found: {args.data}")
 
     run_backtest(args.data)
 

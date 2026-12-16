@@ -1,4 +1,5 @@
 import html
+import math
 import sys
 import time
 
@@ -11,6 +12,8 @@ from bot.access_control import (
     get_user_access_tier,
     format_tier_label,
     normalize_access_tier,
+    parse_duration_strict,
+    is_valid_tier_token,
     generate_key,
     redeem_key,
     revoke_user,
@@ -26,6 +29,7 @@ from bot.access_control import (
     process_due_broadcasts,
     _STORE,
 )
+from bot.web_security import sanitize_secrets
 from bot.autopilot import autopilot, record_signal_snapshot, get_signal_snapshot
 from bot.market_data import fetch_live_candles
 from bot.news_engine import format_news_summary
@@ -147,7 +151,6 @@ def get_crypto_menu_keyboard(is_admin_user: bool = False) -> dict:
             {"text": "📰 Breaking News (/news)", "callback_data": "/news"},
         ],
         [
-            {"text": "🤖 Auto-Pilot 24/7 (/autopilot)", "callback_data": "/autopilot"},
             {"text": "🔄 Reset Crypto Wallet (/resetaccount)", "callback_data": "/resetaccount"},
         ],
         # 5. Account & Navigation
@@ -157,6 +160,7 @@ def get_crypto_menu_keyboard(is_admin_user: bool = False) -> dict:
     ]
     if is_admin_user:
         keyboard.append([
+            {"text": "🤖 Auto-Pilot 24/7 (/autopilot)", "callback_data": "/autopilot"},
             {"text": "👑 Master Admin Panel (/admin)", "callback_data": "/admin"},
         ])
     return {"inline_keyboard": keyboard}
@@ -215,7 +219,7 @@ def get_admin_keyboard() -> dict:
             ],
             [
                 {"text": "🔑 +30d Crypto Key", "callback_data": "/genkey 30d crypto"},
-                {"text": "🔮 +30d Poly Key", "callback_data": "/genkey 30d poly"},
+                {"text": "🔮 +30d Kalshi Key", "callback_data": "/genkey 30d poly"},
                 {"text": "👑 +30d Bundle Key", "callback_data": "/genkey 30d both"},
             ],
             [
@@ -224,11 +228,11 @@ def get_admin_keyboard() -> dict:
             ],
             [
                 {"text": "📊 Crypto Trades (/status)", "callback_data": "/status"},
-                {"text": "🔮 Poly Bets (/pstatus)", "callback_data": "/pstatus"},
+                {"text": "🔮 Kalshi Bets (/pstatus)", "callback_data": "/pstatus"},
             ],
             [
                 {"text": "📈 Crypto 7d (/weekly)", "callback_data": "/weekly"},
-                {"text": "🔮 Poly 7d (/pweekly)", "callback_data": "/pweekly"},
+                {"text": "🔮 Kalshi 7d (/pweekly)", "callback_data": "/pweekly"},
             ],
             [
                 {"text": "⏰ Active Schedules (/schedules)", "callback_data": "/schedules"},
@@ -296,6 +300,7 @@ Tap any button below or use the simple commands:
 • <code>/pweekly</code> — Past 7 days prediction summary &amp; day-by-day profit/loss (or <code>/psummary 7d</code>)
 • <code>/pclose &lt;number&gt;</code> — Cash out a prediction early (or <code>/pclose all</code>)
 • <code>/pwallet</code> — View your separate Kalshi balance, bet size &amp; win rate (or <code>/pwallet reset 100</code>)
+• <code>/preset [amt]</code> — Reset your Prediction wallet balance &amp; stats
 • <code>/time</code> — View recommended daily scan times"""
 
 
@@ -390,21 +395,35 @@ def _send_tier_locked_message(chat_id: int | str, required_tier: str) -> None:
     send_telegram_message(msg, chat_id=chat_id, reply_markup=kb)
 
 
-def _verify_tier_access(chat_id: int | str, user_info: dict | None, required_tier: str) -> bool:
+def _actor_id(chat_id: int | str, user_info: dict | None = None) -> int | str:
+    """Resolve user-scoped ID (use sender's user_id inside group chats so subscriptions/wallets remain personal)."""
+    uid = (user_info or {}).get("id")
+    if uid is not None:
+        return uid
+    return chat_id
+
+
+def _verify_tier_access(
+    chat_id: int | str,
+    user_info: dict | None,
+    required_tier: str,
+    reply_chat_id: int | str | None = None,
+) -> bool:
     """
     Verifies both general account authorization AND specific tier authorization ('crypto' or 'poly').
-    Sends appropriate error message and returns False if blocked.
+    Sends appropriate error message to reply_chat_id (or chat_id) and returns False if blocked.
     """
+    target_chat = reply_chat_id if reply_chat_id is not None else chat_id
     is_auth, auth_status = is_user_authorized(chat_id, user_info, required_tier=required_tier)
     if is_auth:
         return True
 
     if auth_status == "revoked":
-        send_telegram_message("🚫 <b>Access Revoked:</b> Your access to this bot has been terminated by the Administrator.", chat_id=chat_id)
+        send_telegram_message("🚫 <b>Access Revoked:</b> Your access to this bot has been terminated by the Administrator.", chat_id=target_chat)
     elif auth_status == "expired":
-        send_telegram_message("⏳ <b>Subscription Expired:</b> Your VIP access has expired. Please redeem a new key with <code>/redeem &lt;KEY&gt;</code> or contact the Admin.", chat_id=chat_id)
+        send_telegram_message("⏳ <b>Subscription Expired:</b> Your VIP access has expired. Please redeem a new key with <code>/redeem &lt;KEY&gt;</code> or contact the Admin.", chat_id=target_chat)
     elif auth_status.startswith("tier_locked:"):
-        _send_tier_locked_message(chat_id, required_tier)
+        _send_tier_locked_message(target_chat, required_tier)
     else:
         send_telegram_message(
             "🔒 <b>Access Restricted</b>\n\n"
@@ -412,20 +431,22 @@ def _verify_tier_access(chat_id: int | str, user_info: dict | None, required_tie
             "To activate access, use:\n"
             "👉 <code>/redeem &lt;YOUR_KEY&gt;</code>\n\n"
             "<i>To obtain a key, please contact the Administrator.</i>",
-            chat_id=chat_id,
+            chat_id=target_chat,
         )
     return False
 
 
 def _open_crypto_trade_from_signal(
-    chat_id: int | str,
+    user_id: int | str,
     symbol: str,
     action: str,
     btn_conf: int | None = None,
     enforce_fresh_guard: bool = False,
     candles=None,
     report=None,
+    reply_chat_id: int | str | None = None,
 ) -> None:
+    target_chat = reply_chat_id if reply_chat_id is not None else user_id
     if candles is None:
         candles = fetch_live_candles(symbol, interval="4h", outputsize=300)
     curr_close = float(candles.iloc[-1]["close"])
@@ -448,7 +469,7 @@ def _open_crypto_trade_from_signal(
             is_chased = chase_pct >= 0.50 or progress_tp >= 0.45
             is_stale_flip = age_mins >= 45 and report.action != action
             if is_target_hit or is_chased or is_stale_flip:
-                disp = DISPLAY_NAMES.get(symbol, symbol.replace("_", "/"))
+                disp = html.escape(DISPLAY_NAMES.get(symbol, symbol.replace("_", "/")))
                 if is_target_hit:
                     warn_reason = f"Price already reached near/past the original target (<code>{_fmt_price(orig_tp1)}</code>)."
                 elif is_chased:
@@ -466,7 +487,7 @@ def _open_crypto_trade_from_signal(
                 )
                 send_telegram_message(
                     warn_msg,
-                    chat_id=chat_id,
+                    chat_id=target_chat,
                     reply_markup={"inline_keyboard": [
                         [{"text": f"⚡ Enter {disp} Anyway at Live Price", "callback_data": f"paper_force:{symbol}:{action}{conf_suffix}"}],
                         [{"text": "❌ Skip Signal", "callback_data": "paper_dismiss"}],
@@ -485,18 +506,21 @@ def _open_crypto_trade_from_signal(
     tp1 = report.tp1 or report.take_profit or (entry + risk_dist if action == "BUY" else entry - risk_dist)
     order_type = getattr(report, "order_type", "MARKET")
     _, enter_msg, _ = open_paper_trade(
-        symbol, action, entry, sl, tp1, user_id=chat_id,
+        symbol, action, entry, sl, tp1, user_id=user_id,
         order_type=order_type, current_price=curr_close,
         confidence=trade_conf,
     )
-    send_telegram_message(enter_msg, chat_id=chat_id)
+    send_telegram_message(enter_msg, chat_id=target_chat)
 
 
 def handle_callback_query(callback_query: dict) -> None:
     """Handles button clicks from inline Telegram keyboards."""
+    if not isinstance(callback_query, dict):
+        return
     query_id = callback_query.get("id")
-    chat_id = callback_query.get("message", {}).get("chat", {}).get("id")
-    user_info = callback_query.get("from", {})
+    msg_obj = callback_query.get("message") or {}
+    chat_id = (msg_obj.get("chat") or {}).get("id")
+    user_info = callback_query.get("from") or {}
     data = (callback_query.get("data") or "").strip()
 
     if not chat_id and user_info:
@@ -506,143 +530,161 @@ def handle_callback_query(callback_query: dict) -> None:
         try:
             telegram_request("answerCallbackQuery", {"callback_query_id": query_id}, timeout=5)
         except Exception as exc:
-            print(f"[CallbackQuery] Ack error: {exc}")
+            print(f"[CallbackQuery] Ack error: {sanitize_secrets(exc)}")
 
     if not chat_id or not data:
         return
 
+    actor_id = _actor_id(chat_id, user_info)
     admin_flag = is_admin(chat_id) or (user_info and is_admin(user_info.get("id")))
 
-    # 0. Handle Sub-Menu Navigation Buttons (Crypto Menu vs Prediction Menu)
-    if data == "menu_crypto":
-        if not _verify_tier_access(chat_id, user_info, "crypto"):
-            return
-        send_telegram_message(
-            CRYPTO_MENU_TEXT,
-            chat_id=chat_id,
-            reply_markup=get_crypto_menu_keyboard(is_admin_user=bool(admin_flag)),
-        )
-        return
-
-    if data == "menu_poly":
-        if not _verify_tier_access(chat_id, user_info, "poly"):
-            return
-        send_telegram_message(
-            POLY_MENU_TEXT,
-            chat_id=chat_id,
-            reply_markup=get_poly_menu_keyboard(is_admin_user=bool(admin_flag)),
-        )
-        return
-
-    # 1. Handle 1-Click Crypto Paper Trade Entry (with anti-chase guard) & Skip
-    if data == "paper_dismiss":
-        send_telegram_message("👌 Signal skipped — waiting for the next clean setup.", chat_id=chat_id)
-        return
-
-    if data.startswith("paper_enter:") or data.startswith("paper_force:"):
-        if not _verify_tier_access(chat_id, user_info, "crypto"):
-            return
-        is_forced = data.startswith("paper_force:")
-        parts = data.split(":")
-        if len(parts) >= 3:
-            symbol = normalize_symbol(parts[1])
-            action = parts[2]
-            btn_conf = int(parts[3]) if len(parts) >= 4 and parts[3].strip().isdigit() else None
-            try:
-                _open_crypto_trade_from_signal(
-                    chat_id,
-                    symbol,
-                    action,
-                    btn_conf=btn_conf,
-                    enforce_fresh_guard=(not is_forced),
-                )
-            except Exception as e:
-                send_telegram_message(f"❌ Failed to enter paper trade for {symbol}: {e}", chat_id=chat_id)
-        return
-
-    # 2. Handle Manual Crypto Paper Trade Close from Status Dashboard
-    if data.startswith("paper_close:"):
-        if not _verify_tier_access(chat_id, user_info, "crypto"):
-            return
-        pos_id = data.split(":", 1)[1]
-        try:
-            from bot.paper_engine import _load_paper_store
-            store = _load_paper_store()
-            ustate = store.get_user_state(chat_id)
-            pos = ustate.positions.get(pos_id)
-            curr_price = pos.entry_price if pos else 0.0
-            if pos:
-                try:
-                    df = fetch_live_candles(pos.symbol)
-                    if not df.empty:
-                        curr_price = float(df.iloc[-1]["close"])
-                except Exception:
-                    pass
-            ok, close_msg, _ = close_paper_trade(pos_id, curr_price if curr_price > 0 else 1.0, reason="MANUAL_CLOSE", user_id=chat_id)
-            send_telegram_message(close_msg, chat_id=chat_id)
-        except Exception as e:
-            send_telegram_message(f"❌ Failed to close position: {e}", chat_id=chat_id)
-        return
-
-    # 3. Handle 1-Click Polymarket Prediction Bet Entry
-    if data.startswith("poly_enter:"):
-        if not _verify_tier_access(chat_id, user_info, "poly"):
-            return
-        target_ref = data.split(":", 1)[1].strip()
-        sig = get_cached_signal(chat_id, target_ref)
-        if not sig:
+    try:
+        # 0. Handle Sub-Menu Navigation Buttons (Crypto Menu vs Prediction Menu)
+        if data == "menu_crypto":
+            if not _verify_tier_access(actor_id, user_info, "crypto", reply_chat_id=chat_id):
+                return
             send_telegram_message(
-                "⚠️ Signal expired from quick cache. Run <code>/poly</code> for fresh live odds!",
+                CRYPTO_MENU_TEXT,
                 chat_id=chat_id,
+                reply_markup=get_crypto_menu_keyboard(is_admin_user=bool(admin_flag)),
             )
             return
-        ok, enter_msg, _ = open_poly_trade(sig, user_id=chat_id)
-        send_telegram_message(
-            enter_msg,
-            chat_id=chat_id,
-            reply_markup={"inline_keyboard": [
-                [
-                    {"text": "📊 Active Bets (/pstatus)", "callback_data": "/pstatus"},
-                    {"text": "💼 Prediction Wallet (/pwallet)", "callback_data": "/pwallet"},
-                ],
-                [
-                    {"text": "🔮 Prediction Menu", "callback_data": "menu_poly"},
-                ],
-            ]},
-        )
-        return
 
-    # 4. Handle 1-Click Polymarket Prediction Cash-Out
-    if data.startswith("poly_close:"):
-        if not _verify_tier_access(chat_id, user_info, "poly"):
+        if data == "menu_poly":
+            if not _verify_tier_access(actor_id, user_info, "poly", reply_chat_id=chat_id):
+                return
+            send_telegram_message(
+                POLY_MENU_TEXT,
+                chat_id=chat_id,
+                reply_markup=get_poly_menu_keyboard(is_admin_user=bool(admin_flag)),
+            )
             return
-        pos_id = data.split(":", 1)[1].strip()
-        ok, close_msg, _ = close_poly_trade(pos_id, reason="MANUAL_CLOSE", user_id=chat_id)
-        send_telegram_message(
-            close_msg,
-            chat_id=chat_id,
-            reply_markup={"inline_keyboard": [
-                [
-                    {"text": "📊 Active Bets (/pstatus)", "callback_data": "/pstatus"},
-                    {"text": "💼 Prediction Wallet (/pwallet)", "callback_data": "/pwallet"},
-                ],
-                [
-                    {"text": "🔮 Scan More (/poly)", "callback_data": "/poly"},
-                ],
-            ]},
-        )
-        return
 
-    # Normalize data as standard command with slash if needed
-    cmd_text = data if data.startswith("/") else f"/{data}"
+        # 1. Handle 1-Click Crypto Paper Trade Entry (with anti-chase guard) & Skip
+        if data == "paper_dismiss":
+            send_telegram_message("👌 Signal skipped — waiting for the next clean setup.", chat_id=chat_id)
+            return
 
-    # Route button action as standard command message
-    synthetic_msg = {
-        "chat": {"id": chat_id},
-        "from": user_info,
-        "text": cmd_text,
-    }
-    handle_message(synthetic_msg)
+        if data.startswith("paper_enter:") or data.startswith("paper_force:"):
+            if not _verify_tier_access(actor_id, user_info, "crypto", reply_chat_id=chat_id):
+                return
+            is_forced = data.startswith("paper_force:")
+            parts = data.split(":")
+            if len(parts) >= 3:
+                symbol = normalize_symbol(parts[1])
+                action = parts[2]
+                btn_conf = int(parts[3]) if len(parts) >= 4 and parts[3].strip().isdigit() else None
+                try:
+                    _open_crypto_trade_from_signal(
+                        actor_id,
+                        symbol,
+                        action,
+                        btn_conf=btn_conf,
+                        enforce_fresh_guard=(not is_forced),
+                        reply_chat_id=chat_id,
+                    )
+                except Exception as e:
+                    send_telegram_message(
+                        f"❌ Failed to enter paper trade for <code>{html.escape(symbol)}</code>: {html.escape(sanitize_secrets(e))}",
+                        chat_id=chat_id,
+                    )
+            return
+
+        # 2. Handle Manual Crypto Paper Trade Close from Status Dashboard
+        if data.startswith("paper_close:"):
+            if not _verify_tier_access(actor_id, user_info, "crypto", reply_chat_id=chat_id):
+                return
+            pos_id = data.split(":", 1)[1]
+            try:
+                from bot.paper_engine import _load_paper_store
+                store = _load_paper_store()
+                ustate = store.get_user_state(actor_id)
+                pos = ustate.positions.get(pos_id)
+                curr_price = None
+                if pos:
+                    try:
+                        df = fetch_live_candles(pos.symbol)
+                        if not df.empty:
+                            curr_price = float(df.iloc[-1]["close"])
+                    except Exception:
+                        pass
+                    if (curr_price is None or curr_price <= 0) and getattr(pos, "status", "OPEN") != "PENDING_LIMIT":
+                        send_telegram_message(
+                            f"⚠️ Could not fetch a live price for <b>{html.escape(pos.display_symbol)}</b> right now. Please tap Cash Out again in a moment.",
+                            chat_id=chat_id,
+                        )
+                        return
+                exit_px = curr_price if (curr_price and curr_price > 0) else (pos.entry_price if pos else 0.0)
+                ok, close_msg, _ = close_paper_trade(pos_id, exit_px, reason="MANUAL_CLOSE", user_id=actor_id)
+                send_telegram_message(close_msg, chat_id=chat_id)
+            except Exception as e:
+                send_telegram_message(f"❌ Failed to close position: {html.escape(sanitize_secrets(e))}", chat_id=chat_id)
+            return
+
+        # 3. Handle 1-Click Kalshi Prediction Bet Entry
+        if data.startswith("poly_enter:"):
+            if not _verify_tier_access(actor_id, user_info, "poly", reply_chat_id=chat_id):
+                return
+            target_ref = data.split(":", 1)[1].strip()
+            sig = get_cached_signal(actor_id, target_ref)
+            if not sig:
+                send_telegram_message(
+                    "⚠️ Signal expired from quick cache. Run <code>/poly</code> for fresh live odds!",
+                    chat_id=chat_id,
+                )
+                return
+            ok, enter_msg, _ = open_poly_trade(sig, user_id=actor_id)
+            send_telegram_message(
+                enter_msg,
+                chat_id=chat_id,
+                reply_markup={"inline_keyboard": [
+                    [
+                        {"text": "📊 Active Bets (/pstatus)", "callback_data": "/pstatus"},
+                        {"text": "💼 Wallet (/pwallet)", "callback_data": "/pwallet"},
+                    ],
+                    [
+                        {"text": "🔮 Prediction Menu", "callback_data": "menu_poly"},
+                    ],
+                ]},
+            )
+            return
+
+        # 4. Handle 1-Click Kalshi Prediction Cash-Out
+        if data.startswith("poly_close:"):
+            if not _verify_tier_access(actor_id, user_info, "poly", reply_chat_id=chat_id):
+                return
+            pos_id = data.split(":", 1)[1].strip()
+            ok, close_msg, _ = close_poly_trade(pos_id, reason="MANUAL_CLOSE", user_id=actor_id)
+            send_telegram_message(
+                close_msg,
+                chat_id=chat_id,
+                reply_markup={"inline_keyboard": [
+                    [
+                        {"text": "📊 Active Bets (/pstatus)", "callback_data": "/pstatus"},
+                        {"text": "💼 Prediction Wallet (/pwallet)", "callback_data": "/pwallet"},
+                    ],
+                    [
+                        {"text": "🔮 Scan More (/poly)", "callback_data": "/poly"},
+                    ],
+                ]},
+            )
+            return
+
+        # Normalize data as standard command with slash if needed
+        cmd_text = data if data.startswith("/") else f"/{data}"
+
+        synthetic_msg = {
+            "chat": {"id": chat_id},
+            "from": user_info,
+            "text": cmd_text,
+        }
+        handle_message(synthetic_msg)
+    except Exception as exc:
+        print(f"[CallbackQuery] Unhandled error: {sanitize_secrets(exc)}")
+        try:
+            send_telegram_message(f"⚠️ Error processing button action: {html.escape(sanitize_secrets(exc))}", chat_id=chat_id)
+        except Exception:
+            pass
 
 
 _CRYPTO_DAILY_COMMANDS = {"/summary", "/daily", "/pnl"}
@@ -670,9 +712,9 @@ def _parse_summary_args(command: str, subcmd: str) -> tuple[bool, str | None]:
     return is_weekly, target_date
 
 
-def _has_both_tiers(chat_id: int | str) -> bool:
+def _has_both_tiers(user_id: int | str) -> bool:
     """Return True if the user/admin has access to both Crypto and Prediction terminals."""
-    return bool(is_admin(chat_id) or get_user_access_tier(chat_id) == "both")
+    return bool(is_admin(user_id) or get_user_access_tier(user_id) == "both")
 
 
 def _with_switch_row(kb: dict, text: str, callback_data: str) -> dict:
@@ -682,10 +724,11 @@ def _with_switch_row(kb: dict, text: str, callback_data: str) -> dict:
     return {"inline_keyboard": rows}
 
 
-def _send_crypto_summary(chat_id: int | str, is_weekly: bool, target_date: str | None = None) -> None:
+def _send_crypto_summary(chat_id: int | str, is_weekly: bool, target_date: str | None = None, user_id: int | str | None = None) -> None:
     """Render and send either the daily or 7-day crypto paper performance report."""
+    uid = user_id if user_id is not None else chat_id
     if is_weekly:
-        summary_text = get_weekly_summary_report(days=7, target_date=target_date, user_id=chat_id)
+        summary_text = get_weekly_summary_report(days=7, target_date=target_date, user_id=uid)
         reply_markup = {"inline_keyboard": [
             [
                 {"text": "🔄 Refresh Crypto 7-Day", "callback_data": "/weekly"},
@@ -697,7 +740,7 @@ def _send_crypto_summary(chat_id: int | str, is_weekly: bool, target_date: str |
             ],
         ]}
     else:
-        summary_text = get_daily_summary_report(target_date, user_id=chat_id)
+        summary_text = get_daily_summary_report(target_date, user_id=uid)
         reply_markup = {"inline_keyboard": [
             [
                 {"text": "🔄 Refresh Crypto 24h", "callback_data": "/summary"},
@@ -708,20 +751,21 @@ def _send_crypto_summary(chat_id: int | str, is_weekly: bool, target_date: str |
                 {"text": "📈 Crypto Menu", "callback_data": "menu_crypto"},
             ],
         ]}
-    if _has_both_tiers(chat_id):
+    if _has_both_tiers(uid):
         switch_label = "🔮 Prediction 7-Day (/pweekly)" if is_weekly else "🔮 Prediction 24h (/psummary)"
         switch_cb = "/pweekly" if is_weekly else "/psummary"
         reply_markup = _with_switch_row(reply_markup, switch_label, switch_cb)
     send_telegram_message(summary_text, chat_id=chat_id, reply_markup=reply_markup)
 
 
-def _send_poly_summary(chat_id: int | str, is_weekly: bool, target_date: str | None = None) -> None:
-    """Render and send either the daily or 7-day Polymarket prediction summary report."""
+def _send_poly_summary(chat_id: int | str, is_weekly: bool, target_date: str | None = None, user_id: int | str | None = None) -> None:
+    """Render and send either the daily or 7-day Kalshi prediction summary report."""
+    uid = user_id if user_id is not None else chat_id
     if is_weekly:
-        sum_text, sum_kb = get_poly_weekly_summary_report(days=7, target_date=target_date, user_id=chat_id)
+        sum_text, sum_kb = get_poly_weekly_summary_report(days=7, target_date=target_date, user_id=uid)
     else:
-        sum_text, sum_kb = get_poly_daily_summary_report(target_date=target_date, user_id=chat_id)
-    if _has_both_tiers(chat_id):
+        sum_text, sum_kb = get_poly_daily_summary_report(target_date=target_date, user_id=uid)
+    if _has_both_tiers(uid):
         switch_label = "📈 Crypto 7-Day (/weekly)" if is_weekly else "📈 Crypto 24h (/summary)"
         switch_cb = "/weekly" if is_weekly else "/summary"
         sum_kb = _with_switch_row(sum_kb, switch_label, switch_cb)
@@ -729,19 +773,23 @@ def _send_poly_summary(chat_id: int | str, is_weekly: bool, target_date: str | N
 
 
 def handle_message(message: dict) -> None:
-    chat_id = message.get("chat", {}).get("id")
-    user_info = message.get("from", {})
+    if not isinstance(message, dict):
+        return
+    chat_id = (message.get("chat") or {}).get("id")
+    user_info = message.get("from") or {}
     raw_text = (message.get("text") or "").strip()
     text = raw_text.lower()
 
     if not chat_id or not text:
         return
 
+    actor_id = _actor_id(chat_id, user_info)
     parts = raw_text.split()
     command = parts[0].split("@", 1)[0].lower()
     subcmd = parts[1] if len(parts) > 1 else ""
 
-    print(f"Received command '{raw_text}' from chat {chat_id} (@{user_info.get('username')})")
+    safe_log = command if command in ("/redeem", "/genkey", "/grant") else raw_text[:80]
+    print(f"Received command '{safe_log}' from chat {chat_id} user {actor_id} (@{user_info.get('username')})")
 
     try:
         admin_flag = is_admin(chat_id) or (user_info and is_admin(user_info.get("id")))
@@ -750,7 +798,7 @@ def handle_message(message: dict) -> None:
         # 1. Public Account, Hub Menu & Help Commands
         # -------------------------------------------------------------
         if command in {"/start", "/menu", "/dashboard", "/dash", "/signals"}:
-            is_auth, _ = is_user_authorized(chat_id, user_info)
+            is_auth, _ = is_user_authorized(actor_id, user_info)
             if admin_flag or is_auth:
                 send_telegram_message(
                     MAIN_HUB_TEXT,
@@ -762,7 +810,7 @@ def handle_message(message: dict) -> None:
             return
 
         if command in {"/help", "/commands", "/cmds"}:
-            is_auth, _ = is_user_authorized(chat_id, user_info)
+            is_auth, _ = is_user_authorized(actor_id, user_info)
             if admin_flag:
                 send_telegram_message(
                     ADMIN_HELP_TEXT,
@@ -780,7 +828,7 @@ def handle_message(message: dict) -> None:
             return
 
         if command in {"/cryptomenu", "/cmenu"}:
-            if not _verify_tier_access(chat_id, user_info, "crypto"):
+            if not _verify_tier_access(actor_id, user_info, "crypto", reply_chat_id=chat_id):
                 return
             send_telegram_message(
                 CRYPTO_MENU_TEXT,
@@ -790,7 +838,7 @@ def handle_message(message: dict) -> None:
             return
 
         if command in {"/polymenu", "/pmenu", "/predictionmenu", "/kalshimenu", "/kmenu"}:
-            if not _verify_tier_access(chat_id, user_info, "poly"):
+            if not _verify_tier_access(actor_id, user_info, "poly", reply_chat_id=chat_id):
                 return
             send_telegram_message(
                 POLY_MENU_TEXT,
@@ -806,7 +854,7 @@ def handle_message(message: dict) -> None:
                     chat_id=chat_id,
                 )
                 return
-            ok, msg = redeem_key(chat_id, user_info, subcmd)
+            ok, msg = redeem_key(actor_id, user_info, subcmd)
             send_telegram_message(
                 msg,
                 chat_id=chat_id,
@@ -816,7 +864,7 @@ def handle_message(message: dict) -> None:
 
         if command in {"/myplan", "/account", "/plan"}:
             send_telegram_message(
-                get_user_plan_report(chat_id),
+                get_user_plan_report(actor_id),
                 chat_id=chat_id,
                 reply_markup=get_main_hub_keyboard(is_admin_user=bool(admin_flag)),
             )
@@ -828,7 +876,8 @@ def handle_message(message: dict) -> None:
         if command in {
             "/admin", "/genkey", "/users", "/subscribers", "/members", "/revoke", "/ban",
             "/unban", "/restore", "/grant", "/keys", "/broadcast",
-            "/schedule", "/schedules", "/cancelschedule", "/delschedule", "/unschedule"
+            "/schedule", "/schedules", "/cancelschedule", "/delschedule", "/unschedule",
+            "/autopilot", "/autopilot_status", "/autopilot_on", "/autopilot_off",
         }:
             if not admin_flag:
                 send_telegram_message("🚫 <b>Access Denied:</b> This command is reserved for the Master Administrator.", chat_id=chat_id)
@@ -838,10 +887,10 @@ def handle_message(message: dict) -> None:
                 admin_msg = (
                     "👑 <b>Master Administrator Control Panel</b>\n\n"
                     "• <b>Status:</b> 🟢 Online (Cloud Database Connected)\n"
-                    "• <b>Access:</b> Full Admin Authorization (Crypto + Polymarket)\n\n"
+                    "• <b>Access:</b> Full Admin Authorization (Crypto + Kalshi Predictions)\n\n"
                     "<b>Generate 3-Tier Access Keys:</b>\n"
                     "• <code>/genkey 30d crypto</code> — Crypto Only Key\n"
-                    "• <code>/genkey 30d poly</code> — Prediction Only Key\n"
+                    "• <code>/genkey 30d poly</code> — Kalshi Prediction Only Key\n"
                     "• <code>/genkey 30d both</code> — Bundle Key (Both)\n\n"
                     "<b>Admin Controls:</b>\n"
                     "• <code>/users</code> — View all registered users & tiers\n"
@@ -849,6 +898,7 @@ def handle_message(message: dict) -> None:
                     "• <code>/revoke &lt;id&gt;</code> — Ban / Terminate User Access\n"
                     "• <code>/unban &lt;id&gt;</code> — Restore User Access\n"
                     "• <code>/keys</code> — View Available & Redeemed Keys\n"
+                    "• <code>/autopilot</code> — Global 24/7 Auto-Pilot Controls\n"
                     "• <code>/broadcast &lt;msg&gt;</code> — Send Announcement to All\n"
                     "• <code>/schedule &lt;timing&gt; &lt;msg&gt;</code> — Schedule Announcement\n"
                     "• <code>/schedules</code> — View Active Schedules\n"
@@ -857,11 +907,79 @@ def handle_message(message: dict) -> None:
                 send_telegram_message(admin_msg, chat_id=chat_id, reply_markup=get_admin_keyboard())
                 return
 
+            if command in {"/autopilot", "/autopilot_status", "/autopilot_on", "/autopilot_off"}:
+                ap_kb = [
+                    [
+                        {"text": "🟢 Turn ON", "callback_data": "/autopilot on"},
+                        {"text": "🔴 Turn OFF", "callback_data": "/autopilot off"},
+                    ],
+                    [
+                        {"text": "🌟 Golden Hours Only (WAT)", "callback_data": "/autopilot golden"},
+                        {"text": "🌐 24/7 All Hours", "callback_data": "/autopilot 24/7"},
+                    ],
+                    [
+                        {"text": "👑 Admin Panel (/admin)", "callback_data": "/admin"},
+                    ],
+                ]
+                sub_l = subcmd.lower()
+                if command == "/autopilot_on" or sub_l == "on":
+                    autopilot.resume()
+                    mode_desc = (
+                        "Golden Hours Only (8AM–1PM & 4PM–6PM WAT)"
+                        if autopilot.schedule_mode == "golden_wat"
+                        else "24/7 All Hours"
+                    )
+                    send_telegram_message(
+                        f"🟢 <b>Auto-Pilot Live Calls Activated!</b>\n\n"
+                        f"• <b>Scan Window:</b> <code>{mode_desc}</code>\n"
+                        f"• <b>Markets:</b> <b>Crypto &amp; Memecoins</b> ({autopilot.min_confidence}%+ minimum confidence)\n"
+                        f"Whenever an A+ setup triggers, Admin + active Crypto/Bundle VIPs receive a live call with a 1-tap Enter button.",
+                        chat_id=chat_id,
+                        reply_markup={"inline_keyboard": ap_kb},
+                    )
+                    return
+                elif command == "/autopilot_off" or sub_l == "off":
+                    autopilot.stop()
+                    send_telegram_message(
+                        "🔴 <b>Auto-Pilot Paused.</b>\n\nBackground scanning is suspended. Send <code>/autopilot on</code> to resume.",
+                        chat_id=chat_id,
+                        reply_markup={"inline_keyboard": ap_kb},
+                    )
+                    return
+                elif sub_l in ("golden", "golden_wat", "wat", "hours", "best", "24/7", "all", "247"):
+                    new_mode = autopilot.set_schedule_mode(sub_l)
+                    if new_mode == "golden_wat":
+                        mode_msg = (
+                            "🌟 <b>Auto-Pilot Set to Golden Hours Only!</b>\n\n"
+                            "New live calls will only ring during:\n"
+                            "• <b>Morning:</b> <code>8:00 AM – 1:00 PM WAT</code>\n"
+                            "• <b>Afternoon:</b> <code>4:00 PM – 6:00 PM WAT</code>\n\n"
+                            "<i>Open trades and targets are still watched 24/7!</i>"
+                        )
+                    else:
+                        mode_msg = (
+                            "🌐 <b>Auto-Pilot Set to 24/7 All Hours!</b>\n\n"
+                            "The scanner will hunt around the clock and send every <code>≥75%</code> setup day or night."
+                        )
+                    send_telegram_message(mode_msg, chat_id=chat_id, reply_markup={"inline_keyboard": ap_kb})
+                    return
+                else:
+                    send_telegram_message(autopilot.get_status_text(), chat_id=chat_id, reply_markup={"inline_keyboard": ap_kb})
+                    return
+
             if command == "/genkey":
                 dur = subcmd if subcmd else "30d"
+                if subcmd and parse_duration_strict(dur) is None:
+                    send_telegram_message(
+                        "⚠️ Invalid duration. Put duration first and tier second.\n\n"
+                        "Usage: <code>/genkey &lt;dur&gt; [crypto|poly|both] [note]</code>\n"
+                        "Examples: <code>/genkey 30d poly</code>, <code>/genkey lifetime both</code>",
+                        chat_id=chat_id,
+                    )
+                    return
                 note_parts = parts[2:] if len(parts) > 2 else []
                 tier_arg = None
-                if note_parts and note_parts[0].lower() in ("crypto", "poly", "polymarket", "predict", "prediction", "predictions", "both", "all", "bundle"):
+                if note_parts and is_valid_tier_token(note_parts[0]):
                     tier_arg = normalize_access_tier(note_parts[0])
                     note = " ".join(note_parts[1:])
                 else:
@@ -914,7 +1032,20 @@ def handle_message(message: dict) -> None:
                     )
                     return
                 dur = parts[2] if len(parts) > 2 else "30d"
+                if parse_duration_strict(dur) is None:
+                    send_telegram_message(
+                        "⚠️ Invalid duration. Usage: <code>/grant &lt;id&gt; &lt;duration&gt; [crypto|poly|both]</code>\n"
+                        "Example: <code>/grant 123456789 30d poly</code>",
+                        chat_id=chat_id,
+                    )
+                    return
                 tier_arg = parts[3] if len(parts) > 3 else "crypto"
+                if len(parts) > 3 and not is_valid_tier_token(tier_arg):
+                    send_telegram_message(
+                        "⚠️ Invalid tier. Choose <code>crypto</code>, <code>poly</code> (or <code>kalshi</code>), or <code>both</code>.",
+                        chat_id=chat_id,
+                    )
+                    return
                 ok, msg = grant_user(subcmd, dur, access_tier=tier_arg)
                 send_telegram_message(msg, chat_id=chat_id)
                 return
@@ -997,24 +1128,24 @@ def handle_message(message: dict) -> None:
             }
             | _POLY_SUMMARY_COMMANDS
         ):
-            if not _verify_tier_access(chat_id, user_info, "poly"):
+            if not _verify_tier_access(actor_id, user_info, "poly", reply_chat_id=chat_id):
                 return
 
             if command in {"/poly", "/p1", "/predict", "/predictions", "/kalshi", "/k1"}:
                 topic = " ".join(parts[1:]).strip() if len(parts) > 1 else ""
                 send_telegram_message("🔮 Scanning live Kalshi markets &amp; order flow (Goat Funded feed). One moment...", chat_id=chat_id)
                 try:
-                    check_open_poly_trades(user_id=chat_id)
+                    check_open_poly_trades(user_id=actor_id)
                 except Exception:
                     pass
 
-                psettings = get_poly_settings(user_id=chat_id)
+                psettings = get_poly_settings(user_id=actor_id)
                 bet_amt = psettings.get("bet_size_usd", 10.0)
                 scan_msg, picks = scan_polymarket_signals(
                     query=topic,
                     limit=5,
                     min_confidence=70,
-                    user_id=chat_id,
+                    user_id=actor_id,
                     bet_size=bet_amt,
                 )
                 buttons = []
@@ -1040,7 +1171,7 @@ def handle_message(message: dict) -> None:
 
             if command in {"/polybet", "/pbet", "/kalshibet", "/kbet"}:
                 if not subcmd:
-                    psettings = get_poly_settings(user_id=chat_id)
+                    psettings = get_poly_settings(user_id=actor_id)
                     bet_kb = [
                         [
                             {"text": "$5", "callback_data": "/polybet 5"},
@@ -1065,7 +1196,9 @@ def handle_message(message: dict) -> None:
                 clean_val = subcmd.replace("$", "").replace(",", "").strip()
                 try:
                     val = float(clean_val)
-                    ok, msg = set_poly_bet_size(val, user_id=chat_id)
+                    if not math.isfinite(val):
+                        raise ValueError("non-finite")
+                    ok, msg = set_poly_bet_size(val, user_id=actor_id)
                     send_telegram_message(
                         msg,
                         chat_id=chat_id,
@@ -1084,14 +1217,14 @@ def handle_message(message: dict) -> None:
                         chat_id=chat_id,
                     )
                     return
-                sig = get_cached_signal(chat_id, subcmd)
+                sig = get_cached_signal(actor_id, subcmd)
                 if not sig:
                     send_telegram_message(
                         "⚠️ Could not find that signal number in your recent scan. Run <code>/poly</code> first and tap <b>Enter</b> or type <code>/penter 1</code>!",
                         chat_id=chat_id,
                     )
                     return
-                ok, enter_msg, _ = open_poly_trade(sig, user_id=chat_id)
+                ok, enter_msg, _ = open_poly_trade(sig, user_id=actor_id)
                 send_telegram_message(
                     enter_msg,
                     chat_id=chat_id,
@@ -1105,7 +1238,7 @@ def handle_message(message: dict) -> None:
                 return
 
             if command in {"/pstatus", "/polystatus", "/pbets", "/kstatus", "/kbets"}:
-                status_text, status_kb = get_poly_status_report(user_id=chat_id)
+                status_text, status_kb = get_poly_status_report(user_id=actor_id)
                 send_telegram_message(status_text, chat_id=chat_id, reply_markup=status_kb)
                 return
 
@@ -1118,10 +1251,10 @@ def handle_message(message: dict) -> None:
                     )
                     return
                 if subcmd.lower() in ("all", "closeall"):
-                    _, close_msg = close_all_poly_trades(user_id=chat_id)
+                    _, close_msg = close_all_poly_trades(user_id=actor_id)
                     send_telegram_message(close_msg, chat_id=chat_id)
                     return
-                ok, close_msg, _ = close_poly_trade(subcmd, reason="MANUAL_CLOSE", user_id=chat_id)
+                ok, close_msg, _ = close_poly_trade(subcmd, reason="MANUAL_CLOSE", user_id=actor_id)
                 send_telegram_message(close_msg, chat_id=chat_id)
                 return
 
@@ -1131,10 +1264,12 @@ def handle_message(message: dict) -> None:
                 if amt_str and amt_str.lower() != "reset":
                     try:
                         start_bal = float(amt_str.replace("$", "").replace(",", "").strip())
+                        if not math.isfinite(start_bal):
+                            raise ValueError("non-finite")
                     except ValueError:
                         send_telegram_message("❌ Invalid balance amount. Example: <code>/pwallet reset 100</code>", chat_id=chat_id)
                         return
-                ok, msg = reset_poly_wallet(start_bal, user_id=chat_id)
+                ok, msg = reset_poly_wallet(start_bal, user_id=actor_id)
                 send_telegram_message(
                     msg,
                     chat_id=chat_id,
@@ -1144,11 +1279,11 @@ def handle_message(message: dict) -> None:
 
             if command in _POLY_SUMMARY_COMMANDS:
                 is_weekly, target_date = _parse_summary_args(command, subcmd)
-                _send_poly_summary(chat_id, is_weekly=is_weekly, target_date=target_date)
+                _send_poly_summary(chat_id, is_weekly=is_weekly, target_date=target_date, user_id=actor_id)
                 return
 
             if command in {"/pwallet", "/polywallet", "/pstats", "/kwallet", "/kstats"}:
-                wallet_text, wallet_kb = get_poly_wallet_report(user_id=chat_id)
+                wallet_text, wallet_kb = get_poly_wallet_report(user_id=actor_id)
                 send_telegram_message(wallet_text, chat_id=chat_id, reply_markup=wallet_kb)
                 return
 
@@ -1156,7 +1291,7 @@ def handle_message(message: dict) -> None:
         # 4. Shared Commands (Scan Time & News)
         # -------------------------------------------------------------
         if command in {"/time", "/times", "/scantime", "/scantimes", "/tradingtime"}:
-            is_auth, _ = is_user_authorized(chat_id, user_info)
+            is_auth, _ = is_user_authorized(actor_id, user_info)
             if not is_auth and not admin_flag:
                 send_telegram_message(UNAUTHORIZED_HELP_TEXT, chat_id=chat_id)
                 return
@@ -1176,7 +1311,7 @@ def handle_message(message: dict) -> None:
             return
 
         if command in {"/news", "/catalyst", "/catalysts"}:
-            is_auth, _ = is_user_authorized(chat_id, user_info)
+            is_auth, _ = is_user_authorized(actor_id, user_info)
             if not is_auth and not admin_flag:
                 send_telegram_message(UNAUTHORIZED_HELP_TEXT, chat_id=chat_id)
                 return
@@ -1189,7 +1324,6 @@ def handle_message(message: dict) -> None:
         # 5. Crypto & Memecoin Commands (Requires 'crypto' Tier)
         # -------------------------------------------------------------
         crypto_commands = set(COMMANDS.keys()) | _CRYPTO_SUMMARY_COMMANDS | {
-            "/autopilot", "/autopilot_status", "/autopilot_on", "/autopilot_off",
             "/status", "/trades", "/paper", "/wallet",
             "/history", "/trades_history",
             "/resethistory", "/resetpnl", "/clearhistory", "/clearpnl",
@@ -1202,95 +1336,35 @@ def handle_message(message: dict) -> None:
         }
 
         if command in crypto_commands:
-            # If a Prediction-only user types /summary or /weekly, automatically show their Polymarket report
-            if command in _CRYPTO_SUMMARY_COMMANDS and get_user_access_tier(chat_id) == "poly" and not admin_flag:
+            # If a Prediction-only user types /summary or /weekly, automatically show their Kalshi report
+            if command in _CRYPTO_SUMMARY_COMMANDS and get_user_access_tier(actor_id) == "poly" and not admin_flag:
                 is_weekly, target_date = _parse_summary_args(command, subcmd)
-                _send_poly_summary(chat_id, is_weekly=is_weekly, target_date=target_date)
+                _send_poly_summary(chat_id, is_weekly=is_weekly, target_date=target_date, user_id=actor_id)
                 return
 
-            if not _verify_tier_access(chat_id, user_info, "crypto"):
+            if not _verify_tier_access(actor_id, user_info, "crypto", reply_chat_id=chat_id):
                 return
-
-            if command in {"/autopilot", "/autopilot_status", "/autopilot_on", "/autopilot_off"}:
-                ap_kb = [
-                    [
-                        {"text": "🟢 Turn ON", "callback_data": "/autopilot on"},
-                        {"text": "🔴 Turn OFF", "callback_data": "/autopilot off"},
-                    ],
-                    [
-                        {"text": "🌟 Golden Hours Only (WAT)", "callback_data": "/autopilot golden"},
-                        {"text": "🌐 24/7 All Hours", "callback_data": "/autopilot 24/7"},
-                    ],
-                    [
-                        {"text": "📈 Crypto Menu", "callback_data": "menu_crypto"},
-                    ],
-                ]
-                sub_l = subcmd.lower()
-                if command == "/autopilot_on" or sub_l == "on":
-                    autopilot.resume()
-                    mode_desc = (
-                        "Golden Hours Only (8AM–1PM & 4PM–6PM WAT)"
-                        if autopilot.schedule_mode == "golden_wat"
-                        else "24/7 All Hours"
-                    )
-                    send_telegram_message(
-                        f"🟢 <b>Auto-Pilot Live Calls Activated!</b>\n\n"
-                        f"• <b>Scan Window:</b> <code>{mode_desc}</code>\n"
-                        f"• <b>Markets:</b> <b>Crypto &amp; Memecoins</b> ({autopilot.min_confidence}%+ minimum confidence)\n"
-                        f"Whenever an A+ setup triggers, Admin + active Crypto/Bundle VIPs receive a live call with a 1-tap Enter button.",
-                        chat_id=chat_id,
-                        reply_markup={"inline_keyboard": ap_kb},
-                    )
-                    return
-                elif command == "/autopilot_off" or sub_l == "off":
-                    autopilot.stop()
-                    send_telegram_message(
-                        "🔴 <b>Auto-Pilot Paused.</b>\n\nBackground scanning is suspended. Send <code>/autopilot on</code> to resume.",
-                        chat_id=chat_id,
-                        reply_markup={"inline_keyboard": ap_kb},
-                    )
-                    return
-                elif sub_l in ("golden", "golden_wat", "wat", "hours", "best", "24/7", "all", "247"):
-                    new_mode = autopilot.set_schedule_mode(sub_l)
-                    if new_mode == "golden_wat":
-                        mode_msg = (
-                            "🌟 <b>Auto-Pilot Set to Golden Hours Only!</b>\n\n"
-                            "New live calls will only ring during:\n"
-                            "• <b>Morning:</b> <code>8:00 AM – 1:00 PM WAT</code>\n"
-                            "• <b>Afternoon:</b> <code>4:00 PM – 6:00 PM WAT</code>\n\n"
-                            "<i>Open trades and targets are still watched 24/7!</i>"
-                        )
-                    else:
-                        mode_msg = (
-                            "🌐 <b>Auto-Pilot Set to 24/7 All Hours!</b>\n\n"
-                            "The scanner will hunt around the clock and send every <code>≥75%</code> setup day or night."
-                        )
-                    send_telegram_message(mode_msg, chat_id=chat_id, reply_markup={"inline_keyboard": ap_kb})
-                    return
-                else:
-                    send_telegram_message(autopilot.get_status_text(), chat_id=chat_id, reply_markup={"inline_keyboard": ap_kb})
-                    return
 
             if command in {"/status", "/trades", "/paper", "/wallet"}:
-                status_text, status_keyboard = get_status_report(user_id=chat_id)
+                status_text, status_keyboard = get_status_report(user_id=actor_id)
                 send_telegram_message(status_text, chat_id=chat_id, reply_markup=status_keyboard)
                 return
 
             if command in _CRYPTO_SUMMARY_COMMANDS:
                 is_weekly, target_date = _parse_summary_args(command, subcmd)
-                _send_crypto_summary(chat_id, is_weekly=is_weekly, target_date=target_date)
+                _send_crypto_summary(chat_id, is_weekly=is_weekly, target_date=target_date, user_id=actor_id)
                 return
 
             if command in {"/history", "/trades_history"}:
                 send_telegram_message(
-                    get_trade_history_report(user_id=chat_id),
+                    get_trade_history_report(user_id=actor_id),
                     chat_id=chat_id,
                     reply_markup={"inline_keyboard": [[{"text": "📈 Crypto Menu", "callback_data": "menu_crypto"}]]},
                 )
                 return
 
             if command in {"/resethistory", "/resetpnl", "/clearhistory", "/clearpnl"}:
-                ok, msg = reset_trade_history(user_id=chat_id)
+                ok, msg = reset_trade_history(user_id=actor_id)
                 send_telegram_message(
                     msg,
                     chat_id=chat_id,
@@ -1334,10 +1408,12 @@ def handle_message(message: dict) -> None:
                     clean_val = subcmd.replace("$", "").replace(",", "").strip()
                     try:
                         starting_balance = float(clean_val)
+                        if not math.isfinite(starting_balance):
+                            raise ValueError("non-finite")
                     except ValueError:
                         send_telegram_message("❌ Invalid balance. Usage: <code>/resetaccount [starting_balance]</code> (e.g. <code>/resetaccount 100</code>)", chat_id=chat_id)
                         return
-                ok, msg = reset_paper_account(starting_balance, user_id=chat_id)
+                ok, msg = reset_paper_account(starting_balance, user_id=actor_id)
                 send_telegram_message(
                     msg,
                     chat_id=chat_id,
@@ -1352,7 +1428,7 @@ def handle_message(message: dict) -> None:
 
             if command in {"/setbalance", "/paper_balance"}:
                 if not subcmd:
-                    settings = get_paper_settings(user_id=chat_id)
+                    settings = get_paper_settings(user_id=actor_id)
                     bal_kb = [
                         [
                             {"text": "$100", "callback_data": "/setbalance 100"},
@@ -1379,7 +1455,9 @@ def handle_message(message: dict) -> None:
                 clean_val = subcmd.replace("$", "").replace(",", "").strip()
                 try:
                     val = float(clean_val)
-                    ok, msg = set_virtual_balance(val, user_id=chat_id)
+                    if not math.isfinite(val):
+                        raise ValueError("non-finite")
+                    ok, msg = set_virtual_balance(val, user_id=actor_id)
                     send_telegram_message(
                         msg,
                         chat_id=chat_id,
@@ -1391,7 +1469,7 @@ def handle_message(message: dict) -> None:
 
             if command in {"/setsize", "/paper_size", "/lotsize", "/setlot", "/margin"}:
                 if not subcmd:
-                    settings = get_paper_settings(user_id=chat_id)
+                    settings = get_paper_settings(user_id=actor_id)
                     size_kb = [
                         [
                             {"text": "$10", "callback_data": "/setsize 10"},
@@ -1418,7 +1496,9 @@ def handle_message(message: dict) -> None:
                 clean_val = subcmd.replace("$", "").replace(",", "").strip()
                 try:
                     val = float(clean_val)
-                    ok, msg = set_trade_size(val, user_id=chat_id)
+                    if not math.isfinite(val):
+                        raise ValueError("non-finite")
+                    ok, msg = set_trade_size(val, user_id=actor_id)
                     send_telegram_message(
                         msg,
                         chat_id=chat_id,
@@ -1430,7 +1510,7 @@ def handle_message(message: dict) -> None:
 
             if command in {"/setleverage", "/leverage", "/lev", "/setlev"}:
                 if not subcmd:
-                    settings = get_paper_settings(user_id=chat_id)
+                    settings = get_paper_settings(user_id=actor_id)
                     lev = settings.get("leverage", 1.0)
                     margin = settings.get("trade_size_usd", 1000.0)
                     lev_kb = [
@@ -1466,7 +1546,9 @@ def handle_message(message: dict) -> None:
                 clean_val = subcmd.lower().replace("x", "").strip()
                 try:
                     val = float(clean_val)
-                    ok, msg = set_leverage(val, user_id=chat_id)
+                    if not math.isfinite(val):
+                        raise ValueError("non-finite")
+                    ok, msg = set_leverage(val, user_id=actor_id)
                     send_telegram_message(
                         msg,
                         chat_id=chat_id,
@@ -1504,7 +1586,7 @@ def handle_message(message: dict) -> None:
                     elif report.action in ("SELL", "SHORT"):
                         action = "SELL"
                     else:
-                        disp = DISPLAY_NAMES.get(target_sym, target_sym.replace("_", "/"))
+                        disp = html.escape(DISPLAY_NAMES.get(target_sym, target_sym.replace("_", "/")))
                         wait_msg = (
                             f"⏸️ <b>{disp} is currently on WAIT</b>\n\n"
                             f"{report.to_message()}\n\n"
@@ -1522,20 +1604,24 @@ def handle_message(message: dict) -> None:
                         send_telegram_message(wait_msg, chat_id=chat_id, reply_markup=force_kb)
                         return
                     _open_crypto_trade_from_signal(
-                        chat_id,
+                        actor_id,
                         target_sym,
                         action,
                         enforce_fresh_guard=False,
                         candles=candles,
                         report=report,
+                        reply_chat_id=chat_id,
                     )
                 except Exception as e:
-                    send_telegram_message(f"❌ Failed to enter paper trade for {target_sym}: {e}", chat_id=chat_id)
+                    send_telegram_message(
+                        f"❌ Failed to enter paper trade for <code>{html.escape(target_sym)}</code>: {html.escape(sanitize_secrets(e))}",
+                        chat_id=chat_id,
+                    )
                 return
 
             if command in {"/close", "/closeall"}:
                 if command == "/closeall" or subcmd.lower() in ("all", "closeall"):
-                    cnt, close_msg = close_all_open_trades(user_id=chat_id)
+                    cnt, close_msg = close_all_open_trades(user_id=actor_id)
                     send_telegram_message(close_msg, chat_id=chat_id)
                     return
                 if not subcmd:
@@ -1546,20 +1632,28 @@ def handle_message(message: dict) -> None:
                     )
                     return
                 target_sym = normalize_symbol(subcmd)
-                curr_price = 0.0
+                curr_price = None
                 try:
                     candles = fetch_live_candles(target_sym)
-                    curr_price = float(candles.iloc[-1]["close"])
+                    if not candles.empty:
+                        curr_price = float(candles.iloc[-1]["close"])
                 except Exception:
                     pass
-                ok, msg, _ = close_paper_trade(target_sym, curr_price if curr_price > 0 else 1.0, reason="MANUAL_CLOSE", user_id=chat_id)
+                if curr_price is None or curr_price <= 0:
+                    disp = html.escape(DISPLAY_NAMES.get(target_sym, target_sym.replace("_", "/")))
+                    send_telegram_message(
+                        f"⚠️ Could not fetch live market price for <b>{disp}</b> right now. Please try <code>/close {html.escape(subcmd)}</code> again in a moment.",
+                        chat_id=chat_id,
+                    )
+                    return
+                ok, msg, _ = close_paper_trade(target_sym, curr_price, reason="MANUAL_CLOSE", user_id=actor_id)
                 send_telegram_message(msg, chat_id=chat_id)
                 return
 
             if command in COMMANDS:
                 send_telegram_message("Scanning crypto market. One moment...", chat_id=chat_id)
                 try:
-                    check_open_trades(user_id=chat_id)
+                    check_open_trades(user_id=actor_id)
                 except Exception:
                     pass
                 message_text, setups = build_session_scan(COMMANDS[command], min_confidence=65)
@@ -1583,15 +1677,20 @@ def handle_message(message: dict) -> None:
                 return
 
         # Check general auth before saying unknown command
-        is_auth, auth_status = is_user_authorized(chat_id, user_info)
+        is_auth, auth_status = is_user_authorized(actor_id, user_info)
         if not is_auth and not admin_flag:
             send_telegram_message(UNAUTHORIZED_HELP_TEXT, chat_id=chat_id)
             return
 
         send_telegram_message("Unknown command. Send <code>/menu</code> to open the Crypto & Prediction menus.", chat_id=chat_id)
     except Exception as exc:
-        print(f"Error handling command '{command}' for chat {chat_id}: {exc}")
-        send_telegram_message(f"Error processing {command}: {exc}", chat_id=chat_id)
+        safe_cmd = html.escape(command)
+        safe_err = html.escape(sanitize_secrets(exc))
+        print(f"Error handling command '{command}' for chat {chat_id}: {sanitize_secrets(exc)}")
+        try:
+            send_telegram_message(f"Error processing <code>{safe_cmd}</code>: {safe_err}", chat_id=chat_id)
+        except Exception:
+            pass
 
 
 def main() -> None:
@@ -1615,13 +1714,16 @@ def main() -> None:
 
             for update in updates:
                 offset = update["update_id"] + 1
-                if "message" in update:
-                    handle_message(update["message"])
-                elif "callback_query" in update:
-                    handle_callback_query(update["callback_query"])
+                try:
+                    if isinstance(update.get("message"), dict):
+                        handle_message(update["message"])
+                    elif isinstance(update.get("callback_query"), dict):
+                        handle_callback_query(update["callback_query"])
+                except Exception as upd_exc:
+                    print(f"[Polling] Update {update.get('update_id')} error: {sanitize_secrets(upd_exc)}")
 
         except Exception as exc:
-            print(f"Polling error: {exc}")
+            print(f"Polling error: {sanitize_secrets(exc)}")
             time.sleep(3)
 
 

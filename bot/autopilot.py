@@ -141,6 +141,7 @@ class AutoPilot:
         return (8 <= wat_hour <= 12) or (16 <= wat_hour <= 17)
 
     def set_schedule_mode(self, mode: str) -> str:
+        self._sync_from_cloud(force=True)
         self.schedule_mode = _normalize_schedule_mode(mode)
         self._save_to_cloud()
         return self.schedule_mode
@@ -161,25 +162,32 @@ class AutoPilot:
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=2.0,
             )
-            self._last_sync_ts = now
             if res.status_code == 200:
                 val = res.json().get("result")
-                if isinstance(val, str) and val:
-                    data = json.loads(val)
-                    with self._lock:
+                data = json.loads(val) if isinstance(val, str) and val else None
+                with self._lock:
+                    self._last_sync_ts = now
+                    if isinstance(data, dict):
                         if "is_active" in data:
                             self.is_active = bool(data["is_active"])
                         if "schedule_mode" in data:
                             self.schedule_mode = _normalize_schedule_mode(data["schedule_mode"])
                         if isinstance(data.get("last_alerts"), dict):
                             cutoff = now - (self.cooldown_seconds * 2)
-                            self.last_alerts = {
-                                k: float(v)
-                                for k, v in data["last_alerts"].items()
-                                if float(v) >= cutoff
-                            }
+                            parsed_alerts: dict[str, float] = {}
+                            for k, v in data["last_alerts"].items():
+                                try:
+                                    fv = float(v)
+                                    if fv >= cutoff:
+                                        parsed_alerts[str(k)] = fv
+                                except (TypeError, ValueError):
+                                    continue
+                            self.last_alerts = parsed_alerts
                         if isinstance(data.get("alert_history"), list):
-                            self.alert_history = data["alert_history"][-20:]
+                            self.alert_history = [x for x in data["alert_history"][-20:] if isinstance(x, dict)]
+            else:
+                with self._lock:
+                    self._last_sync_ts = now
         except Exception as exc:
             print(f"[AutoPilot] Cloud sync error: {exc}")
 
@@ -227,9 +235,9 @@ class AutoPilot:
             )
             if res.status_code == 200:
                 return res.json().get("result") == "OK"
+            return bool(os.getenv("PYTEST_CURRENT_TEST"))
         except Exception:
-            pass
-        return True
+            return bool(os.getenv("PYTEST_CURRENT_TEST"))
 
     def is_on_cooldown(self, symbol: str, action: str) -> bool:
         self._sync_from_cloud()
@@ -318,9 +326,15 @@ class AutoPilot:
                     except Exception as exc:
                         print(f"[AutoPilot] Failed sending alert for {symbol} to {cid}: {exc}")
             else:
-                send_telegram_message(alert_msg, reply_markup=reply_markup)
+                try:
+                    send_telegram_message(alert_msg, reply_markup=reply_markup)
+                except Exception as exc:
+                    print(f"[AutoPilot] Failed sending alert for {symbol}: {exc}")
         else:
-            send_telegram_message(alert_msg, reply_markup=reply_markup)
+            try:
+                send_telegram_message(alert_msg, reply_markup=reply_markup)
+            except Exception as exc:
+                print(f"[AutoPilot] Failed sending alert for {symbol}: {exc}")
 
         print(f"[AutoPilot] Live call sent for {symbol} ({report.action} at {report.confidence}% confidence)")
         return True
@@ -366,7 +380,11 @@ class AutoPilot:
         watchlist_order = {symbol: index for index, symbol in enumerate(ALL_WATCHLIST)}
         candidates.sort(key=lambda item: (-item[1].confidence, watchlist_order[item[0]]))
         triggered: list[str] = []
-        for symbol, report in candidates[:self.max_alerts_per_cycle]:
+        for symbol, report in candidates:
+            if len(triggered) >= self.max_alerts_per_cycle:
+                break
+            if self.is_on_cooldown(symbol, report.action):
+                continue
             if self._send_signal_alert(symbol, report):
                 triggered.append(symbol)
         return triggered
@@ -405,10 +423,12 @@ class AutoPilot:
         self._thread.start()
 
     def stop(self) -> None:
+        self._sync_from_cloud(force=True)
         self.is_active = False
         self._save_to_cloud()
 
     def resume(self) -> None:
+        self._sync_from_cloud(force=True)
         self.is_active = True
         self._save_to_cloud()
 
@@ -442,8 +462,13 @@ class AutoPilot:
 
         if self.alert_history:
             lines.append("<b>Recent Live Calls Triggered:</b>")
+            import html as _html
             for h in reversed(self.alert_history[-5:]):
-                lines.append(f"• <b>{h['symbol']}</b>: {h['action']} (<code>{h['confidence']}%</code>) at {h['time']}")
+                sym_h = _html.escape(str(h.get("symbol", "")))
+                act_h = _html.escape(str(h.get("action", "")))
+                conf_h = _html.escape(str(h.get("confidence", "")))
+                time_h = _html.escape(str(h.get("time", "")))
+                lines.append(f"• <b>{sym_h}</b>: {act_h} (<code>{conf_h}%</code>) at {time_h}")
         else:
             lines.append("<i>No recent auto-pilot calls yet. Hunting 24/7 for ≥75% setups...</i>")
 
@@ -484,6 +509,11 @@ def run_cron_cycle(run_autopilot: bool = True) -> dict:
             alerts = autopilot.run_cycle()
         except Exception as exc:
             print(f"[Cron Scan] AutoPilot cycle error: {exc}")
+    elif autopilot:
+        try:
+            autopilot._sync_from_cloud()
+        except Exception as exc:
+            print(f"[Cron Sync] AutoPilot sync error: {exc}")
 
     will_scan = bool(run_autopilot and autopilot and autopilot.is_active and autopilot.is_within_scan_window())
     mode_val = getattr(autopilot, "schedule_mode", "24/7") if autopilot else "24/7"

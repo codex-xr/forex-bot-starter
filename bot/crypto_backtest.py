@@ -1,8 +1,6 @@
 import os
 import time
 import pandas as pd
-import requests
-from dotenv import load_dotenv
 
 from bot.market_data import fetch_live_candles
 from bot.signal_engine import analyze_setup
@@ -11,10 +9,10 @@ from bot.symbols import DISPLAY_NAMES
 CRYPTO_PAIRS = ["BTC_USD", "ETH_USD", "SOL_USD", "XRP_USD", "DOGE_USD", "ADA_USD"]
 
 
-def backtest_symbol(symbol: str, min_confidence: int = 60) -> dict:
+def backtest_symbol(symbol: str, min_confidence: int = 60, interval: str = "4h") -> dict:
     try:
-        # Use the largest recent candle window supported by the data providers.
-        prices = fetch_live_candles(symbol, interval="15min", outputsize=1000)
+        # Use 4H candles matching the live production signal engine.
+        prices = fetch_live_candles(symbol, interval=interval, outputsize=500)
     except Exception as e:
         return {"symbol": symbol, "error": str(e)}
 
@@ -116,7 +114,7 @@ def run_crypto_profitability_check() -> None:
     for sym in CRYPTO_PAIRS:
         res = backtest_symbol(sym, min_confidence=60)
         results.append(res)
-        time.sleep(8)  # Throttling for 8 req/min API limit
+        time.sleep(0.25)
 
     print(f"{'Symbol':<10} | {'Bars':<6} | {'Trades':<8} | {'Wins':<6} | {'Losses':<6} | {'Win Rate':<10} | {'Net Return (R)':<12}")
     print("-" * 65)
@@ -137,7 +135,7 @@ def run_crypto_profitability_check() -> None:
     overall_wr = (tot_wins / tot_trades * 100) if tot_trades > 0 else 0.0
     print("=" * 65)
     print(f"OVERALL SUMMARY: {tot_trades} Closed Trades | {tot_wins} Wins | Win Rate: {overall_wr:.1f}% | Gross Return: {tot_r:+.1f}R")
-    print("Results use at most 1,000 recent 15-minute candles and exclude fees, slippage, and funding.")
+    print("Results use up to 500 recent 4-hour candles and exclude fees, slippage, and funding.")
     print("=" * 65)
 
 

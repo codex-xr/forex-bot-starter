@@ -14,16 +14,27 @@ if ROOT_DIR not in sys.path:
 
 try:
     from bot.telegram_commands import handle_message, handle_callback_query
-    from bot.autopilot import run_cron_cycle
-    from bot.telegram import register_telegram_commands
+    from bot.web_security import (
+        sanitize_secrets,
+        verify_cron_auth,
+        verify_webhook_secret,
+        claim_update_lock,
+        redact_command_text,
+    )
 except Exception as import_err:
     print(f"[Vercel Startup Error]: {import_err}")
     handle_message = None
     handle_callback_query = None
-    run_cron_cycle = None
+    sanitize_secrets = lambda x: str(x or "")
+    verify_cron_auth = None
+    verify_webhook_secret = None
+    claim_update_lock = None
+    redact_command_text = lambda x: str(x or "")
     _IMPORT_ERROR = traceback.format_exc()
 else:
     _IMPORT_ERROR = None
+
+_MAX_BODY_BYTES = 1_048_576
 
 
 def _log_webhook_event(event_type: str, details: dict) -> None:
@@ -32,10 +43,14 @@ def _log_webhook_event(event_type: str, details: dict) -> None:
         token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
         if not url or not token:
             return
+        safe_details = {
+            k: (redact_command_text(v) if k in ("text", "data") else sanitize_secrets(v) if isinstance(v, str) else v)
+            for k, v in (details or {}).items()
+        }
         entry = {
             "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "event": event_type,
-            "details": details,
+            "details": safe_details,
         }
         headers = {"Authorization": f"Bearer {token}"}
         requests.post(url, headers=headers, json=["LPUSH", "webhook_debug_logs", json.dumps(entry)], timeout=1.5)
@@ -45,22 +60,60 @@ def _log_webhook_event(event_type: str, details: dict) -> None:
 
 
 class handler(BaseHTTPRequestHandler):
+    def _send_json(self, status_code: int, payload: dict) -> None:
+        self.send_response(status_code)
+        self.send_header("Content-type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload, indent=2).encode("utf-8"))
+
     def do_POST(self):
-        content_length = int(self.headers.get("Content-Length", 0))
-        post_data = self.rfile.read(content_length)
-        resp_payload = {"ok": True}
+        load_dotenv()
+        if _IMPORT_ERROR is not None:
+            self._send_json(500, {"ok": False, "error": "Service startup failed"})
+            return
+
+        if verify_webhook_secret:
+            ok_wh, status_wh, err_wh = verify_webhook_secret(self.headers)
+            if not ok_wh:
+                self._send_json(status_wh, {"ok": False, "error": err_wh})
+                return
+
+        try:
+            raw_len = self.headers.get("Content-Length", "0")
+            content_length = int(str(raw_len or "0").strip())
+            if content_length < 0 or content_length > _MAX_BODY_BYTES:
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+                return
+        except (TypeError, ValueError):
+            self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+            return
+
+        post_data = self.rfile.read(content_length) if content_length > 0 else b""
+        if not post_data.strip():
+            self._send_json(200, {"ok": True})
+            return
 
         try:
             update = json.loads(post_data.decode("utf-8"))
-            action = update.get("action")
-            if action in ("check_trades", "run_cron", "run_autopilot", "cron") and run_cron_cycle:
-                resp_payload = run_cron_cycle(run_autopilot=(action != "check_trades"))
-            elif "callback_query" in update:
-                cb = update["callback_query"]
+        except Exception:
+            self._send_json(400, {"ok": False, "error": "Invalid JSON payload"})
+            return
+
+        if not isinstance(update, dict):
+            self._send_json(400, {"ok": False, "error": "Expected JSON object"})
+            return
+
+        if claim_update_lock and not claim_update_lock(update):
+            self._send_json(200, {"ok": True, "deduplicated": True})
+            return
+
+        try:
+            cb = update.get("callback_query")
+            if isinstance(cb, dict):
                 qid = cb.get("id")
                 cdata = cb.get("data")
-                cuser = cb.get("from", {})
-                cchat = cb.get("message", {}).get("chat", {}).get("id")
+                cuser = cb.get("from") or {}
+                cchat = ((cb.get("message") or {}).get("chat") or {}).get("id")
                 _log_webhook_event("callback_query_received", {
                     "id": qid,
                     "data": cdata,
@@ -68,37 +121,39 @@ class handler(BaseHTTPRequestHandler):
                     "username": cuser.get("username"),
                     "chat_id": cchat,
                 })
-                if qid:
-                    resp_payload = {
-                        "method": "answerCallbackQuery",
-                        "callback_query_id": qid,
-                    }
                 if handle_callback_query:
                     handle_callback_query(cb)
                     _log_webhook_event("callback_query_handled", {"id": qid, "data": cdata})
-            elif "message" in update and handle_message:
+            elif isinstance(update.get("message"), dict) and handle_message:
                 msg = update["message"]
+                mfrom = msg.get("from") or {}
+                mchat = msg.get("chat") or {}
                 _log_webhook_event("message_received", {
                     "text": msg.get("text"),
-                    "from_id": msg.get("from", {}).get("id"),
-                    "username": msg.get("from", {}).get("username"),
-                    "chat_id": msg.get("chat", {}).get("id"),
+                    "from_id": mfrom.get("id"),
+                    "username": mfrom.get("username"),
+                    "chat_id": mchat.get("id"),
                 })
                 handle_message(msg)
                 _log_webhook_event("message_handled", {"text": msg.get("text")})
         except Exception as exc:
-            err_str = traceback.format_exc()
-            print(f"[Vercel Webhook] Error: {exc}")
-            _log_webhook_event("webhook_error", {"error": str(exc), "traceback": err_str})
+            err_str = sanitize_secrets(traceback.format_exc())
+            print(f"[Vercel Webhook] Error: {sanitize_secrets(exc)}")
+            _log_webhook_event("webhook_error", {"error": sanitize_secrets(exc), "traceback": err_str})
 
-        self.send_response(200)
-        self.send_header("Content-type", "application/json")
-        self.end_headers()
-        self.wfile.write(json.dumps(resp_payload).encode("utf-8"))
+        self._send_json(200, {"ok": True})
 
     def do_GET(self):
+        load_dotenv()
+        path_only = self.path.split("?", 1)[0].rstrip("/")
         if "debug" in self.path or "logs" in self.path:
-            load_dotenv()
+            if not verify_cron_auth:
+                self._send_json(500, {"ok": False, "error": "Security helper unavailable"})
+                return
+            ok_auth, status_auth, err_auth = verify_cron_auth(self.headers, require_configured=True)
+            if not ok_auth:
+                self._send_json(status_auth, {"ok": False, "error": err_auth})
+                return
             logs = []
             try:
                 url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
@@ -109,79 +164,23 @@ class handler(BaseHTTPRequestHandler):
                         raw_items = r.json().get("result", [])
                         logs = [json.loads(x) if isinstance(x, str) else x for x in raw_items]
             except Exception as e:
-                logs = [{"error": str(e)}]
-
-            self.send_response(200)
-            self.send_header("Content-type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"total_logs": len(logs), "logs": logs}, indent=2).encode("utf-8"))
+                logs = [{"error": sanitize_secrets(e)}]
+            self._send_json(200, {"total_logs": len(logs), "logs": logs})
             return
 
-        if "set_webhook" in self.path:
-            load_dotenv()
-            token = os.getenv("TELEGRAM_BOT_TOKEN")
-            if not token:
-                self.send_response(500)
-                self.send_header("Content-type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "TELEGRAM_BOT_TOKEN missing"}).encode("utf-8"))
-                return
-
-            host = self.headers.get("Host", "")
-            proto = self.headers.get("X-Forwarded-Proto", "https")
-            webhook_url = f"{proto}://{host}/api/webhook"
-
-            try:
-                tg_res = requests.post(
-                    f"https://api.telegram.org/bot{token}/setWebhook",
-                    json={
-                        "url": webhook_url,
-                        "allowed_updates": ["message", "callback_query"],
-                        "drop_pending_updates": True,
-                    },
-                    timeout=15,
-                ).json()
-                cmds_res = register_telegram_commands()
-            except Exception as exc:
-                tg_res = {"error": str(exc)}
-                cmds_res = {"error": str(exc)}
-
-            self.send_response(200)
-            self.send_header("Content-type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({
-                "message": "Webhook & Menu Commands setup attempted",
-                "registered_url": webhook_url,
-                "telegram_webhook_response": tg_res,
-                "telegram_commands_response": cmds_res,
-            }, indent=2).encode("utf-8"))
-            return
-
-        if "cron" in self.path and run_cron_cycle:
-            res = run_cron_cycle(run_autopilot=("mode=trades" not in self.path))
-            self.send_response(200)
-            self.send_header("Content-type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(res, indent=2).encode("utf-8"))
+        if path_only.endswith(("/set_webhook", "/cron")):
+            self._send_json(404, {"ok": False, "error": "Use dedicated /api/set_webhook or /api/cron endpoints"})
             return
 
         self.send_response(200)
         self.send_header("Content-type", "text/html; charset=utf-8")
         self.end_headers()
-        html = """
-        <!DOCTYPE html>
-        <html>
-        <head><title>Forex & Crypto Telegram Bot</title></head>
-        <body style="font-family: sans-serif; max-width: 600px; margin: 40px auto; padding: 20px; line-height: 1.6;">
-            <h2>🤖 Forex, Crypto & Memecoin Signal Bot</h2>
-            <p>Your Telegram Bot serverless backend is <b>Active & Ready to accept Webhook POST requests</b>.</p>
-            <hr>
-            <h3>Quick Actions:</h3>
-            <ul>
-                <li><a href="/api/set_webhook"><b>👉 Set / Activate Telegram Webhook</b></a></li>
-                <li><a href="/api/cron"><b>👉 Trigger Manual Auto-Pilot Scan</b></a></li>
-            </ul>
-        </body>
-        </html>
-        """
+        html = """<!DOCTYPE html>
+<html>
+<head><title>Telegram Webhook</title></head>
+<body style="font-family: sans-serif; max-width: 600px; margin: 40px auto; padding: 20px; line-height: 1.6;">
+    <h2>Crypto &amp; Kalshi Prediction Bot</h2>
+    <p>Telegram webhook endpoint is active and expecting signed POST updates.</p>
+</body>
+</html>"""
         self.wfile.write(html.encode("utf-8"))

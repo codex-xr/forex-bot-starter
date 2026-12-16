@@ -1,6 +1,8 @@
 import os
+import re
 import requests
 from dotenv import load_dotenv
+from bot.web_security import sanitize_secrets
 
 
 def telegram_request(method: str, payload: dict | None = None, timeout: int | tuple = 15) -> dict:
@@ -27,8 +29,11 @@ def telegram_request(method: str, payload: dict | None = None, timeout: int | tu
 MAX_TELEGRAM_TEXT_LENGTH = 4000
 
 
+_HTML_TAG_RE = re.compile(r"<(/?)([a-zA-Z0-9]+)([^>]*)>")
+
+
 def _split_telegram_message(text: str, max_len: int = MAX_TELEGRAM_TEXT_LENGTH) -> list[str]:
-    """Splits oversized Telegram messages on clean paragraph/line boundaries under the 4096-char limit."""
+    """Splits oversized Telegram messages safely under the 4096-char limit without breaking HTML tags/entities."""
     if len(text) <= max_len:
         return [text]
 
@@ -43,12 +48,46 @@ def _split_telegram_message(text: str, max_len: int = MAX_TELEGRAM_TEXT_LENGTH) 
         if split_at <= 0:
             split_at = max_len
 
+        # Avoid splitting inside an unclosed '<...>' HTML tag or '&...;' HTML entity
+        lt_pos = remaining.rfind("<", 0, split_at)
+        gt_pos = remaining.rfind(">", 0, split_at)
+        if lt_pos > gt_pos and lt_pos > 0:
+            split_at = lt_pos
+        else:
+            amp_pos = remaining.rfind("&", max(0, split_at - 12), split_at)
+            semi_pos = remaining.rfind(";", max(0, split_at - 12), split_at)
+            if amp_pos > semi_pos and amp_pos > 0:
+                split_at = amp_pos
+
+        if split_at <= 0:
+            split_at = max_len
+
         chunk = remaining[:split_at].rstrip()
+        remaining = remaining[split_at:].strip()
+
+        # Close any open inline tags on this chunk and reopen them cleanly in the next chunk
+        open_tags: list[tuple[str, str]] = []
+        for m in _HTML_TAG_RE.finditer(chunk):
+            is_close = bool(m.group(1))
+            tag = m.group(2).lower()
+            attrs = m.group(3)
+            if not is_close:
+                open_tags.append((tag, attrs))
+            else:
+                for idx in range(len(open_tags) - 1, -1, -1):
+                    if open_tags[idx][0] == tag:
+                        open_tags.pop(idx)
+                        break
+
+        if open_tags:
+            chunk = chunk + "".join(f"</{tag}>" for tag, _ in reversed(open_tags))
+            if remaining:
+                remaining = "".join(f"<{tag}{attrs}>" for tag, attrs in open_tags) + remaining
+
         if chunk:
             chunks.append(chunk)
-        remaining = remaining[split_at:].lstrip("\n")
 
-    if remaining:
+    if remaining.strip():
         chunks.append(remaining)
     return chunks or [text[:max_len]]
 
@@ -148,6 +187,9 @@ def register_telegram_commands() -> dict:
         {"command": "pweekly", "description": "🔮 Kalshi 7-Day PnL Summary"},
         {"command": "pwallet", "description": "💼 Kalshi Prediction Wallet & Stats"},
         {"command": "polybet", "description": "💵 Set Prediction Bet Size (/polybet 10)"},
+        {"command": "penter", "description": "🎯 Enter Prediction Bet (/penter 1)"},
+        {"command": "pclose", "description": "💰 Cash Out Prediction (/pclose 1)"},
+        {"command": "preset", "description": "🔄 Reset Prediction Wallet (/preset 100)"},
         {"command": "c1", "description": "🚀 Major Cryptos Scan"},
         {"command": "c2", "description": "⚡ Hot Altcoins Scan"},
         {"command": "m1", "description": "🐶 Top Memes Scan"},
@@ -158,9 +200,14 @@ def register_telegram_commands() -> dict:
         {"command": "enter", "description": "🚀 Enter Crypto Paper Trade (/enter BTC)"},
         {"command": "close", "description": "❌ Close Crypto Paper Trade (/close BTC)"},
         {"command": "history", "description": "📜 Recent Crypto Trade History"},
+        {"command": "setbalance", "description": "💼 Set Crypto Balance (/setbalance 100)"},
+        {"command": "setsize", "description": "⚙️ Set Crypto Margin (/setsize 10)"},
+        {"command": "setleverage", "description": "⚡ Set Crypto Leverage (/setleverage 25x)"},
         {"command": "autopilot", "description": "🤖 Auto-Pilot 24/7 Live Calls (/autopilot)"},
         {"command": "news", "description": "📰 Breaking Catalysts & News Monitor"},
         {"command": "time", "description": "⏰ Recommended Daily Scan Times"},
+        {"command": "myplan", "description": "ℹ️ View VIP Subscription Status"},
+        {"command": "redeem", "description": "🔑 Activate VIP Key (/redeem KEY)"},
         {"command": "users", "description": "👥 User Dashboard & Access Tracker"},
         {"command": "genkey", "description": "🔑 Generate Key (/genkey 30d crypto|poly|both)"},
         {"command": "grant", "description": "🎁 Direct VIP Grant (/grant id 30d poly)"},
@@ -170,6 +217,7 @@ def register_telegram_commands() -> dict:
         {"command": "broadcast", "description": "📢 Instant Announcement to All"},
         {"command": "schedule", "description": "⏰ Schedule Broadcast Alert"},
         {"command": "schedules", "description": "📋 View Active Schedules"},
+        {"command": "cancelschedule", "description": "🗑️ Cancel Scheduled Broadcast"},
         {"command": "help", "description": "❓ Show Full Help & Command Guide"},
     ]
 
@@ -177,19 +225,17 @@ def register_telegram_commands() -> dict:
     try:
         res["default"] = telegram_request("setMyCommands", {"commands": user_commands, "scope": {"type": "default"}})
     except Exception as exc:
-        res["default_error"] = str(exc)
+        res["default_error"] = sanitize_secrets(exc)
 
-    admin_env = os.getenv("TELEGRAM_CHAT_ID", "6686703329").strip().strip("<>\"'")
-    for aid in admin_env.split(","):
-        clean_aid = aid.strip()
-        if clean_aid.isdigit():
-            try:
-                res[f"admin_{clean_aid}"] = telegram_request(
-                    "setMyCommands",
-                    {"commands": admin_commands, "scope": {"type": "chat", "chat_id": int(clean_aid)}},
-                )
-            except Exception as exc:
-                res[f"admin_{clean_aid}_error"] = str(exc)
+    from bot.access_control import _parse_admin_ids
+    for aid in _parse_admin_ids():
+        try:
+            res[f"admin_{aid}"] = telegram_request(
+                "setMyCommands",
+                {"commands": admin_commands, "scope": {"type": "chat", "chat_id": aid}},
+            )
+        except Exception as exc:
+            res[f"admin_{aid}_error"] = sanitize_secrets(exc)
 
     return res
 

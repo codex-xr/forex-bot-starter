@@ -1,26 +1,37 @@
 from dataclasses import dataclass
 import html
 import os
+import threading
 import numpy as np
 import pandas as pd
+from dotenv import load_dotenv
 
 from bot.symbols import DISPLAY_NAMES
 
+load_dotenv()
+
 USE_LIMIT_ORDERS = os.getenv("USE_LIMIT_ORDERS", "false").lower() in ("true", "1", "yes")
+
+
+def _fmt_num(val: float | None) -> str:
+    if val is None:
+        return "N/A"
+    av = abs(val)
+    if av >= 1000:
+        return f"{val:.2f}"
+    if av >= 10:
+        return f"{val:.3f}"
+    if av >= 0.1:
+        return f"{val:.5f}"
+    if av >= 0.0001:
+        return f"{val:.8f}"
+    return f"{val:.10f}"
 
 
 def _fmt_price(val: float | None) -> str:
     if val is None:
         return "N/A"
-    if abs(val) >= 1000:
-        return f"<code>{val:.2f}</code>"
-    if abs(val) >= 10:
-        return f"<code>{val:.3f}</code>"
-    if abs(val) >= 0.1:
-        return f"<code>{val:.5f}</code>"
-    if abs(val) >= 0.0001:
-        return f"<code>{val:.8f}</code>"
-    return f"<code>{val:.10f}</code>"
+    return f"<code>{_fmt_num(val)}</code>"
 
 
 @dataclass(frozen=True)
@@ -41,14 +52,15 @@ class SignalReport:
     order_type: str = "MARKET"
     market_price: float | None = None
 
-    def to_message(self) -> str:
+    def to_message(self, index: int | None = None, bet_size: float = 10.0) -> str:
+        safe_sym = html.escape(self.symbol)
         safe_reason = html.escape(self.reason)
         safe_trend = html.escape(self.trend)
         smart_money_block = f"\n🏛️ <b>Binance Smart Money:</b>\n{self.smart_money}\n" if self.smart_money else ""
 
         if self.action == "WAIT":
             return (
-                f"<b>{self.symbol}</b>: <code>WAIT</code>\n"
+                f"<b>{safe_sym}</b>: <code>WAIT</code>\n"
                 f"Trend: {safe_trend}\n"
                 f"Confidence: <code>{self.confidence}%</code>\n"
                 f"{smart_money_block}"
@@ -90,16 +102,21 @@ class SignalReport:
             )
             market_line = ""
 
+        risk_dist = abs(self.entry - self.stop_loss) if (self.entry is not None and self.stop_loss is not None) else 0.0
+        rr1 = (abs(tp1_val - self.entry) / risk_dist) if (risk_dist > 0 and tp1_val is not None) else 2.0
+        rr2 = (abs(tp2_val - self.entry) / risk_dist) if (risk_dist > 0 and tp2_val is not None) else 3.0
+        rr3 = (abs(tp3_val - self.entry) / risk_dist) if (risk_dist > 0 and tp3_val is not None) else 4.0
+
         return (
-            f"🚨 <b>VIP SIGNAL: {self.symbol}</b> 🚨\n"
-            f"<b>{self.symbol}</b>: <b>{self.action} SETUP</b>\n"
+            f"🚨 <b>VIP SIGNAL: {safe_sym}</b> 🚨\n"
+            f"<b>{safe_sym}</b>: <b>{self.action} SETUP</b>\n"
             f"Trend: {safe_trend}\n"
             f"Confidence: <code>{self.confidence}%</code>\n"
             f"{order_line}"
             f"Stop Loss: {_fmt_price(self.stop_loss)}\n"
-            f"TP 1 (1:1.0): {_fmt_price(tp1_val)} <i>(Pure 1:1 Target)</i>\n"
-            f"TP 2 (1:2.0): {_fmt_price(tp2_val)} <i>(Runner Target)</i>\n"
-            f"TP 3 (1:3.5): {_fmt_price(tp3_val)} <i>(Max Extension)</i>\n"
+            f"TP 1 (1:{rr1:.1f}): {_fmt_price(tp1_val)} <i>(Core Target)</i>\n"
+            f"TP 2 (1:{rr2:.1f}): {_fmt_price(tp2_val)} <i>(Runner Target)</i>\n"
+            f"TP 3 (1:{rr3:.1f}): {_fmt_price(tp3_val)} <i>(Max Extension)</i>\n"
             f"{market_line}"
             f"{catalyst_line}"
             f"{smart_money_block}"
@@ -125,10 +142,12 @@ def rsi(close: pd.Series, period: int = 14) -> pd.Series:
     loss = (-delta.clip(upper=0))
     avg_gain = gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
     avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
-    rs = avg_gain / avg_loss.replace(0, 1e-10)
+    rs = avg_gain / avg_loss.replace(0, np.nan)
     rsi_val = 100.0 - (100.0 / (1.0 + rs))
-    both_zero = (avg_gain == 0) & (avg_loss == 0)
-    rsi_val[both_zero] = 50.0
+    pure_up = (avg_loss == 0) & (avg_gain > 0)
+    pure_flat = (avg_loss == 0) & (avg_gain == 0)
+    rsi_val[pure_up] = 100.0
+    rsi_val[pure_flat] = 50.0
     return rsi_val
 
 
@@ -193,8 +212,17 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
         vol_ma = d["volume"].shift(1).rolling(20, min_periods=5).mean().replace(0, np.nan)
         raw_rvol = (d["volume"] / vol_ma).fillna(1.0)
         d["rvol"] = raw_rvol
-        # If the live candle just opened and volume is still partial, carry over the closed candle's RVol
-        if len(d) >= 2 and d["rvol"].iloc[-1] < 0.55 and d["rvol"].iloc[-2] >= 1.10:
+        is_4h_plus = False
+        if "time" in d.columns and len(d) >= 2:
+            try:
+                t_prev = pd.to_datetime(d["time"].iloc[-2], utc=True, errors="coerce")
+                t_last = pd.to_datetime(d["time"].iloc[-1], utc=True, errors="coerce")
+                if pd.notna(t_prev) and pd.notna(t_last) and (t_last - t_prev) >= pd.Timedelta(hours=3, minutes=30):
+                    is_4h_plus = True
+            except Exception:
+                pass
+        # If an unclosed sub-4H live candle just opened and volume is still partial, carry over closed candle RVol
+        if not is_4h_plus and len(d) >= 2 and d["rvol"].iloc[-1] < 0.55 and d["rvol"].iloc[-2] >= 1.10:
             d.iloc[-1, d.columns.get_loc("rvol")] = float(d["rvol"].iloc[-2])
     else:
         d["rvol"] = 1.0
@@ -376,7 +404,7 @@ def _crypto_momentum_surge(data: pd.DataFrame, symbol: str) -> StrategySignal:
             rvol_str = f", RVol {last_rvol:.1f}x" if last_rvol > 1.0 else ""
             return StrategySignal(
                 "Crypto Momentum Surge", "BUY", 86,
-                f"High-volume breakout ({close:.4f} > {prior_high:.4f}), RSI {last_rsi:.0f}, ADX {last_adx:.0f}{rvol_str}",
+                f"High-volume breakout ({_fmt_num(close)} > {_fmt_num(prior_high)}), RSI {last_rsi:.0f}, ADX {last_adx:.0f}{rvol_str}",
             )
         if is_ema_bounce:
             return StrategySignal(
@@ -409,7 +437,7 @@ def _crypto_momentum_surge(data: pd.DataFrame, symbol: str) -> StrategySignal:
             rvol_str = f", RVol {last_rvol:.1f}x" if last_rvol > 1.0 else ""
             return StrategySignal(
                 "Crypto Momentum Surge", "SELL", 86,
-                f"High-volume breakdown ({close:.4f} < {prior_low:.4f}), RSI {last_rsi:.0f}, ADX {last_adx:.0f}{rvol_str}",
+                f"High-volume breakdown ({_fmt_num(close)} < {_fmt_num(prior_low)}), RSI {last_rsi:.0f}, ADX {last_adx:.0f}{rvol_str}",
             )
         if is_ema_reject:
             return StrategySignal(
@@ -524,7 +552,7 @@ def _trend_pullback_reclaim(data: pd.DataFrame, symbol: str) -> StrategySignal:
             name,
             "BUY",
             78,
-            f"Closed 1H uptrend; 15m EMA20/VWAP pullback reclaimed above {max(ema20, vwap):.4f} with {rvol_v:.1f}x volume",
+            f"Closed 1H uptrend; 15m EMA20/VWAP pullback reclaimed above {_fmt_num(max(ema20, vwap))} with {rvol_v:.1f}x volume",
         )
 
     if (
@@ -542,7 +570,7 @@ def _trend_pullback_reclaim(data: pd.DataFrame, symbol: str) -> StrategySignal:
             name,
             "SELL",
             78,
-            f"Closed 1H downtrend; 15m EMA20/VWAP pullback rejected below {min(ema20, vwap):.4f} with {rvol_v:.1f}x volume",
+            f"Closed 1H downtrend; 15m EMA20/VWAP pullback rejected below {_fmt_num(min(ema20, vwap))} with {rvol_v:.1f}x volume",
         )
 
     return StrategySignal(name, "HOLD", 0, "")
@@ -596,10 +624,10 @@ def _mean_reversion(data: pd.DataFrame, symbol: str = "", bias: str = "neutral")
     allow_sell = not (last_adx >= 22 and bias == "bullish")
     if allow_buy and last["low"] <= last["lower_band"] and last["rsi"] <= 38 and last["close"] >= last["open"] and check_rejection(last, "buy"):
         return StrategySignal("Mean Reversion", "BUY", 80,
-                              f"Lower BB touch ({last['lower_band']:.2f}), RSI {last['rsi']:.0f}, bullish rejection")
+                              f"Lower BB touch ({_fmt_num(float(last['lower_band']))}), RSI {last['rsi']:.0f}, bullish rejection")
     if allow_sell and last["high"] >= last["upper_band"] and last["rsi"] >= 62 and last["close"] <= last["open"] and check_rejection(last, "sell"):
         return StrategySignal("Mean Reversion", "SELL", 80,
-                              f"Upper BB touch ({last['upper_band']:.2f}), RSI {last['rsi']:.0f}, bearish rejection")
+                              f"Upper BB touch ({_fmt_num(float(last['upper_band']))}), RSI {last['rsi']:.0f}, bearish rejection")
     return StrategySignal("Mean Reversion", "HOLD", 0, "")
 
 
@@ -636,12 +664,12 @@ def _smc_sweep(data: pd.DataFrame, bias: str = "neutral", symbol: str = "") -> S
     if allow_buy and has_vol_support and last["low"] < support and close > support and check_rejection(last, "buy") and macd_turning_up:
         return StrategySignal(
             "SMC Sweep", "BUY", 84,
-            f"Price swept below support ({support:.2f}) and closed back above with rejection & volume confirmation",
+            f"Price swept below support ({_fmt_num(support)}) and closed back above with rejection & volume confirmation",
         )
     if allow_sell and has_vol_support and last["high"] > resistance and close < resistance and check_rejection(last, "sell") and macd_turning_down:
         return StrategySignal(
             "SMC Sweep", "SELL", 84,
-            f"Price swept above resistance ({resistance:.2f}) and closed back below with rejection & volume confirmation",
+            f"Price swept above resistance ({_fmt_num(resistance)}) and closed back below with rejection & volume confirmation",
         )
     return StrategySignal("SMC Sweep", "HOLD", 0, "")
 
@@ -698,7 +726,7 @@ def _vwap_orderflow_surge(data: pd.DataFrame, symbol: str = "", bias: str = "neu
             "VWAP Order-Flow Surge",
             "BUY",
             85,
-            f"Institutional VWAP reclaim ({vwap:.4f}) backed by {tb_ratio * 100:.0f}% Taker Buy flow, RVol {rvol_v:.1f}x",
+            f"Institutional VWAP reclaim ({_fmt_num(vwap)}) backed by {tb_ratio * 100:.0f}% Taker Buy flow, RVol {rvol_v:.1f}x",
         )
 
     # Bearish VWAP Rejection / Breakdown with Taker Sell Dominance
@@ -719,7 +747,7 @@ def _vwap_orderflow_surge(data: pd.DataFrame, symbol: str = "", bias: str = "neu
             "VWAP Order-Flow Surge",
             "SELL",
             85,
-            f"Institutional VWAP breakdown ({vwap:.4f}) backed by {sell_pct:.0f}% Taker Sell flow, RVol {rvol_v:.1f}x",
+            f"Institutional VWAP breakdown ({_fmt_num(vwap)}) backed by {sell_pct:.0f}% Taker Sell flow, RVol {rvol_v:.1f}x",
         )
 
     return StrategySignal("VWAP Order-Flow Surge", "HOLD", 0, "")
@@ -776,7 +804,7 @@ def _volatility_squeeze_breakout(data: pd.DataFrame, symbol: str = "", bias: str
             "Volatility Squeeze Breakout",
             "BUY",
             sqz_conf,
-            f"Volatility squeeze expansion breakout above {box_high:.4f} (RVol {rvol_v:.1f}x, RSI {rsi_v:.0f})",
+            f"Volatility squeeze expansion breakout above {_fmt_num(box_high)} (RVol {rvol_v:.1f}x, RSI {rsi_v:.0f})",
         )
 
     if (
@@ -794,7 +822,7 @@ def _volatility_squeeze_breakout(data: pd.DataFrame, symbol: str = "", bias: str
             "Volatility Squeeze Breakout",
             "SELL",
             sqz_conf,
-            f"Volatility squeeze expansion breakdown below {box_low:.4f} (RVol {rvol_v:.1f}x, RSI {rsi_v:.0f})",
+            f"Volatility squeeze expansion breakdown below {_fmt_num(box_low)} (RVol {rvol_v:.1f}x, RSI {rsi_v:.0f})",
         )
 
     return StrategySignal("Volatility Squeeze Breakout", "HOLD", 0, "")
@@ -982,7 +1010,7 @@ def _make_report(symbol: str, action: str, confidence: int, trend: str,
                  close: float, atr_val: float, reason: str,
                  data: pd.DataFrame | None = None,
                  catalyst: str | None = None) -> SignalReport:
-    sl_mult, tp_mult = _sl_tp_mult(symbol)
+    sl_mult, _ = _sl_tp_mult(symbol)
     is_crypto = symbol in CRYPTO_SYMBOLS or symbol in CRYPTO_MEME or symbol in CRYPTO_MID_CAP or symbol in CRYPTO_LARGE_CAP
 
     # Calibrate 4H swing stop bounds so normal candle noise does not trigger premature stop-outs
@@ -1024,7 +1052,7 @@ def _make_report(symbol: str, action: str, confidence: int, trend: str,
             limit_entry = close - pullback
             if limit_entry <= sl:
                 limit_entry = close - (close - sl) * 0.3
-            risk = max(limit_entry - sl, min_risk_dist)
+            risk = max(limit_entry - sl, close * 1e-8)
             tp1 = limit_entry + risk * 2.0  # 1:2.0 Core Target
             tp2 = limit_entry + risk * 3.0  # 1:3.0 Runner Target
             tp3 = limit_entry + risk * 4.0  # 1:4.0 Max Extension
@@ -1054,7 +1082,7 @@ def _make_report(symbol: str, action: str, confidence: int, trend: str,
             limit_entry = close + pullback
             if limit_entry >= sl:
                 limit_entry = close + (sl - close) * 0.3
-            risk = max(sl - limit_entry, min_risk_dist)
+            risk = max(sl - limit_entry, close * 1e-8)
             tp1 = limit_entry - risk * 2.0  # 1:2.0 Core Target
             tp2 = limit_entry - risk * 3.0  # 1:3.0 Runner Target
             tp3 = limit_entry - risk * 4.0  # 1:4.0 Max Extension
@@ -1155,10 +1183,13 @@ def _quality_gate(
     if fb_action != "WAIT" and fb_conf >= gate_threshold:
         return _make_report(symbol, fb_action, fb_conf, trend, close, atr_val, fb_reason, data=data)
 
-    fallback_conf = max(long_s, short_s)
-    return _make_report(symbol, "WAIT", fallback_conf, trend, close, atr_val, fb_reason, data=data)
+    raw_wait_conf = min(max(long_s, short_s), fb_conf) if fb_action != "WAIT" else max(long_s, short_s)
+    fallback_conf = min(raw_wait_conf, max(0, gate_threshold - 1), 59)
+    wait_reason = f"Below confidence threshold ({fb_conf}% < {gate_threshold}%): {fb_reason}" if fb_action != "WAIT" else fb_reason
+    return _make_report(symbol, "WAIT", fallback_conf, trend, close, atr_val, wait_reason, data=data)
 
 
+_BTC_LEADER_LOCK = threading.Lock()
 _BTC_LEADER_CACHE: dict[str, object] = {"ts": 0.0, "data": None}
 _BTC_MACRO_OVERRIDE: dict | None = None
 
@@ -1203,10 +1234,11 @@ def _get_btc_macro_state(symbol: str, data: pd.DataFrame | None = None) -> dict 
 
     import time
     now = time.time()
-    cached_ts = float(_BTC_LEADER_CACHE.get("ts") or 0.0)
-    cached = _BTC_LEADER_CACHE.get("data")
-    if isinstance(cached, dict) and "ema200" in cached and (now - cached_ts) <= 60.0:
-        return cached
+    with _BTC_LEADER_LOCK:
+        cached_ts = float(_BTC_LEADER_CACHE.get("ts") or 0.0)
+        cached = _BTC_LEADER_CACHE.get("data")
+        if isinstance(cached, dict) and "ema200" in cached and (now - cached_ts) <= 60.0:
+            return cached
 
     try:
         from bot.market_data import fetch_live_candles
@@ -1224,12 +1256,15 @@ def _get_btc_macro_state(symbol: str, data: pd.DataFrame | None = None) -> dict 
                 "rsi": float(b_last["rsi"]) if pd.notna(b_last["rsi"]) else 50.0,
                 "macd_hist": float(b_last["macd_hist"]) if pd.notna(b_last["macd_hist"]) else 0.0,
             }
-            _BTC_LEADER_CACHE["ts"] = now
-            _BTC_LEADER_CACHE["data"] = btc_state
+            with _BTC_LEADER_LOCK:
+                _BTC_LEADER_CACHE["ts"] = now
+                _BTC_LEADER_CACHE["data"] = btc_state
             return btc_state
     except Exception:
         pass
-    return cached if isinstance(cached, dict) else None
+    if isinstance(cached, dict) and (now - cached_ts) <= 600.0:
+        return cached
+    return None
 
 
 def _btc_direction_ok(btc_state: dict | None, side: str, data_last: pd.Series, require_strong_bull: bool = False) -> bool:
@@ -1294,7 +1329,7 @@ def _crypto_bull_breakout_4h(data: pd.DataFrame, symbol: str, btc_state: dict | 
         and ema20 > ema50
         and _btc_direction_ok(btc_state, "BUY", last, require_strong_bull=True)
         and close > float(hi30)
-        and curr_rsi <= 68.0
+        and curr_rsi < 68.0
         and rvol >= 1.15
     ):
         return StrategySignal(
@@ -1536,7 +1571,17 @@ def compute_trade_levels(symbol: str, action: str, prices: pd.DataFrame) -> Sign
     Computes exact structural Entry, Stop Loss, and 1:2 TP1 for a requested BUY/SELL action,
     even if a re-scan moments later returned WAIT or a different direction.
     """
-    clean_act = "BUY" if str(action).upper() in ("BUY", "LONG") else "SELL"
+    raw_act = str(action or "").strip().upper()
+    if raw_act in ("BUY", "LONG"):
+        clean_act = "BUY"
+    elif raw_act in ("SELL", "SHORT"):
+        clean_act = "SELL"
+    else:
+        return SignalReport(DISPLAY_NAMES.get(symbol, symbol), "WAIT", 0, "Unknown", None, None, None, "Invalid trade direction")
+
+    if prices is None or prices.empty:
+        return SignalReport(DISPLAY_NAMES.get(symbol, symbol), "WAIT", 0, "Unknown", None, None, None, "Not enough candle data")
+
     data = compute_indicators(prices) if "atr" not in prices.columns else prices
     last = data.iloc[-1]
     close = float(last["close"])

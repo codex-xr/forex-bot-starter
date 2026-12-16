@@ -5,12 +5,25 @@ on:
   schedule:
     - cron: "*/5 * * * *"
 
+concurrency:
+  group: trade-watcher-cron
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
   watch_trades:
     runs-on: ubuntu-latest
     steps:
       - name: Trigger 24/7 Trade Monitor & Auto-Pilot Live Calls on Vercel
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
-          resp=$(curl -fsS -X POST -H "Content-Type: application/json" -d '{"action":"run_cron"}' --max-time 55 "https://forex-bot-starter-codex.vercel.app/api/cron")
+          if [ -n "${CRON_SECRET:-}" ]; then
+            resp=$(curl -fsS -X POST -H "Authorization: Bearer $CRON_SECRET" -H "Content-Type: application/json" -d '{"action":"run_cron"}' --max-time 55 "https://forex-bot-starter-codex.vercel.app/api/cron")
+          else
+            resp=$(curl -fsS -X POST -H "Content-Type: application/json" -d '{"action":"run_cron"}' --max-time 55 "https://forex-bot-starter-codex.vercel.app/api/cron")
+          fi
           echo "$resp"
           echo "$resp" | grep -Eq '"status":[[:space:]]*"success"'

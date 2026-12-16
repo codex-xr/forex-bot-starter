@@ -30,14 +30,13 @@ BINANCE_SYMBOLS = {
     "SHIB_USD": {"spot": "SHIBUSDT", "futures": "1000SHIBUSDT"},
     "BONK_USD": {"spot": "BONKUSDT", "futures": "1000BONKUSDT"},
     "FLOKI_USD": {"spot": "FLOKIUSDT", "futures": "1000FLOKIUSDT"},
-    "BRETT_USD": {"spot": "BRETTUSDT", "futures": "BRETTUSDT"},
+    "BRETT_USD": {"spot": None, "futures": "BRETTUSDT"},
     # Trending & Narrative Memecoins (/m2)
     "TRUMP_USD": {"spot": "TRUMPUSDT", "futures": "TRUMPUSDT"},
     "BOME_USD": {"spot": "BOMEUSDT", "futures": "BOMEUSDT"},
     "PENGU_USD": {"spot": "PENGUUSDT", "futures": "PENGUUSDT"},
-    "MOG_USD": {"spot": "MOGUSDT", "futures": "1000MOGUSDT"},
+    "MOG_USD": {"spot": None, "futures": "1000000MOGUSDT"},
     "PEOPLE_USD": {"spot": "PEOPLEUSDT", "futures": "PEOPLEUSDT"},
-    "ELON_USD": {"spot": "ELONUSDT", "futures": "1000ELONUSDT"},
 }
 
 DEX_POOLS = {
@@ -142,12 +141,16 @@ PIP_VALUES = {
 
 def normalize_symbol(symbol: str) -> str:
     """
-    Normalizes any user or UI symbol variant (e.g. 'FLOKIUSD', 'FLOKI', 'floki_usd', 'BTC/USD')
+    Normalizes any user or UI symbol variant (e.g. 'FLOKIUSD', '$BTCUSDT', 'BTC/USDT', 'BTC/USD')
     to the canonical system symbol (e.g. 'FLOKI_USD', 'BTC_USD').
     """
     if not symbol:
         return ""
-    clean = symbol.strip().upper().replace("/", "_").replace("-", "_").replace(" ", "_")
+    clean = symbol.strip().lstrip("$").upper().replace("/", "_").replace("-", "_").replace(" ", "_")
+    if clean.endswith("_USDT"):
+        clean = clean[:-1]
+    elif clean.endswith("USDT") and len(clean) > 4:
+        clean = clean[:-4] + "_USD"
 
     # 1. Exact match in DISPLAY_NAMES keys
     if clean in DISPLAY_NAMES:

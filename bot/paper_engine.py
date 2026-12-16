@@ -1,6 +1,7 @@
 import datetime
 import html
 import json
+import math
 import os
 import time
 from dataclasses import asdict, dataclass
@@ -9,6 +10,15 @@ import requests
 
 from bot.market_data import fetch_live_candles
 from bot.symbols import DISPLAY_NAMES, normalize_symbol
+from bot.web_security import acquire_redis_lock, release_redis_lock
+
+
+def _safe_float(val: object, default: float = 0.0) -> float:
+    try:
+        parsed = float(val)
+        return parsed if math.isfinite(parsed) else default
+    except (TypeError, ValueError):
+        return default
 
 # Cloud Persistence (Upstash Redis)
 UPSTASH_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
@@ -172,7 +182,7 @@ class PaperStore:
                 "positions": {pid: asdict(pos) for pid, pos in ustate.positions.items()},
                 "history": [asdict(h) for h in ustate.history],
             }
-        default_state = self.get_user_state("default")
+        default_state = self.users.get("default") or UserPaperState()
         return {
             "users": users_dict,
             "settings": asdict(default_state.settings),
@@ -183,62 +193,80 @@ class PaperStore:
     @classmethod
     def from_dict(cls, data: dict) -> "PaperStore":
         store = cls()
-        admin_id = str(os.getenv("TELEGRAM_CHAT_ID", "6686703329")).strip() or "default"
+        if not isinstance(data, dict):
+            return store
+        admin_id = str(os.getenv("TELEGRAM_CHAT_ID", "")).split(",")[0].strip().strip("<>\"'").lstrip("@") or "default"
 
         # 1. Load users if present in multi-tenant schema
         users_data = data.get("users", {})
         if isinstance(users_data, dict) and users_data:
             for uid, udict in users_data.items():
+                if not isinstance(udict, dict):
+                    continue
                 norm_uid = cls._norm_user_id(uid)
-                settings_dict = udict.get("settings", {})
+                settings_dict = udict.get("settings") if isinstance(udict.get("settings"), dict) else {}
                 settings = PaperSettings(
-                    virtual_balance=float(settings_dict.get("virtual_balance", 10000.0)),
-                    trade_size_usd=float(settings_dict.get("trade_size_usd", 1000.0)),
-                    leverage=float(settings_dict.get("leverage", 1.0)),
+                    virtual_balance=_safe_float(settings_dict.get("virtual_balance"), 10000.0),
+                    trade_size_usd=_safe_float(settings_dict.get("trade_size_usd"), 1000.0),
+                    leverage=_safe_float(settings_dict.get("leverage"), 1.0),
                 )
                 positions = {}
-                for pid, pos_dict in udict.get("positions", {}).items():
-                    positions[pid] = PaperPosition(
-                        id=pos_dict.get("id", pid),
-                        symbol=pos_dict.get("symbol", ""),
-                        display_symbol=pos_dict.get("display_symbol", ""),
-                        action=pos_dict.get("action", "BUY"),
-                        entry_price=float(pos_dict.get("entry_price", 0.0)),
-                        entry_time=pos_dict.get("entry_time", ""),
-                        entry_ts=float(pos_dict.get("entry_ts", 0.0)),
-                        tp1=float(pos_dict.get("tp1", 0.0)),
-                        sl=float(pos_dict.get("sl", 0.0)),
-                        size_usd=float(pos_dict.get("size_usd", 1000.0)),
-                        units=float(pos_dict.get("units", 0.0)),
-                        leverage=float(pos_dict.get("leverage", 1.0)),
-                        status=pos_dict.get("status", "OPEN"),
-                        user_id=pos_dict.get("user_id", norm_uid),
-                        confidence=int(pos_dict["confidence"]) if pos_dict.get("confidence") is not None else None,
-                    )
-                history = []
-                for h_dict in udict.get("history", []):
-                    history.append(
-                        PaperTradeHistory(
-                            id=h_dict.get("id", ""),
-                            symbol=h_dict.get("symbol", ""),
-                            display_symbol=h_dict.get("display_symbol", ""),
-                            action=h_dict.get("action", "BUY"),
-                            entry_price=float(h_dict.get("entry_price", 0.0)),
-                            exit_price=float(h_dict.get("exit_price", 0.0)),
-                            entry_time=h_dict.get("entry_time", ""),
-                            exit_time=h_dict.get("exit_time", ""),
-                            exit_ts=float(h_dict.get("exit_ts", 0.0)),
-                            exit_reason=h_dict.get("exit_reason", "MANUAL_CLOSE"),
-                            pnl_usd=float(h_dict.get("pnl_usd", 0.0)),
-                            pnl_pct=float(h_dict.get("pnl_pct", 0.0)),
-                            size_usd=float(h_dict.get("size_usd", 1000.0)),
-                            duration_seconds=float(h_dict.get("duration_seconds", 0.0)),
-                            date_str=h_dict.get("date_str", ""),
-                            leverage=float(h_dict.get("leverage", 1.0)),
-                            user_id=h_dict.get("user_id", norm_uid),
-                            confidence=int(h_dict["confidence"]) if h_dict.get("confidence") is not None else None,
+                raw_positions = udict.get("positions") if isinstance(udict.get("positions"), dict) else {}
+                for pid, pos_dict in raw_positions.items():
+                    if not isinstance(pos_dict, dict):
+                        continue
+                    try:
+                        conf_raw = pos_dict.get("confidence")
+                        positions[pid] = PaperPosition(
+                            id=str(pos_dict.get("id", pid)),
+                            symbol=str(pos_dict.get("symbol", "")),
+                            display_symbol=str(pos_dict.get("display_symbol", "")),
+                            action=str(pos_dict.get("action", "BUY")),
+                            entry_price=_safe_float(pos_dict.get("entry_price"), 0.0),
+                            entry_time=str(pos_dict.get("entry_time", "")),
+                            entry_ts=_safe_float(pos_dict.get("entry_ts"), 0.0),
+                            tp1=_safe_float(pos_dict.get("tp1"), 0.0),
+                            sl=_safe_float(pos_dict.get("sl"), 0.0),
+                            size_usd=_safe_float(pos_dict.get("size_usd"), 1000.0),
+                            units=_safe_float(pos_dict.get("units"), 0.0),
+                            leverage=_safe_float(pos_dict.get("leverage"), 1.0),
+                            status=str(pos_dict.get("status", "OPEN")),
+                            user_id=str(pos_dict.get("user_id", norm_uid)),
+                            confidence=int(conf_raw) if conf_raw is not None else None,
                         )
-                    )
+                    except (TypeError, ValueError):
+                        continue
+                history = []
+                raw_history = udict.get("history") if isinstance(udict.get("history"), list) else []
+                for h_dict in raw_history:
+                    if not isinstance(h_dict, dict):
+                        continue
+                    try:
+                        conf_raw = h_dict.get("confidence")
+                        history.append(
+                            PaperTradeHistory(
+                                id=str(h_dict.get("id", "")),
+                                symbol=str(h_dict.get("symbol", "")),
+                                display_symbol=str(h_dict.get("display_symbol", "")),
+                                action=str(h_dict.get("action", "BUY")),
+                                entry_price=_safe_float(h_dict.get("entry_price"), 0.0),
+                                exit_price=_safe_float(h_dict.get("exit_price"), 0.0),
+                                entry_time=str(h_dict.get("entry_time", "")),
+                                exit_time=str(h_dict.get("exit_time", "")),
+                                exit_ts=_safe_float(h_dict.get("exit_ts"), 0.0),
+                                exit_reason=str(h_dict.get("exit_reason", "MANUAL_CLOSE")),
+                                pnl_usd=_safe_float(h_dict.get("pnl_usd"), 0.0),
+                                pnl_pct=_safe_float(h_dict.get("pnl_pct"), 0.0),
+                                size_usd=_safe_float(h_dict.get("size_usd"), 1000.0),
+                                duration_seconds=_safe_float(h_dict.get("duration_seconds"), 0.0),
+                                date_str=str(h_dict.get("date_str", "")),
+                                leverage=_safe_float(h_dict.get("leverage"), 1.0),
+                                user_id=str(h_dict.get("user_id", norm_uid)),
+                                confidence=int(conf_raw) if conf_raw is not None else None,
+                            )
+                        )
+                    except (TypeError, ValueError):
+                        continue
                 store.users[norm_uid] = UserPaperState(
                     settings=settings,
                     positions=positions,
@@ -409,7 +437,7 @@ def _save_paper_store(store: PaperStore) -> None:
     _MEMORY_STORE = store
 
     # 1. Save to cloud (skip overwrite if cloud was configured, failed initial load, and no state loaded yet)
-    if _CLOUD_LOAD_FAILED and not _HAS_CLOUD_STATE:
+    if _CLOUD_LOAD_FAILED:
         print("[PaperCloud] Skipping cloud save because initial cloud load failed (protecting cloud state).")
     else:
         _save_to_cloud(store)
@@ -424,7 +452,7 @@ def _save_paper_store(store: PaperStore) -> None:
 
 
 def set_virtual_balance(new_balance: float, user_id: str | int | None = None) -> tuple[bool, str]:
-    if new_balance <= 0:
+    if not math.isfinite(new_balance) or new_balance <= 0:
         return False, "❌ Virtual balance must be greater than $0."
 
     store = _load_paper_store()
@@ -435,7 +463,7 @@ def set_virtual_balance(new_balance: float, user_id: str | int | None = None) ->
 
 
 def set_trade_size(new_size: float, user_id: str | int | None = None) -> tuple[bool, str]:
-    if new_size <= 0:
+    if not math.isfinite(new_size) or new_size <= 0:
         return False, "❌ Trade size must be greater than $0."
 
     store = _load_paper_store()
@@ -446,7 +474,7 @@ def set_trade_size(new_size: float, user_id: str | int | None = None) -> tuple[b
 
 
 def set_leverage(new_leverage: float, user_id: str | int | None = None) -> tuple[bool, str]:
-    if new_leverage < 1.0 or new_leverage > 125.0:
+    if not math.isfinite(new_leverage) or new_leverage < 1.0 or new_leverage > 125.0:
         return False, "❌ Leverage must be between 1x and 125x (e.g. <code>/setleverage 10x</code>)."
 
     store = _load_paper_store()
@@ -496,7 +524,7 @@ def reset_paper_account(starting_balance: float = 10000.0, user_id: str | int | 
     - Clears all trade history & PnL
     - Resets virtual balance to starting_balance (default $10,000)
     """
-    if starting_balance <= 0:
+    if not math.isfinite(starting_balance) or starting_balance <= 0:
         return False, "❌ Starting balance must be greater than $0."
 
     store = _load_paper_store()
@@ -555,8 +583,8 @@ def open_paper_trade(
     else:
         return False, f"❌ Invalid action '{action}'. Must be BUY or SELL.", None
 
-    if entry_price <= 0 or sl <= 0 or tp1 <= 0:
-        return False, "❌ Invalid price levels (Entry, SL, and TP1 must be > 0).", None
+    if not all(math.isfinite(x) for x in (entry_price, sl, tp1)) or entry_price <= 0 or sl <= 0 or tp1 <= 0:
+        return False, "❌ Invalid price levels (Entry, SL, and TP1 must be finite and &gt; 0).", None
 
     # Check for existing open trade on the same symbol for THIS user
     for pos in ustate.positions.values():
@@ -573,8 +601,23 @@ def open_paper_trade(
     rounded_tp1 = _round_price(tp1)
     rounded_sl = _round_price(sl)
 
-    trade_size = size_usd or ustate.settings.trade_size_usd
-    trade_lev = leverage or ustate.settings.leverage
+    trade_size = float(size_usd if size_usd is not None else ustate.settings.trade_size_usd)
+    trade_lev = float(leverage if leverage is not None else ustate.settings.leverage)
+    if not math.isfinite(trade_size) or trade_size <= 0 or not math.isfinite(trade_lev) or trade_lev < 1.0 or trade_lev > 125.0:
+        return False, "❌ Invalid margin size or leverage.", None
+    if rounded_entry <= 0:
+        return False, "❌ Entry price rounded to zero.", None
+
+    locked_margin = sum(float(p.size_usd) for p in ustate.positions.values())
+    free_bal = ustate.settings.virtual_balance - locked_margin
+    if free_bal < trade_size - 1e-9:
+        return (
+            False,
+            f"❌ Insufficient free paper margin (<code>${max(0.0, free_bal):,.2f}</code> available, need <code>${trade_size:,.2f}</code>).\n"
+            f"Close an open position or increase your balance with <code>/paperbalance</code>.",
+            None,
+        )
+
     notional_size = trade_size * trade_lev
     units = notional_size / rounded_entry
     display_sym = DISPLAY_NAMES.get(symbol, symbol.replace("_", "/"))
@@ -711,10 +754,14 @@ def close_paper_trade(
                 break
 
     if not position or not target_ustate:
-        return False, f"❌ No open position found for ID or symbol '{pos_id}'.", None
+        return False, f"❌ No open position found for ID or symbol '{html.escape(str(pos_id))}'.", None
 
-    if exit_price <= 0:
+    if not math.isfinite(exit_price) or exit_price <= 0:
         return False, "❌ Invalid exit price.", None
+
+    lock_key = f"paper_close:{position.id}"
+    if not acquire_redis_lock(lock_key, ttl_seconds=25, fail_closed_on_error=True):
+        return False, "⏳ Position close is already being processed.", None
 
     if getattr(position, "status", "OPEN") == "PENDING_LIMIT":
         del target_ustate.positions[pos_id]
@@ -741,8 +788,12 @@ def close_paper_trade(
     pnl_usd = round(pnl_usd, 2)
     pnl_pct = round(pnl_pct, 2)
 
-    # Update balance for owning user
-    target_ustate.settings.virtual_balance = round(target_ustate.settings.virtual_balance + pnl_usd, 2)
+    if position.leverage > 1.0 and position.size_usd > 0 and pnl_usd < -position.size_usd:
+        pnl_usd = -round(position.size_usd, 2)
+        pnl_pct = -100.0
+
+    # Update balance for owning user (never drop below $0 on leveraged liquidation)
+    target_ustate.settings.virtual_balance = max(0.0, round(target_ustate.settings.virtual_balance + pnl_usd, 2))
 
     # Archive to user history
     trade_hist = PaperTradeHistory(
@@ -813,191 +864,206 @@ def check_open_trades(user_id: str | int | None = None) -> list[str]:
     if os.getenv("PYTEST_CURRENT_TEST") and not hasattr(fetch_live_candles, "mock_calls"):
         return []
 
-    store = _load_paper_store()
-    positions_to_check: list[PaperPosition] = []
+    cron_locked = False
+    if user_id is None:
+        if not acquire_redis_lock("paper_cron_check", ttl_seconds=12, fail_closed_on_error=True):
+            return []
+        cron_locked = True
 
-    if user_id is not None:
-        uid = store._norm_user_id(user_id)
-        ustate = store.get_user_state(uid)
-        positions_to_check = list(ustate.positions.values())
-    else:
-        for ustate in store.users.values():
-            positions_to_check.extend(list(ustate.positions.values()))
+    try:
+        store = _load_paper_store()
+        positions_to_check: list[PaperPosition] = []
 
-    if not positions_to_check:
-        return []
-
-    alerts: list[str] = []
-
-    # Fetch live candles concurrently by unique symbol to prevent duplicate network load
-    unique_symbols = list(dict.fromkeys(pos.symbol for pos in positions_to_check))
-    sym_dfs: dict[str, pd.DataFrame] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(unique_symbols))) as executor:
-        future_to_sym = {
-            executor.submit(fetch_live_candles, sym): sym
-            for sym in unique_symbols
-        }
-        for future in concurrent.futures.as_completed(future_to_sym):
-            sym = future_to_sym[future]
-            try:
-                res_df = future.result()
-                if res_df is not None and not res_df.empty:
-                    sym_dfs[sym] = res_df
-                    _LATEST_PRICE_CACHE[sym] = (time.time(), float(res_df.iloc[-1]["close"]))
-            except Exception as exc:
-                print(f"[PaperCheck] Error checking {sym}: {exc}")
-
-    now_ts = time.time()
-    is_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
-
-    for pos in positions_to_check:
-        df = sym_dfs.get(pos.symbol)
-        if df is None or df.empty:
-            continue
-
-        # Slice all candles from the moment the trade was entered up to now so offline TP/SL hits are never missed
-        has_time_col = "time" in df.columns and pos.entry_ts > 0
-        if has_time_col:
-            try:
-                entry_dt = pd.to_datetime(pos.entry_ts, unit="s", utc=True)
-                entry_floor = entry_dt.floor("15min")
-                relevant_df = df[df["time"] >= entry_floor]
-                if relevant_df.empty:
-                    relevant_df = df.iloc[-1:]
-            except Exception:
-                relevant_df = df.iloc[-1:]
-                has_time_col = False
+        if user_id is not None:
+            uid = store._norm_user_id(user_id)
+            ustate = store.get_user_state(uid)
+            positions_to_check = list(ustate.positions.values())
         else:
-            relevant_df = df.iloc[-1:]
+            for ustate in store.users.values():
+                positions_to_check.extend(list(ustate.positions.values()))
 
-        target_reason = None
-        target_exit = None
-        order_cancelled = False
+        if not positions_to_check:
+            return []
 
-        for _, row in relevant_df.iterrows():
-            curr_close = float(row["close"])
-            high_price = float(row.get("high", curr_close))
-            low_price = float(row.get("low", curr_close))
+        alerts: list[str] = []
 
-            # Protect trades from pre-entry wicks on the opening candle (where candle start time < trade entry time)
-            if has_time_col:
+        # Fetch live candles concurrently by unique symbol to prevent duplicate network load
+        unique_symbols = list(dict.fromkeys(pos.symbol for pos in positions_to_check))
+        sym_dfs: dict[str, pd.DataFrame] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(unique_symbols))) as executor:
+            future_to_sym = {
+                executor.submit(fetch_live_candles, sym, outputsize=1000): sym
+                for sym in unique_symbols
+            }
+            for future in concurrent.futures.as_completed(future_to_sym):
+                sym = future_to_sym[future]
                 try:
-                    row_dt = pd.to_datetime(row["time"], utc=True)
-                    if row_dt < entry_dt:
-                        high_price = curr_close
-                        low_price = curr_close
-                except Exception:
-                    pass
+                    res_df = future.result()
+                    if res_df is not None and not res_df.empty:
+                        sym_dfs[sym] = res_df
+                        _LATEST_PRICE_CACHE[sym] = (time.time(), float(res_df.iloc[-1]["close"]))
+                except Exception as exc:
+                    print(f"[PaperCheck] Error checking {sym}: {exc}")
 
-            if getattr(pos, "status", "OPEN") == "PENDING_LIMIT":
-                # 1. Check if price touched the limit entry (FILLED)
-                is_filled = False
-                if pos.action == "BUY" and (low_price <= pos.entry_price or curr_close <= pos.entry_price):
-                    is_filled = True
-                elif pos.action == "SELL" and (high_price >= pos.entry_price or curr_close >= pos.entry_price):
-                    is_filled = True
+        now_ts = time.time()
+        is_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
 
-                if is_filled:
-                    store = _load_paper_store()
-                    uid = store._norm_user_id(pos.user_id)
-                    ustate = store.get_user_state(uid)
-                    if pos.id in ustate.positions:
-                        ustate.positions[pos.id].status = "OPEN"
-                        ustate.positions[pos.id].entry_ts = now_ts
-                    pos.status = "OPEN"
-                    pos.entry_ts = now_ts
-                    _save_paper_store(store)
-                    dir_emoji = "🟢 LONG" if pos.action == "BUY" else "🔴 SHORT"
-                    fill_msg = (
-                        f"🔔 <b>LIMIT ORDER FILLED!</b>\n\n"
-                        f"• <b>Asset:</b> <code>{pos.display_symbol}</code> ({dir_emoji})\n"
-                        f"• <b>Filled Price:</b> <code>{_fmt_price(pos.entry_price)}</code>\n"
-                        f"• <b>Take Profit (TP1):</b> <code>{_fmt_price(pos.tp1)}</code>\n"
-                        f"• <b>Stop Loss (SL):</b> <code>{_fmt_price(pos.sl)}</code>\n"
-                        f"• <b>Status:</b> ⚡ Position is now LIVE and tracking!"
-                    )
-                    alerts.append(fill_msg)
-                    if not is_pytest:
-                        try:
-                            from bot.telegram import send_telegram_message
-                            target_chat = pos.user_id if (pos.user_id and pos.user_id != "default") else None
-                            send_telegram_message(fill_msg, chat_id=target_chat)
-                        except Exception as exc:
-                            print(f"[PaperCheck] Error notifying fill for {pos.user_id}: {exc}")
-                    continue
-
-                # 2. Check if price touched TP1 before filling (CANCELLED / MISSED)
-                is_cancelled = False
-                if pos.action == "BUY" and (high_price >= pos.tp1 or curr_close >= pos.tp1):
-                    is_cancelled = True
-                elif pos.action == "SELL" and (low_price <= pos.tp1 or curr_close <= pos.tp1):
-                    is_cancelled = True
-
-                if is_cancelled:
-                    store = _load_paper_store()
-                    uid = store._norm_user_id(pos.user_id)
-                    ustate = store.get_user_state(uid)
-                    ustate.positions.pop(pos.id, None)
-                    _save_paper_store(store)
-                    cancel_msg = (
-                        f"🚫 <b>PENDING LIMIT CANCELLED</b>\n\n"
-                        f"• <b>Asset:</b> <code>{pos.display_symbol}</code> ({pos.action} LIMIT)\n"
-                        f"• <b>Reason:</b> Price reached Take Profit (<code>{_fmt_price(pos.tp1)}</code>) before filling limit entry (<code>{_fmt_price(pos.entry_price)}</code>).\n"
-                        f"• <b>Action:</b> Stale order safely cleared to protect capital."
-                    )
-                    alerts.append(cancel_msg)
-                    if not is_pytest:
-                        try:
-                            from bot.telegram import send_telegram_message
-                            target_chat = pos.user_id if (pos.user_id and pos.user_id != "default") else None
-                            send_telegram_message(cancel_msg, chat_id=target_chat)
-                        except Exception as exc:
-                            print(f"[PaperCheck] Error notifying cancellation for {pos.user_id}: {exc}")
-                    order_cancelled = True
-                    break
-
-                # Still waiting for fill on this candle
+        for pos in positions_to_check:
+            df = sym_dfs.get(pos.symbol)
+            if df is None or df.empty:
                 continue
 
-            # Long evaluation
-            if pos.action == "BUY":
-                if high_price >= pos.tp1 or curr_close >= pos.tp1:
-                    target_reason = "TP1_HIT"
-                    target_exit = pos.tp1
-                    break
-                elif low_price <= pos.sl or curr_close <= pos.sl:
-                    target_reason = "SL_HIT"
-                    target_exit = pos.sl
-                    break
+            # Slice all candles from the moment the trade was entered up to now so offline TP/SL hits are never missed
+            has_time_col = "time" in df.columns and pos.entry_ts > 0
+            if has_time_col:
+                try:
+                    entry_dt = pd.to_datetime(pos.entry_ts, unit="s", utc=True)
+                    entry_floor = entry_dt.floor("15min")
+                    time_utc = pd.to_datetime(df["time"], utc=True, errors="coerce")
+                    relevant_df = df[time_utc >= entry_floor]
+                    if relevant_df.empty:
+                        relevant_df = df.iloc[-1:]
+                except Exception:
+                    relevant_df = df.iloc[-1:]
+                    has_time_col = False
+            else:
+                relevant_df = df.iloc[-1:]
 
-            # Short evaluation
-            elif pos.action == "SELL":
-                if low_price <= pos.tp1 or curr_close <= pos.tp1:
-                    target_reason = "TP1_HIT"
-                    target_exit = pos.tp1
-                    break
-                elif high_price >= pos.sl or curr_close >= pos.sl:
-                    target_reason = "SL_HIT"
-                    target_exit = pos.sl
-                    break
+            target_reason = None
+            target_exit = None
+            order_cancelled = False
 
-        if order_cancelled:
-            continue
+            for _, row in relevant_df.iterrows():
+                curr_close = float(row["close"])
+                high_price = float(row.get("high", curr_close))
+                low_price = float(row.get("low", curr_close))
 
-        if target_reason and target_exit:
-            ok, alert_msg, _ = close_paper_trade(pos.id, target_exit, reason=target_reason, user_id=pos.user_id)
-            if ok and alert_msg:
-                alerts.append(alert_msg)
-                # Dispatch alert to owning user
-                if not is_pytest:
+                # Protect trades from pre-entry wicks on the opening candle (where candle start time < trade entry time)
+                row_dt = None
+                if has_time_col:
                     try:
-                        from bot.telegram import send_telegram_message
-                        target_chat = pos.user_id if (pos.user_id and pos.user_id != "default") else None
-                        send_telegram_message(alert_msg, chat_id=target_chat)
-                    except Exception as exc:
-                        print(f"[PaperCheck] Error notifying {pos.user_id}: {exc}")
+                        row_dt = pd.to_datetime(row["time"], utc=True)
+                        if pd.notna(row_dt) and row_dt < entry_dt:
+                            high_price = curr_close
+                            low_price = curr_close
+                    except Exception:
+                        row_dt = None
 
-    return alerts
+                if getattr(pos, "status", "OPEN") == "PENDING_LIMIT":
+                    # 1. Check if price touched the limit entry (FILLED)
+                    is_filled = False
+                    if pos.action == "BUY" and (low_price <= pos.entry_price or curr_close <= pos.entry_price):
+                        is_filled = True
+                    elif pos.action == "SELL" and (high_price >= pos.entry_price or curr_close >= pos.entry_price):
+                        is_filled = True
+
+                    if is_filled:
+                        fill_ts = float(row_dt.timestamp()) if (row_dt is not None and pd.notna(row_dt) and row_dt.timestamp() > pos.entry_ts) else now_ts
+                        store = _load_paper_store()
+                        uid = store._norm_user_id(pos.user_id)
+                        ustate = store.get_user_state(uid)
+                        if pos.id in ustate.positions:
+                            ustate.positions[pos.id].status = "OPEN"
+                            ustate.positions[pos.id].entry_ts = fill_ts
+                        pos.status = "OPEN"
+                        pos.entry_ts = fill_ts
+                        _save_paper_store(store)
+                        dir_emoji = "🟢 LONG" if pos.action == "BUY" else "🔴 SHORT"
+                        fill_msg = (
+                            f"🔔 <b>LIMIT ORDER FILLED!</b>\n\n"
+                            f"• <b>Asset:</b> <code>{pos.display_symbol}</code> ({dir_emoji})\n"
+                            f"• <b>Filled Price:</b> <code>{_fmt_price(pos.entry_price)}</code>\n"
+                            f"• <b>Take Profit (TP1):</b> <code>{_fmt_price(pos.tp1)}</code>\n"
+                            f"• <b>Stop Loss (SL):</b> <code>{_fmt_price(pos.sl)}</code>\n"
+                            f"• <b>Status:</b> ⚡ Position is now LIVE and tracking!"
+                        )
+                        alerts.append(fill_msg)
+                        if not is_pytest:
+                            try:
+                                from bot.telegram import send_telegram_message
+                                target_chat = pos.user_id if (pos.user_id and pos.user_id != "default") else None
+                                send_telegram_message(fill_msg, chat_id=target_chat)
+                            except Exception as exc:
+                                print(f"[PaperCheck] Error notifying fill for {pos.user_id}: {exc}")
+                        continue
+
+                    # 2. Check if price touched TP1 before filling (CANCELLED / MISSED)
+                    is_cancelled = False
+                    if pos.action == "BUY" and (high_price >= pos.tp1 or curr_close >= pos.tp1):
+                        is_cancelled = True
+                    elif pos.action == "SELL" and (low_price <= pos.tp1 or curr_close <= pos.tp1):
+                        is_cancelled = True
+
+                    if is_cancelled:
+                        store = _load_paper_store()
+                        uid = store._norm_user_id(pos.user_id)
+                        ustate = store.get_user_state(uid)
+                        if pos.id not in ustate.positions:
+                            order_cancelled = True
+                            break
+                        ustate.positions.pop(pos.id, None)
+                        _save_paper_store(store)
+                        cancel_msg = (
+                            f"🚫 <b>PENDING LIMIT CANCELLED</b>\n\n"
+                            f"• <b>Asset:</b> <code>{pos.display_symbol}</code> ({pos.action} LIMIT)\n"
+                            f"• <b>Reason:</b> Price reached Take Profit (<code>{_fmt_price(pos.tp1)}</code>) before filling limit entry (<code>{_fmt_price(pos.entry_price)}</code>).\n"
+                            f"• <b>Action:</b> Stale order safely cleared to protect capital."
+                        )
+                        alerts.append(cancel_msg)
+                        if not is_pytest:
+                            try:
+                                from bot.telegram import send_telegram_message
+                                target_chat = pos.user_id if (pos.user_id and pos.user_id != "default") else None
+                                send_telegram_message(cancel_msg, chat_id=target_chat)
+                            except Exception as exc:
+                                print(f"[PaperCheck] Error notifying cancellation for {pos.user_id}: {exc}")
+                        order_cancelled = True
+                        break
+
+                    # Still waiting for fill on this candle
+                    continue
+
+                # Conservative SL-first check when both SL & TP1 fall in the same candle range
+                if pos.action == "BUY":
+                    if low_price <= pos.sl or curr_close <= pos.sl:
+                        target_reason = "SL_HIT"
+                        target_exit = pos.sl
+                        break
+                    elif high_price >= pos.tp1 or curr_close >= pos.tp1:
+                        target_reason = "TP1_HIT"
+                        target_exit = pos.tp1
+                        break
+
+                elif pos.action == "SELL":
+                    if high_price >= pos.sl or curr_close >= pos.sl:
+                        target_reason = "SL_HIT"
+                        target_exit = pos.sl
+                        break
+                    elif low_price <= pos.tp1 or curr_close <= pos.tp1:
+                        target_reason = "TP1_HIT"
+                        target_exit = pos.tp1
+                        break
+
+            if order_cancelled:
+                continue
+
+            if target_reason and target_exit:
+                ok, alert_msg, _ = close_paper_trade(pos.id, target_exit, reason=target_reason, user_id=pos.user_id)
+                if ok and alert_msg:
+                    alerts.append(alert_msg)
+                    # Dispatch alert to owning user
+                    if not is_pytest:
+                        try:
+                            from bot.telegram import send_telegram_message
+                            target_chat = pos.user_id if (pos.user_id and pos.user_id != "default") else None
+                            send_telegram_message(alert_msg, chat_id=target_chat)
+                        except Exception as exc:
+                            print(f"[PaperCheck] Error notifying {pos.user_id}: {exc}")
+
+        return alerts
+    finally:
+        if cron_locked:
+            release_redis_lock("paper_cron_check")
 
 
 def get_status_report(user_id: str | int | None = None) -> tuple[str, dict | None]:
@@ -1260,9 +1326,12 @@ def _format_crypto_closed_lines(
         if t.pnl_usd > 0:
             res_badge = f"✅ WIN ({t.exit_reason})"
             p_icon = "🟢"
-        else:
+        elif t.pnl_usd < 0:
             res_badge = f"🛑 LOSS ({t.exit_reason})"
             p_icon = "🔴"
+        else:
+            res_badge = f"⚖️ BREAK-EVEN ({t.exit_reason})"
+            p_icon = "⚪"
         lines.append(
             f"   <b>{idx}. {t.display_symbol}</b> ({t.action}{lev_tag}) — <b>{res_badge}</b>\n"
             f"      ⏰ Taken: <code>{t_taken}</code>{conf_tag} | <code>{_fmt_price(t.entry_price)} → {_fmt_price(t.exit_price)}</code>\n"
@@ -1320,20 +1389,20 @@ def _format_crypto_pair_rankings(period_trades: list[PaperTradeHistory], period_
 
     sorted_pairs = sorted(pair_pnl.items(), key=lambda x: x[1], reverse=True)
     best_pairs = [p for p in sorted_pairs if p[1] > 0]
-    worst_pairs = [p for p in sorted_pairs if p[1] <= 0]
+    worst_pairs = sorted((p for p in sorted_pairs if p[1] < 0), key=lambda x: x[1])
 
     lines = ["🌟 <b>Top Performing Pairs:</b>"]
     if best_pairs:
         for sym, pnl in best_pairs[:3]:
-            lines.append(f"   • <b>{sym}</b>: 🟢 <b>+${pnl:,.2f}</b>")
+            lines.append(f"   • <b>{html.escape(str(sym))}</b>: 🟢 <b>+${pnl:,.2f}</b>")
     else:
         lines.append(f"   • <i>None with positive PnL {period_noun}</i>")
 
     lines.append("")
     lines.append("⚠️ <b>Underperforming Pairs:</b>")
     if worst_pairs:
-        for sym, pnl in worst_pairs[-3:]:
-            lines.append(f"   • <b>{sym}</b>: 🔴 <b>-${abs(pnl):,.2f}</b>")
+        for sym, pnl in worst_pairs[:3]:
+            lines.append(f"   • <b>{html.escape(str(sym))}</b>: 🔴 <b>-${abs(pnl):,.2f}</b>")
     else:
         lines.append(f"   • <i>None with negative PnL {period_noun} (100% Green!)</i>")
 
@@ -1373,7 +1442,7 @@ def _build_period_summary_report(
     if is_daily:
         period_trades = [
             h for h in ustate.history
-            if h.date_str == end_str or (h.entry_time and h.entry_time.startswith(end_str))
+            if _get_crypto_trade_date(h) == end_str
         ]
         lines = [
             "📈 <b>CRYPTO &amp; MEMECOIN — END-OF-DAY PERFORMANCE SUMMARY</b>",
@@ -1403,7 +1472,7 @@ def _build_period_summary_report(
         max_closed = 12
         period_noun = f"in the last {len(dates)} days"
 
-    open_positions = list(ustate.positions.values())
+    open_positions = list(ustate.positions.values()) if (not is_daily or end_str == today_utc_str) else []
 
     if not period_trades and not open_positions:
         lines.append(empty_msg)
@@ -1414,7 +1483,7 @@ def _build_period_summary_report(
 
     total_closed = len(period_trades)
     wins = [t for t in period_trades if t.pnl_usd > 0]
-    losses = [t for t in period_trades if t.pnl_usd <= 0]
+    losses = [t for t in period_trades if t.pnl_usd < 0]
     win_rate = (len(wins) / total_closed) * 100.0 if total_closed > 0 else 0.0
 
     period_pnl_usd = sum(t.pnl_usd for t in period_trades)
@@ -1506,16 +1575,30 @@ def close_all_open_trades(user_id: str | int | None = None) -> tuple[int, str]:
         return 0, "ℹ️ No open positions to close."
 
     count = 0
+    cancelled_count = 0
+    skipped_count = 0
     total_pnl = 0.0
     for pid, pos, uid in positions_to_close:
-        curr_price = pos.entry_price
-        if not os.getenv("PYTEST_CURRENT_TEST") or hasattr(fetch_live_candles, "mock_calls"):
+        if getattr(pos, "status", "OPEN") == "PENDING_LIMIT":
+            ok_c, _, _ = close_paper_trade(pid, pos.entry_price, reason="MANUAL_CLOSE", user_id=uid)
+            if ok_c:
+                cancelled_count += 1
+            continue
+
+        curr_price = None
+        if os.getenv("PYTEST_CURRENT_TEST") and not hasattr(fetch_live_candles, "mock_calls"):
+            curr_price = pos.entry_price
+        else:
             try:
                 df = fetch_live_candles(pos.symbol)
-                if not df.empty:
+                if df is not None and not df.empty:
                     curr_price = float(df.iloc[-1]["close"])
             except Exception:
-                pass
+                curr_price = None
+
+        if curr_price is None or curr_price <= 0:
+            skipped_count += 1
+            continue
 
         ok, _, report_data = close_paper_trade(pid, curr_price, reason="MANUAL_CLOSE", user_id=uid)
         if ok and report_data:
@@ -1523,5 +1606,10 @@ def close_all_open_trades(user_id: str | int | None = None) -> tuple[int, str]:
             total_pnl += report_data.get("pnl_usd", 0.0)
 
     pnl_sign = "+" if total_pnl >= 0 else ""
-    return count, f"✅ <b>Closed {count} active positions.</b> Total Realized PnL: <b>{pnl_sign}${total_pnl:,.2f}</b>"
+    parts = [f"✅ <b>Closed {count} active positions.</b> Total Realized PnL: <b>{pnl_sign}${total_pnl:,.2f}</b>"]
+    if cancelled_count:
+        parts.append(f"🚫 Cancelled <code>{cancelled_count}</code> pending limit order(s).")
+    if skipped_count:
+        parts.append(f"⚠️ Skipped <code>{skipped_count}</code> position(s) (live price unavailable).")
+    return count, " ".join(parts)
 

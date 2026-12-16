@@ -10,6 +10,7 @@ Provides real-time institutional metrics directly from Binance Spot & Futures AP
 import os
 from dataclasses import dataclass
 import html
+import threading
 import time
 import requests
 import pandas as pd
@@ -28,19 +29,34 @@ BINANCE_FUTURES_HOST = "https://fapi.binance.com"
 
 _SESSION = requests.Session()
 _SESSION.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0"})
+_THREAD_SESSIONS = threading.local()
+_BACKOFF_LOCK = threading.Lock()
 _HOST_BACKOFF_UNTIL: dict[str, float] = {}
+
+
+def _get_http_session() -> requests.Session:
+    if hasattr(_SESSION.get, "mock_calls"):
+        return _SESSION
+    sess = getattr(_THREAD_SESSIONS, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0"})
+        _THREAD_SESSIONS.session = sess
+    return sess
 
 
 def _is_host_backed_off(host: str) -> bool:
     if os.getenv("PYTEST_CURRENT_TEST"):
         return False
-    return time.time() < _HOST_BACKOFF_UNTIL.get(host, 0.0)
+    with _BACKOFF_LOCK:
+        return time.time() < _HOST_BACKOFF_UNTIL.get(host, 0.0)
 
 
 def _backoff_host(host: str, seconds: float = 180.0) -> None:
     if os.getenv("PYTEST_CURRENT_TEST"):
         return
-    _HOST_BACKOFF_UNTIL[host] = time.time() + seconds
+    with _BACKOFF_LOCK:
+        _HOST_BACKOFF_UNTIL[host] = max(_HOST_BACKOFF_UNTIL.get(host, 0.0), time.time() + seconds)
 
 
 def _backoff_binance_group(host: str, seconds: float = 180.0) -> None:
@@ -76,7 +92,8 @@ class BinanceSmartMoneyMetrics:
         if action == "BUY":
             if self.top_trader_long_pct is not None and self.top_trader_long_pct <= 42.0:
                 short_pct = 100.0 - self.top_trader_long_pct
-                return True, f"VETO: Top Trader Whales are heavily short ({short_pct:.1f}% short, L/S: {self.top_trader_ls_ratio:.2f})"
+                ls_str = f"{self.top_trader_ls_ratio:.2f}" if self.top_trader_ls_ratio is not None else "N/A"
+                return True, f"VETO: Top Trader Whales are heavily short ({short_pct:.1f}% short, L/S: {ls_str})"
             if self.funding_rate_pct is not None and self.funding_rate_pct >= 0.035:
                 return True, f"VETO: Funding rate overheated ({self.funding_rate_pct:+.4f}%), severe long liquidation cascade risk"
             if self.taker_buy_pct is not None and self.taker_buy_pct <= 38.0:
@@ -84,7 +101,8 @@ class BinanceSmartMoneyMetrics:
 
         elif action == "SELL":
             if self.top_trader_long_pct is not None and self.top_trader_long_pct >= 58.0:
-                return True, f"VETO: Top Trader Whales are heavily long ({self.top_trader_long_pct:.1f}% long, L/S: {self.top_trader_ls_ratio:.2f})"
+                ls_str = f"{self.top_trader_ls_ratio:.2f}" if self.top_trader_ls_ratio is not None else "N/A"
+                return True, f"VETO: Top Trader Whales are heavily long ({self.top_trader_long_pct:.1f}% long, L/S: {ls_str})"
             if self.funding_rate_pct is not None and self.funding_rate_pct <= -0.020:
                 return True, f"VETO: Funding rate deeply negative ({self.funding_rate_pct:+.4f}%), high risk of short squeeze"
             if self.taker_buy_pct is not None and self.taker_buy_pct >= 62.0:
@@ -95,15 +113,22 @@ class BinanceSmartMoneyMetrics:
 
 def get_binance_symbol_pair(symbol: str) -> tuple[str | None, str | None]:
     """
-    Returns (spot_symbol, futures_symbol) for a given internal symbol.
+    Returns (spot_symbol, futures_symbol) for a given internal symbol,
+    or (None, None) when the asset has no Binance mapping.
     """
     mapping = BINANCE_SYMBOLS.get(symbol)
     if mapping:
         return mapping.get("spot"), mapping.get("futures")
+    return None, None
 
-    # Clean generic fallback
-    clean = symbol.replace("_USD", "USDT").replace("_", "").upper()
-    return clean, clean
+
+def _scale_for_prefix(sym: str) -> tuple[float, float]:
+    s = str(sym or "").upper()
+    if s.startswith("1000000"):
+        return 1e-6, 1e6
+    if s.startswith("1000"):
+        return 1e-3, 1e3
+    return 1.0, 1.0
 
 
 def fetch_binance_klines(
@@ -117,56 +142,60 @@ def fetch_binance_klines(
     Tries multiple Binance endpoints for high availability.
     """
     spot_sym, fut_sym = get_binance_symbol_pair(symbol)
-    target_sym = spot_sym or fut_sym or symbol
+    if not spot_sym and not fut_sym:
+        raise RuntimeError(f"Symbol {symbol} is not mapped on Binance")
 
-    for host in ["https://data-api.binance.vision", "https://api.binance.com", "https://api1.binance.com", "https://api2.binance.com"]:
-        if _is_host_backed_off(host):
-            continue
-        try:
-            url = f"{host}/api/v3/klines"
-            res = _SESSION.get(
-                url,
-                params={"symbol": target_sym, "interval": interval, "limit": limit},
-                timeout=min(timeout, 1.8),
-            )
-            if res.status_code == 200:
-                raw_data = res.json()
-                if raw_data and isinstance(raw_data, list):
-                    is_1000x = str(target_sym).startswith("1000")
-                    p_scale = 0.001 if is_1000x else 1.0
-                    v_scale = 1000.0 if is_1000x else 1.0
-                    rows = []
-                    for item in raw_data:
-                        rows.append({
-                            "time": pd.to_datetime(item[0], unit="ms", utc=True),
-                            "open": float(item[1]) * p_scale,
-                            "high": float(item[2]) * p_scale,
-                            "low": float(item[3]) * p_scale,
-                            "close": float(item[4]) * p_scale,
-                            "volume": float(item[5]) * v_scale,
-                            "taker_buy_base_vol": float(item[9]) * v_scale,
-                            "taker_buy_quote_vol": float(item[10]),
-                        })
-                    df = pd.DataFrame(rows)
-                    return df.dropna().sort_values("time").reset_index(drop=True)
-            elif res.status_code == 400:
-                break
-            elif res.status_code == 451:
-                _backoff_binance_group(host, 300.0)
-                if "binance.com" in host:
+    sess = _get_http_session()
+    target_sym = spot_sym or fut_sym
+
+    if spot_sym:
+        for host in ["https://data-api.binance.vision", "https://api.binance.com", "https://api1.binance.com", "https://api2.binance.com"]:
+            if _is_host_backed_off(host):
+                continue
+            try:
+                url = f"{host}/api/v3/klines"
+                res = sess.get(
+                    url,
+                    params={"symbol": spot_sym, "interval": interval, "limit": limit},
+                    timeout=min(timeout, 1.8),
+                )
+                if res.status_code == 200:
+                    raw_data = res.json()
+                    if raw_data and isinstance(raw_data, list):
+                        p_scale, v_scale = _scale_for_prefix(spot_sym)
+                        rows = []
+                        for item in raw_data:
+                            rows.append({
+                                "time": pd.to_datetime(item[0], unit="ms", utc=True),
+                                "open": float(item[1]) * p_scale,
+                                "high": float(item[2]) * p_scale,
+                                "low": float(item[3]) * p_scale,
+                                "close": float(item[4]) * p_scale,
+                                "volume": float(item[5]) * v_scale,
+                                "taker_buy_base_vol": float(item[9]) * v_scale,
+                                "taker_buy_quote_vol": float(item[10]),
+                            })
+                        if rows:
+                            df = pd.DataFrame(rows)
+                            return df.dropna().sort_values("time").reset_index(drop=True)
+                elif res.status_code == 400:
                     break
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-            _backoff_binance_group(host, 180.0)
-            if "binance.vision" in host or "binance.com" in host:
-                break
-        except Exception:
-            continue
+                elif res.status_code in (418, 429, 451):
+                    _backoff_binance_group(host, 300.0)
+                    if "binance.com" in host:
+                        break
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                _backoff_binance_group(host, 180.0)
+                if "binance.vision" in host or "binance.com" in host:
+                    break
+            except Exception:
+                continue
 
     # Try Futures endpoint if Spot failed or pair is Futures-only
     if fut_sym and not _is_host_backed_off(BINANCE_FUTURES_HOST):
         try:
             url = f"{BINANCE_FUTURES_HOST}/fapi/v1/klines"
-            res = _SESSION.get(
+            res = sess.get(
                 url,
                 params={"symbol": fut_sym, "interval": interval, "limit": limit},
                 timeout=min(timeout, 1.5),
@@ -174,9 +203,7 @@ def fetch_binance_klines(
             if res.status_code == 200:
                 raw_data = res.json()
                 if raw_data and isinstance(raw_data, list):
-                    is_1000x = fut_sym.startswith("1000") and not (spot_sym and spot_sym.startswith("1000"))
-                    p_scale = 0.001 if is_1000x else 1.0
-                    v_scale = 1000.0 if is_1000x else 1.0
+                    p_scale, v_scale = _scale_for_prefix(fut_sym)
                     rows = []
                     for item in raw_data:
                         rows.append({
@@ -189,9 +216,10 @@ def fetch_binance_klines(
                             "taker_buy_base_vol": float(item[9]) * v_scale,
                             "taker_buy_quote_vol": float(item[10]),
                         })
-                    df = pd.DataFrame(rows)
-                    return df.dropna().sort_values("time").reset_index(drop=True)
-            elif res.status_code == 451:
+                    if rows:
+                        df = pd.DataFrame(rows)
+                        return df.dropna().sort_values("time").reset_index(drop=True)
+            elif res.status_code in (418, 429, 451):
                 _backoff_host(BINANCE_FUTURES_HOST, 300.0)
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
             _backoff_host(BINANCE_FUTURES_HOST, 180.0)
@@ -216,15 +244,18 @@ def fetch_binance_derivatives(symbol: str, timeout: float = 1.5) -> dict:
     if _is_host_backed_off(BINANCE_FUTURES_HOST):
         return {}
 
+    sess = _get_http_session()
     data: dict = {}
 
     # 1. Open Interest
     try:
         url_oi = f"{BINANCE_FUTURES_HOST}/fapi/v1/openInterest"
-        res_oi = _SESSION.get(url_oi, params={"symbol": fut_sym}, timeout=timeout)
+        res_oi = sess.get(url_oi, params={"symbol": fut_sym}, timeout=timeout)
         if res_oi.status_code == 200:
             data["open_interest"] = float(res_oi.json().get("openInterest", 0))
-        elif res_oi.status_code == 451:
+        elif res_oi.status_code == 400:
+            return {}
+        elif res_oi.status_code in (418, 429, 451):
             _backoff_host(BINANCE_FUTURES_HOST, 300.0)
             return {}
     except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
@@ -236,11 +267,13 @@ def fetch_binance_derivatives(symbol: str, timeout: float = 1.5) -> dict:
     # 2. Funding Rate
     try:
         url_fr = f"{BINANCE_FUTURES_HOST}/fapi/v1/fundingRate"
-        res_fr = _SESSION.get(url_fr, params={"symbol": fut_sym, "limit": 1}, timeout=timeout)
+        res_fr = sess.get(url_fr, params={"symbol": fut_sym, "limit": 1}, timeout=timeout)
         if res_fr.status_code == 200 and res_fr.json():
             fr_val = float(res_fr.json()[0].get("fundingRate", 0))
             data["funding_rate_pct"] = fr_val * 100
-        elif res_fr.status_code == 451:
+        elif res_fr.status_code == 400:
+            return data
+        elif res_fr.status_code in (418, 429, 451):
             _backoff_host(BINANCE_FUTURES_HOST, 300.0)
             return data
     except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
@@ -252,12 +285,12 @@ def fetch_binance_derivatives(symbol: str, timeout: float = 1.5) -> dict:
     # 3. Top Trader Long/Short Account Ratio
     try:
         url_ls = f"{BINANCE_FUTURES_HOST}/futures/data/topLongShortAccountRatio"
-        res_ls = _SESSION.get(url_ls, params={"symbol": fut_sym, "period": "15m", "limit": 1}, timeout=timeout)
+        res_ls = sess.get(url_ls, params={"symbol": fut_sym, "period": "15m", "limit": 1}, timeout=timeout)
         if res_ls.status_code == 200 and res_ls.json():
             item = res_ls.json()[0]
             data["top_trader_long_pct"] = float(item.get("longAccount", 0.5)) * 100
             data["top_trader_ls_ratio"] = float(item.get("longShortRatio", 1.0))
-        elif res_ls.status_code == 451:
+        elif res_ls.status_code in (418, 429, 451):
             _backoff_host(BINANCE_FUTURES_HOST, 300.0)
     except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
         _backoff_host(BINANCE_FUTURES_HOST, 180.0)

@@ -17,32 +17,34 @@ from bot.symbols import (
 )
 
 
+_INTERVAL_MAP_BINANCE = {
+    "1m": "1m", "1min": "1m",
+    "5m": "5m", "5min": "5m",
+    "15m": "15m", "15min": "15m",
+    "30m": "30m", "30min": "30m",
+    "1h": "1h", "1hour": "1h", "60m": "1h", "60min": "1h",
+    "4h": "4h", "4hour": "4h", "240m": "4h",
+    "1d": "1d", "1day": "1d", "d": "1d", "daily": "1d",
+}
+
+_INTERVAL_MAP_DEX = {
+    "1m": ("minute", 1), "1min": ("minute", 1),
+    "5m": ("minute", 5), "5min": ("minute", 5),
+    "15m": ("minute", 15), "15min": ("minute", 15),
+    "1h": ("hour", 1), "1hour": ("hour", 1), "60m": ("hour", 1), "60min": ("hour", 1),
+    "4h": ("hour", 4), "4hour": ("hour", 4), "240m": ("hour", 4),
+    "1d": ("day", 1), "1day": ("day", 1), "d": ("day", 1), "daily": ("day", 1),
+}
+
+
 def _map_interval_to_binance(interval: str) -> str:
-    s = interval.lower().strip()
-    if "15" in s:
-        return "15m"
-    if "5" in s:
-        return "5m"
-    if "1" in s and ("h" in s or "hour" in s):
-        return "1h"
-    if "4" in s and ("h" in s or "hour" in s):
-        return "4h"
-    if "d" in s or "day" in s:
-        return "1d"
-    return "15m"
+    s = str(interval or "15m").lower().strip().replace(" ", "")
+    return _INTERVAL_MAP_BINANCE.get(s, "15m")
 
 
 def _map_interval_to_dex(interval: str) -> tuple[str, int]:
-    s = interval.lower().strip()
-    if "4" in s and ("h" in s or "hour" in s):
-        return "hour", 4
-    if "1" in s and ("h" in s or "hour" in s):
-        return "hour", 1
-    if "d" in s or "day" in s:
-        return "day", 1
-    if "5" in s:
-        return "minute", 5
-    return "minute", 15
+    s = str(interval or "15m").lower().strip().replace(" ", "")
+    return _INTERVAL_MAP_DEX.get(s, ("minute", 15))
 
 
 def fetch_dex_candles(
@@ -69,6 +71,8 @@ def fetch_dex_candles(
 
     rows = []
     for item in raw_list:
+        if len(item) < 5:
+            continue
         rows.append({
             "time": pd.to_datetime(item[0], unit="s", utc=True),
             "open": float(item[1]),
@@ -77,6 +81,9 @@ def fetch_dex_candles(
             "close": float(item[4]),
             "volume": float(item[5]) if len(item) > 5 else 0.0,
         })
+
+    if not rows:
+        raise RuntimeError(f"Empty OHLCV rows from DEX for pool {pool_address}")
 
     data = pd.DataFrame(rows)
     return data.dropna().sort_values("time").reset_index(drop=True)
@@ -126,6 +133,9 @@ def fetch_gate_candles(gate_pair: str, interval: str = "15min", limit: int = 250
             "volume": float(item[6]) if len(item) > 6 else 0.0,
         })
 
+    if not rows:
+        raise RuntimeError(f"Empty OHLCV rows from Gate.io for {gate_pair}")
+
     data = pd.DataFrame(rows)
     return data.dropna().sort_values("time").reset_index(drop=True)
 
@@ -138,7 +148,10 @@ def fetch_live_candles(symbol: str, interval: str = "15min", outputsize: int = 2
     if symbol in DEX_POOLS:
         network, pool = DEX_POOLS[symbol]
         try:
-            return fetch_dex_candles(network, pool, aggregate=agg, limit=outputsize, timeframe=tf)
+            dex_df = fetch_dex_candles(network, pool, aggregate=agg, limit=outputsize, timeframe=tf)
+            if dex_df is not None and len(dex_df) >= 10:
+                return dex_df
+            raise RuntimeError(f"Insufficient DEX candle rows ({0 if dex_df is None else len(dex_df)})")
         except Exception as dex_err:
             fallback = Path("data") / f"{symbol.lower()}.csv"
             if fallback.exists():

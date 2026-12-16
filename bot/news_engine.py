@@ -100,7 +100,7 @@ SYMBOL_KEYWORD_MAP = {
     "ETH_USD": ["ethereum", "eth", "vitalik", "erc-20", "erc20", "layer 2", "l2"],
     "SOL_USD": ["solana", "sol", "raydium", "pump.fun", "jupiter", "phantom"],
     "TRUMP_USD": ["trump", "donald trump", "white house", "maga", "presidential", "executive order"],
-    "PEOPLE_USD": ["constitution", "people", "dao", "election", "campaign"],
+    "PEOPLE_USD": ["constitutiondao", "people token", "$people"],
     "DOGE_USD": ["doge", "dogecoin", "elon", "musk", "d.o.g.e", "department of government efficiency"],
     "FLOKI_USD": ["floki", "valhalla", "floki inu"],
     "XRP_USD": ["xrp", "ripple", "garlinghouse", "sec vs ripple"],
@@ -117,9 +117,9 @@ SYMBOL_KEYWORD_MAP = {
     "MOG_USD": ["mog", "mog coin"],
     "BNB_USD": ["binance", "bnb", "cz", "changpeng zhao"],
     "AVAX_USD": ["avalanche", "avax"],
-    "LINK_USD": ["chainlink", "link", "oracle"],
+    "LINK_USD": ["chainlink", "link token", "$link", "ccip"],
     "SUI_USD": ["sui", "mysten labs"],
-    "NEAR_USD": ["near protocol", "near"],
+    "NEAR_USD": ["near protocol", "near token", "$near"],
     "LTC_USD": ["litecoin", "ltc"],
     "ADA_USD": ["cardano", "ada", "hoskinson"],
     "ELON_USD": ["dogelon", "elon mars"],
@@ -222,10 +222,11 @@ def fetch_latest_news(limit: int = 15, force_refresh: bool = False) -> list[News
         return _NEWS_CACHE[:limit]
 
     with _NEWS_LOCK:
+        now = time.time()
         if not force_refresh and (now - _NEWS_CACHE_TIME) < 120.0 and _NEWS_CACHE:
             return _NEWS_CACHE[:limit]
 
-        _NEWS_CACHE_TIME = now
+        fetch_depth = max(limit, 25)
         rss_feeds = [
             ("CoinTelegraph", "https://cointelegraph.com/rss"),
             ("Decrypt", "https://decrypt.co/feed"),
@@ -244,7 +245,7 @@ def fetch_latest_news(limit: int = 15, force_refresh: bool = False) -> list[News
                 root = ET.fromstring(res.content)
                 items = root.findall(".//item")
 
-                for item in items[:limit]:
+                for item in items[:fetch_depth]:
                     title_elem = item.find("title")
                     title = title_elem.text.strip() if title_elem is not None and title_elem.text else ""
 
@@ -293,14 +294,15 @@ def fetch_latest_news(limit: int = 15, force_refresh: bool = False) -> list[News
             except Exception:
                 continue
 
-    impact_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
-    articles.sort(key=lambda a: impact_order.get(a.impact_level, 4))
-    if articles:
-        _NEWS_CACHE = articles
-    elif _NEWS_CACHE:
-        return _NEWS_CACHE[:limit]
+        impact_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+        articles.sort(key=lambda a: (impact_order.get(a.impact_level, 4), -(a.published_ts or 0.0)))
+        if articles:
+            _NEWS_CACHE = articles
+            _NEWS_CACHE_TIME = time.time()
+        elif _NEWS_CACHE:
+            return _NEWS_CACHE[:limit]
 
-    return articles[:limit]
+        return articles[:limit]
 
 
 def get_asset_catalyst(symbol: str, max_age_seconds: int = 43200) -> tuple[str, int, str] | None:
