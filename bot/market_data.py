@@ -53,13 +53,14 @@ def fetch_dex_candles(
     aggregate: int = 15,
     limit: int = 250,
     timeframe: str = "minute",
+    timeout: float = 2.5,
 ) -> pd.DataFrame:
     url = f"https://api.geckoterminal.com/api/v2/networks/{network}/pools/{pool_address}/ohlcv/{timeframe}"
     response = requests.get(
         url,
         params={"aggregate": aggregate, "limit": min(limit, 1000)},
         headers={"Accept": "application/json"},
-        timeout=4.0,
+        timeout=timeout,
     )
     if not response.ok:
         raise RuntimeError(f"HTTP {response.status_code} from GeckoTerminal for pool {pool_address}")
@@ -89,7 +90,7 @@ def fetch_dex_candles(
     return data.dropna().sort_values("time").reset_index(drop=True)
 
 
-def fetch_gate_candles(gate_pair: str, interval: str = "15min", limit: int = 250) -> pd.DataFrame:
+def fetch_gate_candles(gate_pair: str, interval: str = "15min", limit: int = 250, timeout: float = 2.5) -> pd.DataFrame:
     """
     Fetches OHLCV candlesticks from Gate.io public Spot REST API.
     Gate format per bar: [timestamp_s, quote_vol, close, high, low, open, base_vol, is_closed].
@@ -103,13 +104,13 @@ def fetch_gate_candles(gate_pair: str, interval: str = "15min", limit: int = 250
                 url,
                 params={"currency_pair": gate_pair, "interval": g_interval, "limit": min(limit, 1000)},
                 headers={"Accept": "application/json"},
-                timeout=5.0,
+                timeout=timeout,
             )
             if response.ok:
                 break
         except requests.exceptions.Timeout:
             if attempt == 0:
-                time.sleep(0.25)
+                time.sleep(0.15)
                 continue
             raise
     if response is None or not response.ok:

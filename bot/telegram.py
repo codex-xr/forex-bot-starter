@@ -148,8 +148,8 @@ def register_telegram_commands() -> dict:
     """
     user_commands = [
         {"command": "menu", "description": "📱 Main Menu (Crypto & Prediction Menus)"},
-        {"command": "kalshi", "description": "🔮 Scan Top 5 Kalshi Picks (Goat Funded)"},
-        {"command": "poly", "description": "🔮 Scan Top 5 Kalshi Predictions"},
+        {"command": "kalshi", "description": "🔮 Scan Top 10 Kalshi Picks (Goat Funded)"},
+        {"command": "poly", "description": "🔮 Scan Top 10 Kalshi (5 Sports + 5 Mix)"},
         {"command": "pstatus", "description": "📊 Active Kalshi Bets & Live PnL"},
         {"command": "psummary", "description": "🔮 Kalshi 24h PnL Summary"},
         {"command": "pweekly", "description": "🔮 Kalshi 7-Day PnL Summary"},
@@ -180,8 +180,8 @@ def register_telegram_commands() -> dict:
     admin_commands = [
         {"command": "menu", "description": "📱 Main Menu (Crypto & Prediction Menus)"},
         {"command": "admin", "description": "👑 Master Admin Control Panel"},
-        {"command": "kalshi", "description": "🔮 Scan Top 5 Kalshi Picks (Goat Funded)"},
-        {"command": "poly", "description": "🔮 Scan Top 5 Kalshi Predictions"},
+        {"command": "kalshi", "description": "🔮 Scan Top 10 Kalshi Picks (Goat Funded)"},
+        {"command": "poly", "description": "🔮 Scan Top 10 Kalshi (5 Sports + 5 Mix)"},
         {"command": "pstatus", "description": "📊 Active Kalshi Bets & Live PnL"},
         {"command": "psummary", "description": "🔮 Kalshi 24h PnL Summary"},
         {"command": "pweekly", "description": "🔮 Kalshi 7-Day PnL Summary"},

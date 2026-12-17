@@ -759,5 +759,131 @@ class TestKalshiSignalTrapGuards:
                 "https://kalshi.com/markets/kxnflgame/nfl-game/kxnflgame-26dec26cinind",
             }
 
+    def test_scan_10_slots_5_sports_plus_5_diversified(self):
+        # Build 7 distinct liquid Sports matchups + 7 diverse non-Sports across 5 categories
+        sports_markets = []
+        teams = [("BUF", "NE"), ("KC", "LV"), ("DAL", "PHI"), ("LAL", "BOS"), ("MIA", "NYK"), ("SF", "SEA"), ("DEN", "MIN")]
+        for idx, (t1, t2) in enumerate(teams):
+            sports_markets.append({
+                **SAMPLE_MARKET_RAW,
+                "ticker": f"KXNFLGAME-26DEC2{idx}{t1}{t2}-{t1}",
+                "event_ticker": f"KXNFLGAME-26DEC2{idx}{t1}{t2}",
+                "_series_ticker": "KXNFLGAME",
+                "_event_category": "Sports",
+                "_event_title": f"{t1} vs {t2}",
+                "title": f"{t1} wins",
+                "yes_sub_title": t1,
+                "strike_type": "",
+                "yes_bid_dollars": "0.3900",
+                "yes_ask_dollars": "0.4000",
+                "volume_24h_fp": str(250000.0 - idx * 10000.0),
+                "open_interest_fp": "120000.0",
+                "oneHourPriceChange": -0.015,
+                "oneDayPriceChange": -0.05,
+                "oneWeekPriceChange": -0.08,
+            })
+
+        diverse_specs = [
+            ("KXBTCY-27JAN01-T90000", "KXBTCY-27JAN01", "Bitcoin price at the end of 2026", "$90,000 or above", "Crypto", 180000.0),
+            ("KXETHD-26DEC20-T3500", "KXETHD-26DEC20", "ETH price on Dec 20, 2026?", "$3,500 or above", "Crypto", 160000.0),
+            ("KXFEDDECISION-27JAN-C25", "KXFEDDECISION-27JAN", "Fed decision in Jan 2027?", "Cut 25bps", "Economics", 900.0),
+            ("KXGDP-27JAN28-05", "KXGDP-27JAN28", "US real GDP growth in Q4 2026?", "Above 0.5%", "Economics", 750.0),
+            ("KXSENATE-26NOV-REP", "KXSENATE-26NOV", "Control of U.S. Senate?", "Republican Party", "Politics", 1200.0),
+            ("KXOSCAR-27MAR-PIC", "KXOSCAR-27MAR", "Best Picture Oscar winner?", "Hamnet", "Culture", 800.0),
+            ("KXAI-27JAN-GPT", "KXAI-27JAN", "Top AI model on Dec 31?", "OpenAI", "Science and Technology", 650.0),
+        ]
+        diverse_markets = []
+        for tick, ev, ev_t, sub, cat, vol in diverse_specs:
+            diverse_markets.append({
+                "ticker": tick,
+                "event_ticker": ev,
+                "_event_title": ev_t,
+                "_event_category": cat,
+                "title": f"Will {sub} happen in {ev_t}?",
+                "yes_sub_title": sub,
+                "status": "active",
+                "yes_bid_dollars": "0.5600",
+                "yes_ask_dollars": "0.5750",
+                "yes_bid_size_fp": "100.0",
+                "yes_ask_size_fp": "100.0",
+                "volume_24h_fp": str(vol),
+                "open_interest_fp": "5000.0",
+                "oneHourPriceChange": 0.005,
+                "oneDayPriceChange": 0.018,
+                "oneWeekPriceChange": 0.03,
+            })
+
+        # Mock /events enrichment & spot checks aren't needed since _event_title & candles are already present
+        with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
+             patch("bot.polymarket_engine.fetch_raw_kalshi_markets", return_value=sports_markets + diverse_markets):
+            msg, picks = scan_kalshi_signals(query="", limit=10, min_confidence=65, user_id=777088, bet_size=10.0)
+
+        assert len(picks) == 10
+        assert sum(1 for p in picks if p.category == "Sports") == 5
+        assert all(p.category == "Sports" for p in picks[:5])
+        non_sports = picks[5:]
+        assert len(non_sports) == 5
+        non_sports_cats = [p.category for p in non_sports]
+        assert len(set(non_sports_cats)) >= 4
+        assert "TOP 10 PICKS (5 Sports + 5 Diversified)" in msg
+        assert "Search on Goat Funded:" in msg
+
+    def test_goat_funded_naming_strips_markdown_and_filters_micro_series(self):
+        gdp_raw = {
+            "ticker": "KXGDP-27JAN28-05",
+            "event_ticker": "KXGDP-27JAN28",
+            "_event_title": "US real GDP growth in Q4 2026?",
+            "_event_category": "Economics",
+            "title": "Will **real GDP** increase by >0.5% in Q4 2026?",
+            "yes_sub_title": "Above 0.5%",
+            "strike_type": "greater",
+            "status": "active",
+            "yes_bid_dollars": "0.5600",
+            "yes_ask_dollars": "0.5700",
+            "volume_24h_fp": "45000.00",
+            "open_interest_fp": "22000.00",
+            "oneHourPriceChange": 0.01,
+            "oneDayPriceChange": 0.03,
+            "oneWeekPriceChange": 0.04,
+        }
+        sig = evaluate_kalshi_market(gdp_raw, check_crypto_live=False)
+        assert sig is not None
+        assert sig.event_title == "US real GDP growth in Q4 2026?"
+        assert sig.option_label == "Above 0.5%"
+        rendered = sig.to_message(index=1, bet_size=10.0)
+        assert "**" not in rendered
+        assert "Search on Goat Funded:" in rendered
+        assert "US real GDP growth in Q4 2026?" in rendered
+        assert "<b>Option:</b> <code>Above 0.5%</code>" in rendered
+
+        micro_15m = dict(SAMPLE_MARKET_RAW, ticker="KXBTC15M-26DEC16-T90000", event_ticker="KXBTC15M-26DEC16")
+        weather_hi = dict(SAMPLE_MARKET_RAW, ticker="KXHIGHNY-26DEC17-T45", event_ticker="KXHIGHNY-26DEC17", title="High temp in NYC above 45?", _event_category="Climate and Weather")
+        with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
+             patch("bot.polymarket_engine.fetch_raw_kalshi_markets", return_value=[micro_15m, weather_hi, gdp_raw]):
+            _, default_picks = scan_kalshi_signals(query="", limit=10, min_confidence=65, user_id=777089)
+        assert [p.market_id for p in default_picks] == ["KXGDP-27JAN28-05"]
+
+        with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
+             patch("bot.polymarket_engine.fetch_raw_kalshi_markets", return_value=[weather_hi]):
+            _, weather_picks = scan_kalshi_signals(query="weather", limit=10, min_confidence=65, user_id=777090)
+        assert [p.market_id for p in weather_picks] == ["KXHIGHNY-26DEC17-T45"]
+
+    def test_poly_handler_requests_10_picks_and_pairs_buttons(self):
+        from bot.access_control import ADMIN_CHAT_ID
+        from bot.telegram_commands import handle_message
+        fake_picks = []
+        for i in range(1, 11):
+            sig = evaluate_kalshi_market(dict(SAMPLE_MARKET_RAW, ticker=f"KXCPI-26DEC-{i}", event_ticker=f"KXCPI-26DEC-{i}"), check_crypto_live=False)
+            fake_picks.append(sig)
+        with patch("bot.telegram_commands.send_telegram_message") as mock_send, \
+             patch("bot.telegram_commands.scan_polymarket_signals", return_value=("🔮 Mock 10 Picks", fake_picks)) as mock_scan:
+            handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/poly"})
+            assert mock_scan.call_args[1]["limit"] == 10
+            kb = mock_send.call_args_list[-1][1]["reply_markup"]["inline_keyboard"]
+            # First 5 rows are 2 bet buttons each (10 total)
+            assert sum(len(row) for row in kb[:5]) == 10
+            assert all(len(row) == 2 for row in kb[:5])
+
+
 
 

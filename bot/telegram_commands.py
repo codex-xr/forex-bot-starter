@@ -170,7 +170,7 @@ def get_poly_menu_keyboard(is_admin_user: bool = False) -> dict:
     """Builds interactive Telegram inline buttons for the Kalshi Prediction Menu."""
     keyboard = [
         [
-            {"text": "🔮 Scan Top 5 Kalshi (/poly)", "callback_data": "/poly"},
+            {"text": "🔮 Scan Top 10 Kalshi (/poly)", "callback_data": "/poly"},
         ],
         [
             {"text": "🚀 Crypto (/poly crypto)", "callback_data": "/poly crypto"},
@@ -292,7 +292,7 @@ POLY_MENU_TEXT = """🔮 <b>Kalshi Prediction Signal Menu (Goat Funded)</b>
 Tap any button below or use the simple commands:
 
 🎯 <b>Prediction Commands:</b>
-• <code>/kalshi</code> or <code>/poly</code> — Scan Top 5 highest-confidence Kalshi predictions (or <code>/poly crypto</code>, <code>/poly sports</code>, <code>/poly macro</code>)
+• <code>/kalshi</code> or <code>/poly</code> — Scan Top 10 Goat Funded-matched Kalshi predictions (5 Sports + 5 Diversified, or filter e.g. <code>/poly crypto</code>, <code>/poly sports</code>, <code>/poly macro</code>)
 • <code>/polybet &lt;amount&gt;</code> — Set bet amount per prediction (default: <code>$10</code>)
 • <code>/penter &lt;number&gt;</code> — Enter a prediction from your scan (e.g. <code>/penter 1</code>) or tap the <b>Enter Bet</b> button under any signal
 • <code>/pstatus</code> — View active predictions, live Kalshi odds &amp; floating profit/loss
@@ -1143,20 +1143,26 @@ def handle_message(message: dict) -> None:
                 bet_amt = psettings.get("bet_size_usd", 10.0)
                 scan_msg, picks = scan_polymarket_signals(
                     query=topic,
-                    limit=5,
+                    limit=10,
                     min_confidence=70,
                     user_id=actor_id,
                     bet_size=bet_amt,
                 )
                 buttons = []
+                bet_row = []
                 for idx, sig in enumerate(picks, start=1):
-                    btn_label = f"🎯 Enter #{idx}: {sig.action} @ {sig.entry_price * 100:.0f}¢ (${bet_amt:g})"
+                    btn_label = f"🎯 #{idx}: {sig.action} @ {sig.entry_price * 100:.0f}¢ (${bet_amt:g})"
                     cb_val = f"poly_enter:{sig.market_id}:{sig.side}"
                     if len(cb_val.encode("utf-8")) > 64:
                         cb_val = f"poly_enter:{sig.market_id}"
                     if len(cb_val.encode("utf-8")) > 64:
                         cb_val = f"poly_enter:{idx}"
-                    buttons.append([{"text": btn_label, "callback_data": cb_val}])
+                    bet_row.append({"text": btn_label, "callback_data": cb_val})
+                    if len(bet_row) == 2:
+                        buttons.append(bet_row)
+                        bet_row = []
+                if bet_row:
+                    buttons.append(bet_row)
 
                 buttons.append([
                     {"text": "📊 Active Bets (/pstatus)", "callback_data": "/pstatus"},

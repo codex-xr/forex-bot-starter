@@ -369,9 +369,13 @@ def open_poly_trade(
     _save_poly_store(store)
 
     side_emoji = "🟢" if signal.side == "YES" else "🔴"
+    gf_search = str(getattr(signal, "event_title", "") or signal.question).strip()
+    gf_opt = str(getattr(signal, "option_label", "") or getattr(signal, "group_item", "") or "").strip()
+    opt_line = f"• <b>Goat Funded Option:</b> <code>{html.escape(gf_opt)}</code>\n" if (gf_opt and gf_opt.lower() != gf_search.lower()) else ""
     msg = (
         f"🎯 <b>KALSHI PAPER BET OPENED!</b>\n\n"
-        f"📌 <b>{html.escape(signal.question)}</b>\n"
+        f"📌 <b>{html.escape(gf_search)}</b>\n"
+        f"{opt_line}"
         f"• <b>Ticker:</b> <code>{html.escape(signal.market_id)}</code>\n"
         f"• <b>Pick:</b> {side_emoji} <b>BUY {signal.side}</b> (<code>{signal.confidence}%</code> Confidence)\n"
         f"• <b>Bet Amount:</b> <code>${bet_amt:,.2f}</code> (<code>{shares:.2f} shares</code>)\n"
@@ -608,11 +612,11 @@ def get_poly_status_report(user_id: int | str | None = None) -> tuple[str, dict 
             f"• <b>Wallet Balance:</b> <code>${ustate.virtual_balance:,.2f}</code>\n"
             f"• <b>Bet Size Per Pick:</b> <code>${ustate.bet_size_usd:,.2f}</code>\n\n"
             f"<i>You currently have no open predictions.</i>\n"
-            f"Send <code>/kalshi</code> (or <code>/poly</code>) to scan the Top 5 high-confidence picks!"
+            f"Send <code>/kalshi</code> (or <code>/poly</code>) to scan the Top 10 high-confidence picks!"
         )
         kb = {
             "inline_keyboard": [
-                [{"text": "🔮 Scan Top 5 Kalshi (/poly)", "callback_data": "/poly"}],
+                [{"text": "🔮 Scan Top 10 Kalshi (/poly)", "callback_data": "/poly"}],
                 [
                     {"text": "📈 Daily Summary (/psummary)", "callback_data": "/psummary"},
                     {"text": "🗓️ 7-Day PnL (/pweekly)", "callback_data": "/pweekly"},
@@ -838,7 +842,7 @@ def _build_poly_summary_keyboard(is_daily: bool) -> dict:
             top_row,
             [
                 {"text": "📊 Active Bets (/pstatus)", "callback_data": "/pstatus"},
-                {"text": "🔮 Scan Top 5 (/poly)", "callback_data": "/poly"},
+                {"text": "🔮 Scan Top 10 (/poly)", "callback_data": "/poly"},
             ],
             [
                 {"text": "💼 Prediction Wallet (/pwallet)", "callback_data": "/pwallet"},

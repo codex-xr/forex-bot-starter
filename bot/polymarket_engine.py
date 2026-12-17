@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
 import html
 import json
@@ -78,6 +78,14 @@ _SECTION_TAG_MAP: dict[str, tuple[list[str], str, list[str]]] = {
             "ufc", "mma", "fighter", "bout", "knockout",
         ],
     ),
+    "entertainment": (
+        ["KXOSCAR", "KXGRAMMY", "KXEMMY", "KXBOX"],
+        "Entertainment",
+        [
+            "entertainment", "culture", "movie", "film", "oscar", "grammy",
+            "emmy", "box office", "netflix", "album", "song", "taylor swift", "award",
+        ],
+    ),
 }
 
 _BROAD_SECTION_ALIASES: set[str] = {
@@ -86,7 +94,39 @@ _BROAD_SECTION_ALIASES: set[str] = {
     "trump", "donald trump", "maga",
     "politics", "political", "election", "elections", "geopolitics",
     "macro", "finance", "economy", "economics", "stocks", "weather",
+    "entertainment", "culture", "movies", "awards",
 }
+
+_NON_GOAT_FUNDED_PREFIXES: tuple[str, ...] = (
+    "KXBTC15M", "KXETH15M", "KXSOL15M", "KXXRP15M", "KXDOGE15M",
+    "KXMENTION", "KXTRUMPSAY", "KXSPEECH", "KXRT",
+    "KXHIGH", "KXLOW", "KXRAIN", "KXSNOW",
+)
+
+
+def _strip_market_md(text: str) -> str:
+    """Remove inline markdown emphasis (**bold**, __underline__) from API titles."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"(\*\*|__)", "", str(text))
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def _is_goat_funded_series_allowed(raw: dict, query: str = "") -> bool:
+    """Exclude hyper-niche micro/weather/mention contracts absent from Goat Funded unless asked."""
+    tick_u = str(raw.get("ticker") or raw.get("id") or "").upper()
+    ev_u = str(raw.get("event_ticker") or "").upper()
+    ser_u = str(raw.get("_series_ticker") or raw.get("series_ticker") or "").upper()
+    if tick_u.startswith("KXMVECROSS") or raw.get("mve_collection_ticker"):
+        return False
+    q_low = query.strip().lower()
+    if any(k in q_low for k in ("weather", "temperature", "rain", "snow", "climate", "rotten", "mention", "15m")):
+        return True
+    return not (
+        tick_u.startswith(_NON_GOAT_FUNDED_PREFIXES)
+        or ev_u.startswith(_NON_GOAT_FUNDED_PREFIXES)
+        or ser_u.startswith(_NON_GOAT_FUNDED_PREFIXES)
+    )
 
 _SOCCER_KEYWORDS: tuple[str, ...] = (
     "football", "soccer", "premier league", "champions league", "europa league",
@@ -114,6 +154,8 @@ def _resolve_section_key(query: str) -> str | None:
         return "weather"
     if q in ("macro", "finance", "economy", "economics", "fed", "stocks"):
         return "macro"
+    if q in ("entertainment", "culture", "movies", "awards"):
+        return "entertainment"
     return None
 
 
@@ -177,7 +219,12 @@ def _load_recent_signals_from_cloud(uid_key: str) -> list["PolymarketSignal"]:
             raw = res.json().get("result")
             if isinstance(raw, str):
                 items = json.loads(raw)
-                return [PolymarketSignal(**item) for item in items if isinstance(item, dict)]
+                valid_fields = {f.name for f in fields(PolymarketSignal)}
+                return [
+                    PolymarketSignal(**{k: v for k, v in item.items() if k in valid_fields})
+                    for item in items
+                    if isinstance(item, dict)
+                ]
     except Exception:
         pass
     return []
@@ -289,6 +336,7 @@ class PolymarketSignal:
     event_ticker: str = ""
     series_ticker: str = ""
     series_title: str = ""
+    option_label: str = ""
 
     @property
     def url(self) -> str:
@@ -321,11 +369,16 @@ class PolymarketSignal:
 
     def to_message(self, index: int | None = None, bet_size: float = 10.0) -> str:
         idx_prefix = f"#{index} " if index is not None else ""
-        safe_q = html.escape(self.question)
         safe_cat = html.escape(self.category)
         safe_reason = html.escape(self.reason)
-        safe_event = html.escape(self.event_title or self.question)
-        safe_group = html.escape(self.group_item)
+        raw_event = _strip_market_md(self.event_title or self.question)
+        raw_opt = _strip_market_md(self.option_label or self.group_item)
+        if raw_opt and raw_event.lower().endswith(f"({raw_opt.lower()})"):
+            display_event = raw_event[: -(len(raw_opt) + 2)].strip() or raw_event
+        else:
+            display_event = raw_event
+        safe_event = html.escape(display_event)
+        safe_opt = html.escape(raw_opt)
         safe_ticker = html.escape(self.market_id)
 
         entry_cents = self.entry_price * 100.0
@@ -344,15 +397,15 @@ class PolymarketSignal:
         side_emoji = "🟢" if self.side == "YES" else "🔴"
 
         safe_url = html.escape(self.url, quote=True)
-        if self.group_item and self.event_title and self.event_title.lower() != self.question.lower():
+        if safe_opt and raw_opt.lower() != display_event.lower():
             location_lines = (
-                f"🔍 <b>Find on Kalshi / Goat Funded:</b> <a href=\"{safe_url}\">{safe_event} ↗</a>\n"
-                f"📌 <b>Contract Option:</b> <code>{safe_group}</code> ({safe_q})\n"
+                f"🔍 <b>Search on Goat Funded:</b> <a href=\"{safe_url}\">{safe_event} ↗</a>\n"
+                f"📌 <b>Option:</b> <code>{safe_opt}</code>\n"
             )
-            action_line = f"🎯 <b>Action:</b> {side_emoji} <b>{html.escape(self.action)}</b> on <code>{safe_group}</code>\n"
+            action_line = f"🎯 <b>Action:</b> {side_emoji} <b>{html.escape(self.action)}</b> on <code>{safe_opt}</code>\n"
         else:
             location_lines = (
-                f"🔍 <b>Find on Kalshi / Goat Funded:</b> <a href=\"{safe_url}\">{safe_q} ↗</a>\n"
+                f"🔍 <b>Search on Goat Funded:</b> <a href=\"{safe_url}\">{safe_event} ↗</a>\n"
             )
             action_line = f"🎯 <b>Action:</b> {side_emoji} <b>{html.escape(self.action)}</b>\n"
 
@@ -395,6 +448,8 @@ def _detect_category(question: str, raw_market: dict) -> str:
             return "Weather & Climate"
         if cat_field.lower() in ("entertainment", "culture", "mentions"):
             return "Entertainment"
+        if cat_field.lower() in ("science and technology", "tech & science", "science & tech"):
+            return "Science & Tech"
         return cat_field
 
     if any(k in q_combined for k in ("bitcoin", "btc", "ethereum", "eth", "solana", "sol", "crypto", "xrp", "doge", "satoshi", "kxbtc", "kxeth", "kxsol")):
@@ -407,6 +462,8 @@ def _detect_category(question: str, raw_market: dict) -> str:
         return "Economics & Macro"
     if any(k in q_combined for k in ("temperature", "rain", "snow", "kxhigh", "kxlow", "weather")):
         return "Weather & Climate"
+    if any(k in q_combined for k in ("anthropic", "openai", "openrouter", "chatgpt", "claude", "spacex", "kxanthshare", "kxopenshare")):
+        return "Science & Tech"
     return "Trending Events"
 
 
@@ -445,6 +502,74 @@ def _extract_target_price(question: str) -> float | None:
     return targets[0] if targets else None
 
 
+def _fetch_and_cache_crypto_spot(target_sym: str) -> tuple[str, float, float, float] | None:
+    """Fetch live spot candles for `target_sym` and cache computed trend metrics."""
+    now_ts = time.time()
+    cached = _CRYPTO_SPOT_CACHE.get(target_sym)
+    if cached and (now_ts - cached[0]) < 120.0:
+        return cached[1]
+    try:
+        from bot.market_data import fetch_gate_candles, fetch_live_candles
+        from bot.signal_engine import compute_indicators, htf_bias
+        from bot.symbols import GATE_SYMBOLS
+
+        candles = None
+        if target_sym in GATE_SYMBOLS:
+            try:
+                g_df = fetch_gate_candles(GATE_SYMBOLS[target_sym], interval="15min", limit=90, timeout=2.5)
+                if g_df is not None and len(g_df) >= 30:
+                    candles = g_df
+            except Exception:
+                candles = None
+        if candles is None or len(candles) < 30:
+            candles = fetch_live_candles(target_sym, outputsize=90)
+        if candles is None or len(candles) < 30:
+            _CRYPTO_SPOT_CACHE[target_sym] = (now_ts, None)
+            return None
+        df = compute_indicators(candles)
+        bias = htf_bias(df)
+        last = df.iloc[-1]
+        curr_spot = float(last["close"])
+        rsi_v = float(last["rsi"]) if "rsi" in last and last["rsi"] == last["rsi"] else 50.0
+        rvol_v = float(last["rvol"]) if "rvol" in last and last["rvol"] == last["rvol"] else 1.0
+        metrics = (bias, curr_spot, rsi_v, rvol_v)
+        _CRYPTO_SPOT_CACHE[target_sym] = (now_ts, metrics)
+        return metrics
+    except Exception:
+        _CRYPTO_SPOT_CACHE[target_sym] = (now_ts, None)
+        return None
+
+
+def _prewarm_crypto_spot_cache(markets_list: list[dict]) -> None:
+    """Concurrently populate _CRYPTO_SPOT_CACHE for distinct coins present in candidate markets."""
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    now_ts = time.time()
+    missing_syms: list[str] = []
+    for m in markets_list:
+        q_txt = f"{m.get('title') or m.get('question') or ''} {m.get('_event_title') or ''}"
+        coin = _detect_crypto_coin(q_txt)
+        if not coin:
+            continue
+        sym = f"{coin}_USD"
+        cached = _CRYPTO_SPOT_CACHE.get(sym)
+        if cached and (now_ts - cached[0]) < 120.0:
+            continue
+        if sym not in missing_syms:
+            missing_syms.append(sym)
+        if len(missing_syms) >= 6:
+            break
+    if not missing_syms:
+        return
+    with ThreadPoolExecutor(max_workers=min(6, len(missing_syms))) as pool:
+        futs = [pool.submit(_fetch_and_cache_crypto_spot, sym) for sym in missing_syms]
+        for fut in as_completed(futs):
+            try:
+                fut.result()
+            except Exception:
+                pass
+
+
 def _get_crypto_spot_bias(
     question: str,
     strike_type: str = "",
@@ -463,26 +588,10 @@ def _get_crypto_spot_bias(
         return None, ""
 
     try:
-        now_ts = time.time()
-        cached = _CRYPTO_SPOT_CACHE.get(target_sym)
-        if cached and (now_ts - cached[0]) < 120.0:
-            if cached[1] is None:
-                return None, ""
-            bias, curr_spot, rsi_v, rvol_v = cached[1]
-        else:
-            from bot.market_data import fetch_live_candles
-            from bot.signal_engine import compute_indicators, htf_bias
-            candles = fetch_live_candles(target_sym, outputsize=90)
-            if candles is None or len(candles) < 30:
-                _CRYPTO_SPOT_CACHE[target_sym] = (now_ts, None)
-                return None, ""
-            df = compute_indicators(candles)
-            bias = htf_bias(df)
-            last = df.iloc[-1]
-            curr_spot = float(last["close"])
-            rsi_v = float(last["rsi"]) if "rsi" in last and last["rsi"] == last["rsi"] else 50.0
-            rvol_v = float(last["rvol"]) if "rvol" in last and last["rvol"] == last["rvol"] else 1.0
-            _CRYPTO_SPOT_CACHE[target_sym] = (now_ts, (bias, curr_spot, rsi_v, rvol_v))
+        metrics = _fetch_and_cache_crypto_spot(target_sym)
+        if metrics is None:
+            return None, ""
+        bias, curr_spot, rsi_v, rvol_v = metrics
         coin_name = target_sym.split("_")[0]
 
         targets = _extract_all_target_prices(question)
@@ -581,23 +690,26 @@ def _fetch_kalshi_series_markets(series_ticker: str, limit: int = 100) -> list[d
     return []
 
 
-def _fetch_kalshi_events_with_markets(limit: int = 200) -> list[dict]:
+def _fetch_kalshi_events_with_markets(limit: int = 200, series_ticker: str = "") -> list[dict]:
     """Fetch open Kalshi events carrying category/title metadata plus nested markets."""
     out: list[dict] = []
+    params: dict[str, object] = {"status": "open", "with_nested_markets": "true", "limit": limit}
+    if series_ticker:
+        params["series_ticker"] = series_ticker
     try:
         resp = requests.get(
             KALSHI_EVENTS_URL,
-            params={"status": "open", "with_nested_markets": "true", "limit": limit},
+            params=params,
             headers=_REQ_HEADERS,
-            timeout=6.5,
+            timeout=5.5 if series_ticker else 6.5,
         )
         if resp.status_code == 200:
             for ev in resp.json().get("events", []) or []:
                 if not isinstance(ev, dict):
                     continue
-                ev_title = str(ev.get("title") or "").strip()
+                ev_title = _strip_market_md(str(ev.get("title") or "").strip())
                 ev_cat = str(ev.get("category") or "").strip()
-                ev_series = str(ev.get("series_ticker") or "").strip()
+                ev_series = str(ev.get("series_ticker") or series_ticker or "").strip()
                 for m in ev.get("markets") or []:
                     if not isinstance(m, dict):
                         continue
@@ -608,17 +720,22 @@ def _fetch_kalshi_events_with_markets(limit: int = 200) -> list[dict]:
                         m_copy["_series_ticker"] = ev_series
                     out.append(m_copy)
     except Exception as exc:
-        print(f"[KalshiEngine] Events fetch error: {exc}")
+        label = series_ticker or "all"
+        print(f"[KalshiEngine] Events fetch error ({label}): {exc}")
     return out
+
+
+def _fetch_kalshi_series_events(series_ticker: str, limit: int = 20) -> list[dict]:
+    """Fetch open events + nested markets for a series so event titles match Goat Funded."""
+    return _fetch_kalshi_events_with_markets(limit=limit, series_ticker=series_ticker)
 
 
 def fetch_raw_kalshi_markets(limit: int = 100, query: str = "") -> list[dict]:
     """
     Concurrently fetches live, open, non-parlay Kalshi markets across:
-    - Near-term 0–72h contracts (tonight's sports, daily crypto, daily weather)
-    - 3–30d contracts (weekly/monthly crypto, macro releases, politics)
-    - Active events feed (enriched with Kalshi event categories & titles)
-    - Targeted series feeds when filtering by section (crypto, sports, macro)
+    - Near-term 0–72h contracts (tonight's sports, daily crypto)
+    - 3–60d contracts (weekly/monthly crypto, macro releases, politics, culture)
+    - Active events feed & curated Goat-Funded series feeds (with exact event titles)
     """
     clean_q = query.strip().lower()
     cache_key = f"kalshi:{limit}:{clean_q}"
@@ -637,30 +754,37 @@ def fetch_raw_kalshi_markets(limit: int = 100, query: str = "") -> list[dict]:
 
     now_i = int(now)
     tasks: list[tuple] = []
-    if section_key in ("crypto", "macro", "weather"):
-        # Targeted series fetch avoids downloading thousands of unrelated sports contracts
+    if section_key in ("crypto", "macro", "weather", "politics", "entertainment"):
         for series_ticker in _SECTION_TAG_MAP[section_key][0]:
-            tasks.append((_fetch_kalshi_series_markets, series_ticker, 250))
-        tasks.append((_fetch_kalshi_events_with_markets, 120))
+            per_ser_limit = 8 if series_ticker in ("KXBTCD", "KXETHD") else 20
+            tasks.append((_fetch_kalshi_series_events, series_ticker, per_ser_limit))
+        tasks.append((_fetch_kalshi_events_with_markets, 200))
+        if section_key in ("politics", "entertainment"):
+            tasks.append((_fetch_kalshi_markets_window, now_i + 86400, now_i + 60 * 86400, 600))
     elif section_key in ("sports", "mma"):
         tasks.extend([
             (_fetch_kalshi_markets_window, now_i + 1800, now_i + 86400, 1000),
             (_fetch_kalshi_markets_window, now_i + 86400, now_i + 10 * 86400, 600),
         ])
         for series_ticker in _SECTION_TAG_MAP[section_key][0]:
-            tasks.append((_fetch_kalshi_series_markets, series_ticker, 80))
+            tasks.append((_fetch_kalshi_series_events, series_ticker, 25))
     else:
         tasks.extend([
             (_fetch_kalshi_markets_window, now_i + 1800, now_i + 86400, 800),
-            (_fetch_kalshi_markets_window, now_i + 86400, now_i + 10 * 86400, 500),
-            (_fetch_kalshi_markets_window, now_i + 10 * 86400, now_i + 35 * 86400, 500),
-            (_fetch_kalshi_events_with_markets, 120),
+            (_fetch_kalshi_markets_window, now_i + 86400, now_i + 12 * 86400, 600),
+            (_fetch_kalshi_markets_window, now_i + 12 * 86400, now_i + 60 * 86400, 600),
+            (_fetch_kalshi_events_with_markets, 200),
         ])
-        for flagship_series in ("KXNBAGAME", "KXNFLGAME", "KXBTCD", "KXETHD", "KXCPI", "KXFEDDECISION"):
-            tasks.append((_fetch_kalshi_series_markets, flagship_series, 60))
+        for flagship_series in (
+            "KXNBAGAME", "KXNFLGAME", "KXEPLGAME", "KXUFCFIGHT",
+            "KXBTCD", "KXBTCY", "KXETHD", "KXETHY",
+            "KXCPI", "KXFEDDECISION", "KXGDP",
+        ):
+            ev_lim = 5 if flagship_series in ("KXBTCD", "KXETHD") else 20
+            tasks.append((_fetch_kalshi_series_events, flagship_series, ev_lim))
 
     raw_batches: list[list[dict]] = []
-    with ThreadPoolExecutor(max_workers=min(10, len(tasks))) as pool:
+    with ThreadPoolExecutor(max_workers=min(12, len(tasks))) as pool:
         futs = [pool.submit(fn, *args) for fn, *args in tasks]
         for fut in as_completed(futs):
             try:
@@ -819,8 +943,8 @@ def _fetch_kalshi_candlestick_momentum(raw: dict) -> tuple[float, float, float]:
     return result
 
 
-def _enrich_candidates_with_candles(markets_list: list[dict], max_enrich: int = 14) -> None:
-    """Enrich top diversified Kalshi candidates concurrently with 1h/24h/7d candle momentum."""
+def _enrich_candidates_with_candles(markets_list: list[dict], max_enrich: int = 16) -> None:
+    """Enrich top Sports and diversified non-Sports Kalshi candidates with 1h/24h/7d candle momentum."""
     now = time.time()
     for m in markets_list:
         if "_kalshi_mom" in m:
@@ -831,8 +955,12 @@ def _enrich_candidates_with_candles(markets_list: list[dict], max_enrich: int = 
             if (now - ts_c) < 900.0:
                 m["_kalshi_mom"] = mom_c
 
-    to_fetch: list[dict] = []
+    sports_fetch: list[dict] = []
+    other_fetch: list[dict] = []
+    other_cat_counts: dict[str, int] = {}
     per_event_counts: dict[str, int] = {}
+    sports_cap = max(1, max_enrich // 2 - 1) if max_enrich >= 8 else max_enrich
+
     for m in markets_list:
         if any(k in m for k in ("_kalshi_mom", "oneHourPriceChange", "oneWeekPriceChange")):
             continue
@@ -842,10 +970,29 @@ def _enrich_candidates_with_candles(markets_list: list[dict], max_enrich: int = 
         ev_key = str(m.get("event_ticker") or ticker.split("-")[0])
         if per_event_counts.get(ev_key, 0) >= 2:
             continue
-        per_event_counts[ev_key] = per_event_counts.get(ev_key, 0) + 1
-        to_fetch.append(m)
-        if len(to_fetch) >= max_enrich:
-            break
+        det_cat = _detect_category(f"{m.get('title') or m.get('question') or ''} {m.get('yes_sub_title') or ''}", m)
+        if det_cat == "Sports":
+            if len(sports_fetch) < sports_cap:
+                per_event_counts[ev_key] = per_event_counts.get(ev_key, 0) + 1
+                sports_fetch.append(m)
+        else:
+            if len(other_fetch) < max_enrich and other_cat_counts.get(det_cat, 0) < 4:
+                per_event_counts[ev_key] = per_event_counts.get(ev_key, 0) + 1
+                other_cat_counts[det_cat] = other_cat_counts.get(det_cat, 0) + 1
+                other_fetch.append(m)
+
+    to_fetch: list[dict] = (sports_fetch[:sports_cap] + other_fetch)[:max_enrich]
+    if len(to_fetch) < max_enrich:
+        chosen_ids = {id(x) for x in to_fetch}
+        for m in markets_list:
+            if id(m) in chosen_ids or any(k in m for k in ("_kalshi_mom", "oneHourPriceChange", "oneWeekPriceChange")):
+                continue
+            ticker = str(m.get("ticker") or m.get("id") or "")
+            if not ticker or ticker.startswith("KXMVECROSS"):
+                continue
+            to_fetch.append(m)
+            if len(to_fetch) >= max_enrich:
+                break
 
     if not to_fetch:
         return
@@ -861,11 +1008,11 @@ def _enrich_candidates_with_candles(markets_list: list[dict], max_enrich: int = 
                 pass
 
 
-def _build_clean_kalshi_question(raw: dict) -> tuple[str, str, str]:
-    """Build clear human question text, event_title, and group_item from Kalshi contract fields."""
-    base_title = str(raw.get("title") or raw.get("question") or "").strip()
-    yes_sub = str(raw.get("yes_sub_title") or raw.get("subtitle") or "").strip()
-    ev_title = str(raw.get("_event_title") or raw.get("event_title") or "").strip()
+def _build_clean_kalshi_question(raw: dict) -> tuple[str, str, str, str]:
+    """Build clean question, Goat Funded event_title, group_item, and option_label."""
+    base_title = _strip_market_md(str(raw.get("title") or raw.get("question") or "").strip())
+    yes_sub = _strip_market_md(str(raw.get("yes_sub_title") or raw.get("subtitle") or "").strip())
+    ev_title = _strip_market_md(str(raw.get("_event_title") or raw.get("event_title") or "").strip())
     strike_type = str(raw.get("strike_type") or "").strip().lower()
 
     if yes_sub and yes_sub.lower() not in ("yes", "no") and yes_sub.lower() not in base_title.lower():
@@ -879,6 +1026,11 @@ def _build_clean_kalshi_question(raw: dict) -> tuple[str, str, str]:
     if not ev_title:
         ev_title = question
 
+    option_label = ""
+    if yes_sub and yes_sub.lower() not in ("yes", "no"):
+        if yes_sub.lower() != ev_title.lower():
+            option_label = yes_sub
+
     # Mark multi-choice group row only on candidate/team races, NOT on directional numeric strikes
     group_item = ""
     if yes_sub and yes_sub.lower() not in ("yes", "no") and strike_type not in ("greater", "less", "greater_or_equal", "less_or_equal", "between"):
@@ -887,7 +1039,7 @@ def _build_clean_kalshi_question(raw: dict) -> tuple[str, str, str]:
         elif "who will win" in base_title.lower() or "next " in base_title.lower():
             group_item = yes_sub
 
-    return question, ev_title, group_item
+    return question, ev_title, group_item, option_label
 
 
 def _extract_prices_vol_and_horizon(
@@ -950,18 +1102,18 @@ def _extract_prices_vol_and_horizon(
         best_ask = _safe_float(raw.get("bestAsk"), yes_price)
         spread = abs(best_ask - best_bid)
 
-    min_p = 0.22 if allow_relaxed else 0.38
+    min_p = 0.24 if allow_relaxed else 0.38
     max_p = 0.78 if allow_relaxed else 0.74
     if not ((min_p <= yes_price <= max_p) or (min_p <= no_price <= max_p)):
         return None
 
-    max_spread = 0.055 if allow_relaxed else 0.04
+    max_spread = 0.06 if allow_relaxed else 0.04
     if spread > max_spread:
         return None
 
     vol_24h = _safe_float(raw.get("volume_24h_fp") or raw.get("volume_24h") or raw.get("volume24hr") or raw.get("volume_fp") or 0.0)
     liquidity = _safe_float(raw.get("open_interest_fp") or raw.get("liquidity_dollars") or raw.get("liquidityNum") or raw.get("liquidity") or 0.0)
-    min_vol24 = 500.0 if allow_relaxed else 1500.0
+    min_vol24 = 250.0 if allow_relaxed else 1500.0
     min_liq = 300.0 if allow_relaxed else 1000.0
     if vol_24h < min_vol24 or liquidity < min_liq:
         return None
@@ -978,9 +1130,10 @@ def _extract_prices_vol_and_horizon(
         week_change = _safe_float(raw.get("oneWeekPriceChange"), 0.0)
 
     # Prop-firm horizon limit: never trap funds in 2028/2045/2099 contracts
-    max_days = 90.0 if allow_relaxed else 45.0
+    cat_hint = _detect_category(str(raw.get("title") or raw.get("question") or ""), raw)
+    max_days = (180.0 if cat_hint != "Sports" else 90.0) if allow_relaxed else 45.0
     if not preferred_side and days_to_end is not None and days_to_end > max_days:
-        if not (days_to_end <= 120.0 and abs(day_change) >= 0.05):
+        if not (days_to_end <= 210.0 and abs(day_change) >= 0.05):
             return None
 
     return {
@@ -1011,7 +1164,7 @@ def evaluate_kalshi_market(
     Scores a Kalshi market contract and returns a signal with Confidence %,
     Entry price, Fair value, TP1, TP2, and Stop Loss tuned for prediction prop rules.
     """
-    question, ev_title, group_item = _build_clean_kalshi_question(raw)
+    question, ev_title, group_item, option_label = _build_clean_kalshi_question(raw)
     if not question:
         return None
 
@@ -1103,7 +1256,12 @@ def evaluate_kalshi_market(
         if 0.52 <= p_cand <= max_p:
             c_side, _ = _ensure_crypto_bias()
             has_leader_mom = (d_mom >= 0.015 or w_mom >= 0.025)
-            has_relaxed_mom = (d_mom >= 0.008 or w_mom >= 0.015 or vol_24h >= 15000)
+            has_relaxed_mom = (
+                d_mom >= 0.008
+                or w_mom >= 0.015
+                or vol_24h >= 15000
+                or (category != "Sports" and (d_mom >= 0.003 or w_mom >= 0.005 or vol_24h >= 1000))
+            )
             has_crypto_edge = (c_side == side_cand)
             if not allow_relaxed and not (has_leader_mom or has_crypto_edge):
                 continue
@@ -1118,8 +1276,8 @@ def evaluate_kalshi_market(
             elif d_mom >= 0.015 and vol_24h >= 5000:
                 score += 6.5
                 cand_reasons.append(f"Breakout contender gaining +{d_mom * 100:.1f}¢ on strong volume")
-            elif allow_relaxed and vol_24h >= 5000:
-                score += 4.0
+            elif allow_relaxed and vol_24h >= 1000 and (d_mom >= 0.003 or w_mom >= 0.005 or vol_24h >= 3000):
+                score += 4.5
                 cand_reasons.append(f"Active contender ({p_cand * 100:.0f}¢) on {vol_24h:,.0f} volume")
             else:
                 continue
@@ -1260,6 +1418,7 @@ def evaluate_kalshi_market(
         event_ticker=ev_ticker,
         series_ticker=ser_ticker,
         series_title=series_title,
+        option_label=option_label,
     )
     _SIGNALS_BY_MARKET_ID[market_id] = sig
     _SIGNALS_TS_BY_MARKET_ID[market_id] = time.time()
@@ -1269,16 +1428,78 @@ def evaluate_kalshi_market(
 evaluate_polymarket_market = evaluate_kalshi_market
 
 
+def _build_family_key(sig: PolymarketSignal, event_ticker_by_id: dict[str, str]) -> tuple[str, str]:
+    """Return `(event_key, correlation_family_key)` to prevent correlated props/strikes duplicating slots."""
+    ev_t = sig.event_ticker or event_ticker_by_id.get(sig.market_id, "")
+    ev_key = ev_t or re.sub(r"[^a-z0-9]", "", sig.question.lower())[:45]
+    q_low = sig.question.lower()
+    family_key = ev_key
+    coin_sym = _detect_crypto_coin(q_low)
+    if ev_t and "-" in ev_t and sig.category == "Sports":
+        match_token = ev_t.split("-", 1)[1]
+        if len(match_token) >= 6:
+            family_key = f"game:{match_token}"
+    elif coin_sym is not None:
+        m_date = re.search(
+            r"\b(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|september|oct|october|nov|november|dec|december)\s+\d{1,2}\b",
+            q_low,
+        )
+        if m_date:
+            family_key = f"crypto_day:{coin_sym.lower()}:{m_date.group(0)}"
+    return ev_key, family_key
+
+
+def _try_take_signal(
+    sig: PolymarketSignal,
+    seen_families: set[str],
+    event_ticker_by_id: dict[str, str],
+) -> bool:
+    """Register `sig` into `seen_families` if neither its event nor correlation family was taken."""
+    ev_key, family_key = _build_family_key(sig, event_ticker_by_id)
+    if ev_key in seen_families or family_key in seen_families:
+        return False
+    seen_families.add(ev_key)
+    seen_families.add(family_key)
+    return True
+
+
+def _pick_diversified_non_sports(
+    pool: list[PolymarketSignal],
+    target_count: int,
+    seen_families: set[str],
+    event_ticker_by_id: dict[str, str],
+) -> list[PolymarketSignal]:
+    """Select up to `target_count` non-Sports picks balancing breadth across categories."""
+    selected: list[PolymarketSignal] = []
+    cat_counts: dict[str, int] = {}
+    for cap_per_cat in (1, 2, 999):
+        if len(selected) >= target_count:
+            break
+        for sig in pool:
+            if len(selected) >= target_count:
+                break
+            if sig.category == "Sports":
+                continue
+            if cat_counts.get(sig.category, 0) >= cap_per_cat:
+                continue
+            if not _try_take_signal(sig, seen_families, event_ticker_by_id):
+                continue
+            cat_counts[sig.category] = cat_counts.get(sig.category, 0) + 1
+            selected.append(sig)
+    return selected
+
+
 def scan_kalshi_signals(
     query: str = "",
-    limit: int = 5,
+    limit: int = 10,
     min_confidence: int = 70,
     user_id: int | str | None = None,
     bet_size: float = 10.0,
 ) -> tuple[str, list[PolymarketSignal]]:
     """
-    Scans live Kalshi prediction markets for the Top `limit` prop-friendly setups.
-    Returns (formatted_html_message, list_of_signals).
+    Scans live Kalshi prediction markets for Goat-Funded-compatible setups.
+    Default full scan (`limit >= 6`) prioritizes up to 5 Sports picks plus 5 diversified non-Sports picks.
+    Returns `(formatted_html_message, list_of_signals)`.
     """
     clean_query = query.strip().lower()
     raw_markets = fetch_raw_kalshi_markets(limit=250 if not clean_query else 120, query=query)
@@ -1292,6 +1513,8 @@ def scan_kalshi_signals(
     filtered_markets: list[dict] = []
 
     for m in raw_markets:
+        if not _is_goat_funded_series_allowed(m, clean_query):
+            continue
         q_text = f"{m.get('title') or m.get('question') or ''} {m.get('yes_sub_title') or ''}".strip()
         ev_title = str(m.get("_event_title") or "")
         cat_text = str(m.get("_event_category") or m.get("category") or "")
@@ -1318,21 +1541,27 @@ def scan_kalshi_signals(
                 if clean_query not in combined_text:
                     continue
 
-        # Cheap pre-screen before enriching top candidates with 7d hourly candlesticks
         norm_ok = _extract_prices_vol_and_horizon(m, allow_relaxed=True, preferred_side=None)
         if norm_ok:
             m["_pre_vol"] = norm_ok["vol_24h"]
             filtered_markets.append(m)
 
     filtered_markets.sort(key=lambda m: float(m.get("_pre_vol") or m.get("volume_24h_fp") or 0.0), reverse=True)
-    _enrich_candidates_with_candles(filtered_markets, max_enrich=10)
+    _enrich_candidates_with_candles(filtered_markets, max_enrich=16)
+    _prewarm_crypto_spot_cache(filtered_markets)
 
     allow_novelty_q = any(
-        k in clean_query for k in ("entertain", "movie", "film", "rotten", "oscar", "grammy", "emmy", "award", "mention")
+        k in clean_query for k in ("entertain", "culture", "movie", "film", "rotten", "oscar", "grammy", "emmy", "award", "mention")
     )
 
-    def _score_markets(markets_list: list[dict], allow_relaxed: bool, min_conf: int) -> list[PolymarketSignal]:
+    def _score_markets(
+        markets_list: list[dict],
+        allow_relaxed: bool,
+        min_conf: int,
+        allow_novelty_override: bool | None = None,
+    ) -> list[PolymarketSignal]:
         out: list[PolymarketSignal] = []
+        novelty_flag = allow_novelty_q if allow_novelty_override is None else allow_novelty_override
         for m in markets_list:
             q_text = f"{m.get('title') or m.get('question') or ''} {m.get('yes_sub_title') or ''}".lower()
             is_crypto_q = _detect_crypto_coin(q_text) is not None
@@ -1340,61 +1569,97 @@ def scan_kalshi_signals(
                 m,
                 check_crypto_live=is_crypto_q,
                 allow_relaxed=allow_relaxed,
-                allow_novelty=allow_novelty_q,
+                allow_novelty=novelty_flag,
             )
             if sig and sig.confidence >= min_conf:
                 out.append(sig)
         return out
 
-    candidates = _score_markets(filtered_markets, allow_relaxed=False, min_conf=min_confidence)
-    used_relaxed = False
-    if not candidates and clean_query and filtered_markets:
-        candidates = _score_markets(filtered_markets, allow_relaxed=True, min_conf=max(64, min_confidence - 6))
-        used_relaxed = bool(candidates)
-
-    candidates.sort(key=lambda s: (s.confidence, s.volume_24h), reverse=True)
-
-    # Deduplicate by Kalshi event_ticker, sports game matchup, & crypto coin+date
     event_ticker_by_id = {
         str(m.get("ticker") or m.get("id") or ""): str(m.get("event_ticker") or "")
         for m in filtered_markets
     }
+
+    strict_candidates = _score_markets(filtered_markets, allow_relaxed=False, min_conf=min_confidence)
+    strict_candidates.sort(key=lambda s: (s.confidence, s.volume_24h), reverse=True)
+
+    used_relaxed = False
     top_picks: list[PolymarketSignal] = []
     seen_families: set[str] = set()
-    for sig in candidates:
-        ev_t = sig.event_ticker or event_ticker_by_id.get(sig.market_id, "")
-        ev_key = ev_t or re.sub(r"[^a-z0-9]", "", sig.question.lower())[:45]
-        q_low = sig.question.lower()
-        family_key = ev_key
-        if ev_t and "-" in ev_t and sig.category == "Sports":
-            # Prevent picking 3 correlated props/spreads from the same game (e.g. DALSEA)
-            match_token = ev_t.split("-", 1)[1]
-            if len(match_token) >= 6:
-                family_key = f"game:{match_token}"
-        elif _detect_crypto_coin(q_low) is not None:
-            coin = _detect_crypto_coin(q_low).lower()
-            m_date = re.search(
-                r"\b(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|september|oct|october|nov|november|dec|december)\s+\d{1,2}\b",
-                q_low,
+
+    if not clean_query and limit >= 6:
+        sports_quota = min(5, limit // 2)
+        div_quota = limit - sports_quota
+
+        sports_pool = [s for s in strict_candidates if s.category == "Sports"]
+        non_sports_strict = [s for s in strict_candidates if s.category != "Sports"]
+
+        if len(sports_pool) < sports_quota:
+            sports_markets = [
+                m for m in filtered_markets
+                if _detect_category(f"{m.get('title') or ''} {m.get('yes_sub_title') or ''}", m) == "Sports"
+            ]
+            relaxed_sports = _score_markets(sports_markets, allow_relaxed=True, min_conf=max(64, min_confidence - 6))
+            relaxed_sports.sort(key=lambda s: (s.confidence, s.volume_24h), reverse=True)
+            sports_pool.extend(relaxed_sports)
+            if relaxed_sports:
+                used_relaxed = True
+
+        sports_chosen: list[PolymarketSignal] = []
+        for sig in sports_pool:
+            if len(sports_chosen) >= sports_quota:
+                break
+            if _try_take_signal(sig, seen_families, event_ticker_by_id):
+                sports_chosen.append(sig)
+
+        non_sports_pool = list(non_sports_strict)
+        strict_non_sports_cats = {s.category for s in non_sports_strict}
+        if len(non_sports_strict) < div_quota or len(strict_non_sports_cats) < 3:
+            non_sports_markets = [
+                m for m in filtered_markets
+                if _detect_category(f"{m.get('title') or ''} {m.get('yes_sub_title') or ''}", m) != "Sports"
+            ]
+            relaxed_non_sports = _score_markets(
+                non_sports_markets,
+                allow_relaxed=True,
+                min_conf=max(64, min_confidence - 6),
+                allow_novelty_override=True,
             )
-            if m_date:
-                family_key = f"crypto_day:{coin}:{m_date.group(0)}"
+            relaxed_non_sports.sort(key=lambda s: (s.confidence, s.volume_24h), reverse=True)
+            non_sports_pool.extend(relaxed_non_sports)
+            if relaxed_non_sports:
+                used_relaxed = True
 
-        if ev_key in seen_families or family_key in seen_families:
-            continue
-        seen_families.add(ev_key)
-        seen_families.add(family_key)
-        top_picks.append(sig)
-        if len(top_picks) >= limit:
-            break
+        div_chosen = _pick_diversified_non_sports(non_sports_pool, div_quota, seen_families, event_ticker_by_id)
+        top_picks = sports_chosen + div_chosen
 
-    # Enrich short sports/matchup titles and missing series slugs concurrently for top picks
+        # Backfill up to `limit` if either bucket came up short (off-season or sparse category)
+        if len(top_picks) < limit:
+            for sig in non_sports_pool + sports_pool:
+                if len(top_picks) >= limit:
+                    break
+                if _try_take_signal(sig, seen_families, event_ticker_by_id):
+                    top_picks.append(sig)
+    else:
+        candidates = list(strict_candidates)
+        if clean_query and len(candidates) < min(3, limit) and filtered_markets:
+            relaxed_extra = _score_markets(filtered_markets, allow_relaxed=True, min_conf=max(64, min_confidence - 6))
+            relaxed_extra.sort(key=lambda s: (s.confidence, s.volume_24h), reverse=True)
+            if relaxed_extra:
+                used_relaxed = True
+                candidates.extend(relaxed_extra)
+        for sig in candidates:
+            if _try_take_signal(sig, seen_families, event_ticker_by_id):
+                top_picks.append(sig)
+            if len(top_picks) >= limit:
+                break
+
+    # Enrich Goat Funded event titles and Kalshi series slugs concurrently for final picks
     missing_ev = [
         (i, s, s.event_ticker or event_ticker_by_id.get(s.market_id, ""))
         for i, s in enumerate(top_picks)
         if (s.event_ticker or event_ticker_by_id.get(s.market_id))
-        and len(s.question) < 38
-        and ("vs" not in s.question.lower() and " at " not in s.event_title.lower())
+        and (not s.event_title or s.event_title == s.question)
     ]
     missing_series_tickers = sorted({
         (s.series_ticker or (s.event_ticker or s.market_id).split("-")[0]).upper()
@@ -1407,14 +1672,14 @@ def scan_kalshi_signals(
             try:
                 resp = requests.get(f"{KALSHI_EVENTS_URL}/{ev_tick}", headers=_REQ_HEADERS, timeout=3.0)
                 if resp.status_code == 200:
-                    return str((resp.json().get("event") or {}).get("title") or "").strip()
+                    return _strip_market_md(str((resp.json().get("event") or {}).get("title") or "").strip())
             except Exception:
                 pass
             return ""
 
         ev_title_by_idx: dict[int, str] = {}
         ser_title_by_ticker: dict[str, str] = {}
-        max_workers = max(1, min(8, len(missing_ev) + len(missing_series_tickers)))
+        max_workers = max(1, min(10, len(missing_ev) + len(missing_series_tickers)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             ev_futs = {pool.submit(_get_ev_title, ev_tick): i for i, _s, ev_tick in missing_ev}
             ser_futs = {pool.submit(_fetch_kalshi_series_title, st): st for st in missing_series_tickers}
@@ -1430,19 +1695,22 @@ def scan_kalshi_signals(
             st = ser_title_by_ticker.get(ser_key, "") or s.series_title
             new_q = s.question
             new_ev = s.event_title
-            if et and et.lower() not in s.question.lower():
-                new_q = f"{s.question} — {et}"
+            new_opt = s.option_label or s.group_item
+            if et:
                 new_ev = et
-            elif et and not s.event_title:
-                new_ev = et
+                if et.lower() not in s.question.lower():
+                    new_q = f"{s.question} — {et}"
+                if new_opt and new_opt.lower() == new_ev.lower():
+                    new_opt = ""
             new_slug = _kalshi_slugify(st or new_ev, fallback=ser_key or s.event_ticker or s.market_id)
-            if (new_q != s.question) or (new_ev != s.event_title) or (st != s.series_title) or (new_slug != s.slug):
+            if (new_q != s.question) or (new_ev != s.event_title) or (st != s.series_title) or (new_slug != s.slug) or (new_opt != s.option_label):
                 updated = replace(
                     s,
                     question=new_q,
                     event_title=new_ev,
                     series_title=st,
                     slug=new_slug,
+                    option_label=new_opt,
                 )
                 top_picks[i] = updated
                 _SIGNALS_BY_MARKET_ID[updated.market_id] = updated
@@ -1463,11 +1731,19 @@ def scan_kalshi_signals(
             [],
         )
 
-    title_topic = f" — Filter: {html.escape(query.upper())}" if clean_query else " — TOP 5 HIGH-EDGE PICKS"
-    mode_note = " | <i>Extended Section Odds</i>" if used_relaxed else ""
+    if clean_query:
+        title_topic = f" — Filter: {html.escape(query.upper())}"
+    elif limit <= 5:
+        title_topic = " — TOP 5 HIGH-EDGE PICKS"
+    else:
+        n_sp = sum(1 for p in top_picks if p.category == "Sports")
+        n_div = len(top_picks) - n_sp
+        title_topic = f" — TOP {len(top_picks)} PICKS ({n_sp} Sports + {n_div} Diversified)"
+
+    mode_note = " | <i>Extended Category Scan</i>" if used_relaxed else ""
     lines = [
         f"🔮 <b>KALSHI PREDICTION ENGINE{title_topic}</b>",
-        f"<i>Live Kalshi Data (Goat Funded Compatible) · Stake: <code>${bet_size:,.2f}</code> (/polybet &lt;amt&gt;){mode_note}</i>",
+        f"<i>Live Kalshi Data (Goat Funded Naming) · Stake: <code>${bet_size:,.2f}</code> (/polybet &lt;amt&gt;){mode_note}</i>",
         "",
     ]
 
