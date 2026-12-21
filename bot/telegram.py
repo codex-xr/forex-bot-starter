@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import requests
@@ -140,6 +141,73 @@ def send_telegram_message(
             telegram_request("sendMessage", payload)
 
 
+def send_telegram_photo(
+    photo_bytes: bytes,
+    caption: str = "",
+    chat_id: str | int | None = None,
+    parse_mode: str = "HTML",
+    reply_markup: dict | None = None,
+    timeout: int | tuple = 20,
+) -> dict:
+    """Send a generated PNG/JPEG photo buffer via Telegram Bot API sendPhoto."""
+    load_dotenv()
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing")
+
+    targets = _resolve_target_chat_ids(chat_id)
+    if not targets:
+        print("Telegram chat is not configured. Skipping photo.")
+        return {}
+
+    last_res: dict = {}
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    for target in targets:
+        data: dict[str, str] = {"chat_id": str(target)}
+        if caption:
+            data["caption"] = caption[:1024]
+            if parse_mode:
+                data["parse_mode"] = parse_mode
+        if reply_markup:
+            data["reply_markup"] = json.dumps(reply_markup)
+        files = {"photo": ("flex_pnl.png", photo_bytes, "image/png")}
+        resp = requests.post(url, data=data, files=files, timeout=timeout)
+        if not resp.ok:
+            try:
+                desc = resp.json().get("description", f"HTTP {resp.status_code}")
+            except Exception:
+                desc = f"HTTP {resp.status_code}"
+            raise RuntimeError(f"Telegram sendPhoto error ({sanitize_secrets(desc)})")
+        last_res = resp.json()
+    return last_res
+
+
+def download_telegram_file_bytes(file_id: str, max_bytes: int = 8_000_000) -> bytes | None:
+    """Download a user-uploaded Telegram photo by file_id for custom PnL card backgrounds."""
+    clean_fid = str(file_id or "").strip()
+    if not clean_fid:
+        return None
+    load_dotenv()
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        return None
+    try:
+        meta = telegram_request("getFile", {"file_id": clean_fid}, timeout=10)
+        file_path = str((meta.get("result") or {}).get("file_path") or "").strip().lstrip("/")
+        if not file_path:
+            return None
+        file_size = int((meta.get("result") or {}).get("file_size") or 0)
+        if file_size > max_bytes:
+            return None
+        dl_url = f"https://api.telegram.org/file/bot{token}/{file_path}"
+        resp = requests.get(dl_url, timeout=12)
+        if resp.status_code == 200 and resp.content and len(resp.content) <= max_bytes:
+            return resp.content
+    except Exception as exc:
+        print(f"[TelegramFile] Download error: {sanitize_secrets(exc)}")
+    return None
+
+
 def register_telegram_commands() -> dict:
     """
     Registers command lists with Telegram:
@@ -158,6 +226,7 @@ def register_telegram_commands() -> dict:
         {"command": "polybet", "description": "💵 Set Prediction Bet Size (/polybet 10)"},
         {"command": "penter", "description": "🎯 Enter Prediction Bet (/penter 1)"},
         {"command": "pclose", "description": "💰 Cash Out Prediction (/pclose 1)"},
+        {"command": "pflex", "description": "🔥 Flex Latest Kalshi PnL Card"},
         {"command": "c1", "description": "🚀 Major Cryptos (BTC, ETH, SOL, XRP...)"},
         {"command": "c2", "description": "⚡ High-Momentum Altcoins (BNB, SUI...)"},
         {"command": "m1", "description": "🐶 Top Memes (WIF, PEPE, BONK, SHIB)"},
@@ -168,6 +237,8 @@ def register_telegram_commands() -> dict:
         {"command": "monthly", "description": "📆 Crypto Monthly Volume & PnL"},
         {"command": "enter", "description": "🚀 Enter Crypto Paper Trade (/enter BTC)"},
         {"command": "close", "description": "❌ Close Crypto Paper Trade (/close BTC)"},
+        {"command": "flex", "description": "🔥 Flex Latest Crypto PnL Card"},
+        {"command": "pnlcard", "description": "🖼️ Customize Flex PnL Card & Picture"},
         {"command": "history", "description": "📜 Recent Crypto Trade History"},
         {"command": "setbalance", "description": "💼 Set Crypto Balance (/setbalance 100)"},
         {"command": "setsize", "description": "⚙️ Set Crypto Margin (/setsize 10)"},
@@ -192,6 +263,7 @@ def register_telegram_commands() -> dict:
         {"command": "polybet", "description": "💵 Set Prediction Bet Size (/polybet 10)"},
         {"command": "penter", "description": "🎯 Enter Prediction Bet (/penter 1)"},
         {"command": "pclose", "description": "💰 Cash Out Prediction (/pclose 1)"},
+        {"command": "pflex", "description": "🔥 Flex Latest Kalshi PnL Card"},
         {"command": "preset", "description": "🔄 Reset Prediction Wallet (/preset 100)"},
         {"command": "c1", "description": "🚀 Major Cryptos Scan"},
         {"command": "c2", "description": "⚡ Hot Altcoins Scan"},
@@ -203,6 +275,8 @@ def register_telegram_commands() -> dict:
         {"command": "monthly", "description": "📆 Crypto Monthly Volume & PnL"},
         {"command": "enter", "description": "🚀 Enter Crypto Paper Trade (/enter BTC)"},
         {"command": "close", "description": "❌ Close Crypto Paper Trade (/close BTC)"},
+        {"command": "flex", "description": "🔥 Flex Latest Crypto PnL Card"},
+        {"command": "pnlcard", "description": "🖼️ Customize Flex PnL Card & Picture"},
         {"command": "history", "description": "📜 Recent Crypto Trade History"},
         {"command": "setbalance", "description": "💼 Set Crypto Balance (/setbalance 100)"},
         {"command": "setsize", "description": "⚙️ Set Crypto Margin (/setsize 10)"},

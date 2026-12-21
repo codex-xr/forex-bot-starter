@@ -495,6 +495,23 @@ def close_poly_trade(
     return True, msg, closed
 
 
+def build_poly_flex_keyboard(pos_id: str) -> dict:
+    """Inline buttons attached after a Kalshi prediction settles/closes (manual Flex PnL card trigger)."""
+    short_ref = str(pos_id or "").strip()[-48:] or "-1"
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔥 Flex PnL", "callback_data": f"flex_p:{short_ref}"},
+                {"text": "🖼️ Customize Card", "callback_data": "/pnlcard"},
+            ],
+            [
+                {"text": "📊 Active Bets (/pstatus)", "callback_data": "/pstatus"},
+                {"text": "🔮 Scan More (/poly)", "callback_data": "/poly"},
+            ],
+        ]
+    }
+
+
 def close_all_poly_trades(user_id: int | str | None = None) -> tuple[int, str]:
     uid = _clean_uid(user_id)
     store = _load_poly_store(force=True)
@@ -574,7 +591,7 @@ def check_open_poly_trades(user_id: int | str | None = None) -> list[str]:
                     exit_p = curr_price
 
                 if trigger_reason:
-                    ok, alert_msg, _ = close_poly_trade(
+                    ok, alert_msg, closed_obj = close_poly_trade(
                         pos_id,
                         exit_price=exit_p,
                         reason=trigger_reason,
@@ -583,7 +600,12 @@ def check_open_poly_trades(user_id: int | str | None = None) -> list[str]:
                     if ok:
                         alerts_sent.append(alert_msg)
                         try:
-                            send_telegram_message(alert_msg, chat_id=uid)
+                            c_pid = closed_obj.pos_id if closed_obj is not None else pos_id
+                            send_telegram_message(
+                                alert_msg,
+                                chat_id=uid,
+                                reply_markup=build_poly_flex_keyboard(c_pid),
+                            )
                         except Exception as exc:
                             print(f"[PolyPaperEngine] Failed to send alert to {uid}: {exc}")
 

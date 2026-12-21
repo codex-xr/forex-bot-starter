@@ -849,6 +849,23 @@ def close_paper_trade(
     return True, msg, asdict(trade_hist)
 
 
+def build_crypto_flex_keyboard(trade_id: str) -> dict:
+    """Inline buttons attached after a Crypto trade closes (manual Flex PnL card trigger)."""
+    short_ref = str(trade_id or "").strip()[-48:] or "-1"
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔥 Flex PnL", "callback_data": f"flex_c:{short_ref}"},
+                {"text": "🖼️ Customize Card", "callback_data": "/pnlcard"},
+            ],
+            [
+                {"text": "📊 Live Positions (/status)", "callback_data": "/status"},
+                {"text": "📈 Crypto Menu", "callback_data": "menu_crypto"},
+            ],
+        ]
+    }
+
+
 import concurrent.futures
 import pandas as pd
 
@@ -1049,15 +1066,20 @@ def check_open_trades(user_id: str | int | None = None) -> list[str]:
                 continue
 
             if target_reason and target_exit:
-                ok, alert_msg, _ = close_paper_trade(pos.id, target_exit, reason=target_reason, user_id=pos.user_id)
+                ok, alert_msg, closed_data = close_paper_trade(pos.id, target_exit, reason=target_reason, user_id=pos.user_id)
                 if ok and alert_msg:
                     alerts.append(alert_msg)
-                    # Dispatch alert to owning user
+                    # Dispatch alert to owning user with manual Flex PnL button (no auto-image spam)
                     if not is_pytest:
                         try:
                             from bot.telegram import send_telegram_message
                             target_chat = pos.user_id if (pos.user_id and pos.user_id != "default") else None
-                            send_telegram_message(alert_msg, chat_id=target_chat)
+                            closed_id = (closed_data or {}).get("id", pos.id) if isinstance(closed_data, dict) else pos.id
+                            send_telegram_message(
+                                alert_msg,
+                                chat_id=target_chat,
+                                reply_markup=build_crypto_flex_keyboard(closed_id),
+                            )
                         except Exception as exc:
                             print(f"[PaperCheck] Error notifying {pos.user_id}: {exc}")
 

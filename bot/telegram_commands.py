@@ -49,7 +49,21 @@ from bot.paper_engine import (
     get_paper_settings,
     reset_trade_history,
     reset_paper_account,
+    build_crypto_flex_keyboard,
     _fmt_price,
+    _load_paper_store,
+)
+from bot.pnl_card import (
+    _BG_BYTES_CACHE,
+    CARD_THEMES,
+    DIM_LEVELS,
+    clear_custom_card_photo,
+    get_pnl_card_config,
+    is_awaiting_custom_photo,
+    mark_awaiting_custom_photo,
+    render_pnl_card_png,
+    set_custom_card_photo,
+    update_pnl_card_config,
 )
 from bot.polymarket_engine import (
     scan_polymarket_signals,
@@ -68,11 +82,18 @@ from bot.poly_paper_engine import (
     get_poly_daily_summary_report,
     get_poly_weekly_summary_report,
     get_poly_monthly_summary_report,
+    build_poly_flex_keyboard,
+    _load_poly_store,
 )
 from bot.session_bot import build_session_scan, ALL_WATCHLIST
 from bot.signal_engine import analyze_setup, compute_trade_levels
 from bot.symbols import DISPLAY_NAMES, normalize_symbol
-from bot.telegram import send_telegram_message, telegram_request
+from bot.telegram import (
+    download_telegram_file_bytes,
+    send_telegram_message,
+    send_telegram_photo,
+    telegram_request,
+)
 
 
 COMMANDS = {
@@ -139,6 +160,10 @@ def get_crypto_menu_keyboard(is_admin_user: bool = False) -> dict:
             {"text": "📆 Crypto Monthly Volume & PnL (/monthly)", "callback_data": "/monthly"},
         ],
         [
+            {"text": "🔥 Flex Latest PnL (/flex)", "callback_data": "/flex"},
+            {"text": "🖼️ Customize Card (/pnlcard)", "callback_data": "/pnlcard"},
+        ],
+        [
             {"text": "❌ Close All Trades (/closeall)", "callback_data": "/closeall"},
         ],
         # 3. Position Sizing & Leverage
@@ -192,6 +217,10 @@ def get_poly_menu_keyboard(is_admin_user: bool = False) -> dict:
         ],
         [
             {"text": "📆 Prediction Monthly Volume & PnL (/pmonthly)", "callback_data": "/pmonthly"},
+        ],
+        [
+            {"text": "🔥 Flex Latest PnL (/pflex)", "callback_data": "/pflex"},
+            {"text": "🖼️ Customize Card (/pnlcard)", "callback_data": "/pnlcard"},
         ],
         [
             {"text": "💵 Set Bet Amount (/polybet)", "callback_data": "/polybet"},
@@ -290,6 +319,8 @@ Tap any button below or type a command:
 • <code>/summary</code> — End-of-day performance & daily PnL
 • <code>/weekly</code> — Past 7 days performance & day-by-day PnL (or <code>/summary 7d</code>)
 • <code>/monthly</code> — Monthly (30-day or <code>/monthly YYYY-MM</code>) profits, PnL &amp; total transaction volume
+• <code>/flex [n]</code> — Generate a shareable Flex PnL graphic card on demand
+• <code>/pnlcard</code> — Customize your Flex PnL card (upload custom picture, hide/show $ amount, set trader name)
 • <code>/setbalance &lt;amt&gt;</code> — Set virtual account capital
 • <code>/setsize &lt;amt&gt;</code> — Set entry margin size per trade
 • <code>/setleverage &lt;multiplier&gt;</code> — Set trade leverage (e.g. <code>25x</code>)
@@ -312,6 +343,8 @@ Tap any button below or use the simple commands:
 • <code>/psummary</code> — End-of-day prediction summary &amp; daily profit/loss
 • <code>/pweekly</code> — Past 7 days prediction summary &amp; day-by-day profit/loss (or <code>/psummary 7d</code>)
 • <code>/pmonthly</code> — Monthly (30-day or <code>/pmonthly YYYY-MM</code>) prediction profits, PnL &amp; contract/dollar volume
+• <code>/pflex [n]</code> — Generate a shareable Kalshi Flex PnL graphic card on demand
+• <code>/pnlcard</code> — Customize your Flex PnL card (upload custom picture, hide/show $ amount, set trader name)
 • <code>/pclose &lt;number&gt;</code> — Cash out a prediction early (or <code>/pclose all</code>)
 • <code>/pwallet</code> — View your separate Kalshi balance, bet size &amp; win rate (or <code>/pwallet reset 100</code>)
 • <code>/preset [amt]</code> — Reset your Prediction wallet balance &amp; stats
@@ -527,6 +560,304 @@ def _open_crypto_trade_from_signal(
     send_telegram_message(enter_msg, chat_id=target_chat)
 
 
+def _resolve_user_bg_bytes(file_id: str) -> bytes | None:
+    clean_fid = str(file_id or "").strip()
+    if not clean_fid:
+        return None
+    cached = _BG_BYTES_CACHE.get(clean_fid)
+    if cached:
+        return cached
+    raw = download_telegram_file_bytes(clean_fid)
+    if raw:
+        if len(_BG_BYTES_CACHE) > 64:
+            _BG_BYTES_CACHE.clear()
+        _BG_BYTES_CACHE[clean_fid] = raw
+    return raw
+
+
+def _build_pnlcard_studio_message_and_kb(user_id: int | str, user_info: dict | None = None) -> tuple[str, dict]:
+    cfg = get_pnl_card_config(user_id)
+    has_pic = bool(cfg.bg_file_id)
+    pic_status = "✅ <b>Custom Uploaded Picture Active</b>" if has_pic else f"🎨 <b>Built-In Theme ({cfg.theme.upper()})</b>"
+    usd_status = "🟢 <b>SHOWN</b> (ROI % + Dollar PnL)" if cfg.show_usd else "🔒 <b>HIDDEN</b> (ROI % Only)"
+    if not cfg.show_handle:
+        name_status = "🔒 <b>HIDDEN</b>"
+    elif cfg.custom_handle.strip():
+        name_status = f"🟢 <b>{html.escape(cfg.custom_handle.strip())}</b>"
+    else:
+        uname = str((user_info or {}).get("username") or "").strip()
+        default_lbl = f"@{uname}" if uname else (str((user_info or {}).get("first_name") or "VIP Trader").strip() or "VIP Trader")
+        name_status = f"🟢 <b>{html.escape(default_lbl)}</b> <i>(Telegram default)</i>"
+
+    msg = (
+        "🖼️ <b>FLEX PNL CARD STUDIO — CUSTOMIZATION</b>\n"
+        "<i>Manual Shareable Cards for Crypto &amp; Kalshi Predictions</i>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Background Picture:</b> {pic_status}\n"
+        f"• <b>Dollar Amount ($ PnL):</b> {usd_status}\n"
+        f"• <b>Trader Name on Card:</b> {name_status}\n"
+        f"• <b>Photo Contrast Overlay:</b> <code>{cfg.dim_level.capitalize()}</code>\n\n"
+        "💡 <b>How to Set Your Custom Picture:</b>\n"
+        "Tap <b>📸 Upload Custom Picture</b> below (or send any photo directly to this chat with caption <code>/pnlcard</code>)!\n"
+        "To set a custom trader handle, type: <code>/pnlcard name @YourTag</code>"
+    )
+
+    usd_btn_lbl = "🔒 Hide $ Amount" if cfg.show_usd else "💵 Show $ Amount"
+    name_btn_lbl = "🔒 Hide Trader Name" if cfg.show_handle else "👤 Show Trader Name"
+    rows = [
+        [
+            {"text": "📸 Upload Custom Picture", "callback_data": "pnlcard:upload"},
+            {"text": "🗑️ Remove Picture", "callback_data": "pnlcard:clearphoto"},
+        ],
+        [
+            {"text": usd_btn_lbl, "callback_data": "pnlcard:toggle_usd"},
+            {"text": name_btn_lbl, "callback_data": "pnlcard:toggle_handle"},
+        ],
+        [
+            {"text": f"{'✅ ' if cfg.dim_level == 'dark' else ''}🌑 Dark Overlay", "callback_data": "pnlcard:dim:dark"},
+            {"text": f"{'✅ ' if cfg.dim_level == 'balanced' else ''}🌗 Balanced", "callback_data": "pnlcard:dim:balanced"},
+            {"text": f"{'✅ ' if cfg.dim_level == 'bright' else ''}🌕 Bright Photo", "callback_data": "pnlcard:dim:bright"},
+        ],
+        [
+            {"text": f"{'✅ ' if cfg.theme == 'cyber' else ''}💠 Cyber", "callback_data": "pnlcard:theme:cyber"},
+            {"text": f"{'✅ ' if cfg.theme == 'gold' else ''}👑 Gold VIP", "callback_data": "pnlcard:theme:gold"},
+            {"text": f"{'✅ ' if cfg.theme == 'matrix' else ''}🟢 Matrix", "callback_data": "pnlcard:theme:matrix"},
+        ],
+        [
+            {"text": "👀 Preview Crypto Card", "callback_data": "pnlcard:preview:crypto"},
+            {"text": "👀 Preview Kalshi Card", "callback_data": "pnlcard:preview:poly"},
+        ],
+        [
+            {"text": "📱 Main Menu (/menu)", "callback_data": "/menu"},
+        ],
+    ]
+    return msg, {"inline_keyboard": rows}
+
+
+def _send_pnlcard_preview(
+    user_id: int | str,
+    chat_id: int | str,
+    user_info: dict | None,
+    market_type: str = "crypto",
+) -> None:
+    cfg = get_pnl_card_config(user_id)
+    bg_bytes = _resolve_user_bg_bytes(cfg.bg_file_id)
+    if market_type == "poly":
+        png_bytes = render_pnl_card_png(
+            market_type="poly",
+            title="New York vs Cleveland (New York)",
+            side_badge="BUY NO",
+            is_bull_side=False,
+            pnl_pct=38.4,
+            pnl_usd=3.84,
+            entry_label="52.5¢",
+            exit_label="72.7¢",
+            status_badge="PREVIEW · TP1 HIT",
+            stake_label="$10.00",
+            confidence=88,
+            date_label="SAMPLE CARD",
+            cfg=cfg,
+            fallback_user=user_info,
+            bg_image_bytes=bg_bytes,
+        )
+        cap = "👀 <b>Kalshi Prediction PnL Card Preview</b>\n<i>Tap Customize below to adjust picture, contrast, or $ visibility.</i>"
+    else:
+        png_bytes = render_pnl_card_png(
+            market_type="crypto",
+            title="BTC/USD",
+            side_badge="LONG 25x",
+            is_bull_side=True,
+            pnl_pct=64.5,
+            pnl_usd=161.25,
+            entry_label="$94,200.00",
+            exit_label="$96,630.00",
+            status_badge="PREVIEW · TP1 HIT",
+            stake_label="$250.00",
+            confidence=86,
+            date_label="SAMPLE CARD",
+            cfg=cfg,
+            fallback_user=user_info,
+            bg_image_bytes=bg_bytes,
+        )
+        cap = "👀 <b>Crypto Flex PnL Card Preview</b>\n<i>Tap Customize below to adjust picture, contrast, or $ visibility.</i>"
+
+    send_telegram_photo(
+        png_bytes,
+        caption=cap,
+        chat_id=chat_id,
+        reply_markup={"inline_keyboard": [[{"text": "🖼️ Back to Card Settings (/pnlcard)", "callback_data": "/pnlcard"}]]},
+    )
+
+
+def _send_crypto_flex_card(
+    user_id: int | str,
+    chat_id: int | str,
+    user_info: dict | None,
+    trade_ref: str = "",
+) -> None:
+    store = _load_paper_store()
+    ustate = store.get_user_state(user_id)
+    history = ustate.history
+    if not history:
+        send_telegram_message(
+            "ℹ️ No closed crypto trades found yet to flex. Close a trade or wait for TP1/SL, then tap <b>🔥 Flex PnL</b>!",
+            chat_id=chat_id,
+            reply_markup={"inline_keyboard": [[{"text": "🖼️ Customize Card (/pnlcard)", "callback_data": "/pnlcard"}]]},
+        )
+        return
+
+    ref = str(trade_ref or "").strip()
+    target = None
+    if not ref or ref in ("-1", "1", "latest", "last"):
+        target = history[-1]
+    elif ref.isdigit():
+        idx_back = int(ref)
+        if 1 <= idx_back <= len(history):
+            target = history[-idx_back]
+    if target is None:
+        norm_ref = normalize_symbol(ref).lower()
+        for t in reversed(history):
+            if t.id == ref or t.id.endswith(ref) or t.symbol.lower() == norm_ref or t.display_symbol.lower() == ref.lower():
+                target = t
+                break
+    if target is None:
+        target = history[-1]
+
+    cfg = get_pnl_card_config(user_id)
+    bg_bytes = _resolve_user_bg_bytes(cfg.bg_file_id)
+    is_long = str(target.action).upper() == "BUY"
+    lev_val = max(1.0, float(getattr(target, "leverage", 1.0) or 1.0))
+    side_str = f"{'LONG' if is_long else 'SHORT'} {lev_val:g}x"
+    status_map = {
+        "TP1_HIT": "TP1 TARGET HIT",
+        "SL_HIT": "STOP LOSS",
+        "MANUAL_CLOSE": "MANUAL CLOSE",
+    }
+    st_badge = status_map.get(target.exit_reason, str(target.exit_reason or "CLOSED"))
+
+    png_bytes = render_pnl_card_png(
+        market_type="crypto",
+        title=target.display_symbol,
+        side_badge=side_str,
+        is_bull_side=is_long,
+        pnl_pct=float(target.pnl_pct),
+        pnl_usd=float(target.pnl_usd),
+        entry_label=f"${_fmt_price(target.entry_price)}",
+        exit_label=f"${_fmt_price(target.exit_price)}",
+        status_badge=st_badge,
+        stake_label=f"${target.size_usd:,.2f}" if cfg.show_usd else "",
+        confidence=getattr(target, "confidence", None),
+        date_label=str(target.date_str or ""),
+        cfg=cfg,
+        fallback_user=user_info,
+        bg_image_bytes=bg_bytes,
+    )
+    sign = "+" if target.pnl_usd >= 0 else ""
+    usd_part = f" (<b>{sign}${target.pnl_usd:,.2f}</b>)" if cfg.show_usd else ""
+    cap = (
+        f"🔥 <b>{html.escape(target.display_symbol)} ({side_str})</b> — "
+        f"<b>{sign}{target.pnl_pct:.2f}%</b>{usd_part}"
+    )
+    send_telegram_photo(
+        png_bytes,
+        caption=cap,
+        chat_id=chat_id,
+        reply_markup={
+            "inline_keyboard": [
+                [
+                    {"text": "🖼️ Customize Card (/pnlcard)", "callback_data": "/pnlcard"},
+                    {"text": "📈 Crypto Menu", "callback_data": "menu_crypto"},
+                ]
+            ]
+        },
+    )
+
+
+def _send_poly_flex_card(
+    user_id: int | str,
+    chat_id: int | str,
+    user_info: dict | None,
+    trade_ref: str = "",
+) -> None:
+    store = _load_poly_store()
+    ustate = store.get_user_state(user_id)
+    closed_list = ustate.closed_trades
+    if not closed_list:
+        send_telegram_message(
+            "ℹ️ No settled or cashed-out Kalshi predictions yet to flex. Close a bet or hit TP1, then tap <b>🔥 Flex PnL</b>!",
+            chat_id=chat_id,
+            reply_markup={"inline_keyboard": [[{"text": "🖼️ Customize Card (/pnlcard)", "callback_data": "/pnlcard"}]]},
+        )
+        return
+
+    ref = str(trade_ref or "").strip()
+    target = None
+    if not ref or ref in ("-1", "1", "latest", "last"):
+        target = closed_list[-1]
+    elif ref.isdigit():
+        idx_back = int(ref)
+        if 1 <= idx_back <= len(closed_list):
+            target = closed_list[-idx_back]
+    if target is None:
+        for t in reversed(closed_list):
+            if t.pos_id == ref or t.pos_id.endswith(ref) or t.market_id == ref or ref.lower() in t.question.lower():
+                target = t
+                break
+    if target is None:
+        target = closed_list[-1]
+
+    cfg = get_pnl_card_config(user_id)
+    bg_bytes = _resolve_user_bg_bytes(cfg.bg_file_id)
+    side_u = str(target.side).upper()
+    status_map = {
+        "TP1_HIT": "TP1 PROFIT LOCKED",
+        "RESOLVED_WIN": "$1.00 FULL WIN",
+        "RESOLVED_LOSS": "EVENT RESOLVED",
+        "PRE_CLOSE_EXIT": "PRE-RELEASE EXIT",
+        "SL_HIT": "RISK CAPPED (SL)",
+        "MANUAL_CLOSE": "CASHED OUT",
+    }
+    st_badge = status_map.get(target.exit_reason, str(target.exit_reason or "SETTLED"))
+
+    png_bytes = render_pnl_card_png(
+        market_type="poly",
+        title=target.question,
+        side_badge=f"BUY {side_u}",
+        is_bull_side=(side_u == "YES"),
+        pnl_pct=float(target.pnl_pct),
+        pnl_usd=float(target.pnl_usd),
+        entry_label=f"{target.entry_price * 100:.1f}¢",
+        exit_label=f"{target.exit_price * 100:.1f}¢",
+        status_badge=st_badge,
+        stake_label=f"${target.bet_size_usd:,.2f}" if cfg.show_usd else "",
+        confidence=getattr(target, "confidence", None),
+        date_label=str(target.exit_date or ""),
+        cfg=cfg,
+        fallback_user=user_info,
+        bg_image_bytes=bg_bytes,
+    )
+    sign = "+" if target.pnl_usd >= 0 else ""
+    usd_part = f" (<b>{sign}${target.pnl_usd:,.2f}</b>)" if cfg.show_usd else ""
+    short_q = target.question[:58] + "..." if len(target.question) > 58 else target.question
+    cap = (
+        f"🔮 <b>{html.escape(short_q)} (BUY {html.escape(side_u)})</b> — "
+        f"<b>{sign}{target.pnl_pct:.1f}%</b>{usd_part}"
+    )
+    send_telegram_photo(
+        png_bytes,
+        caption=cap,
+        chat_id=chat_id,
+        reply_markup={
+            "inline_keyboard": [
+                [
+                    {"text": "🖼️ Customize Card (/pnlcard)", "callback_data": "/pnlcard"},
+                    {"text": "🔮 Prediction Menu", "callback_data": "menu_poly"},
+                ]
+            ]
+        },
+    )
+
+
 def handle_callback_query(callback_query: dict) -> None:
     """Handles button clicks from inline Telegram keyboards."""
     if not isinstance(callback_query, dict):
@@ -629,8 +960,13 @@ def handle_callback_query(callback_query: dict) -> None:
                         )
                         return
                 exit_px = curr_price if (curr_price and curr_price > 0) else (pos.entry_price if pos else 0.0)
-                ok, close_msg, _ = close_paper_trade(pos_id, exit_px, reason="MANUAL_CLOSE", user_id=actor_id)
-                send_telegram_message(close_msg, chat_id=chat_id)
+                ok, close_msg, closed_hist = close_paper_trade(pos_id, exit_px, reason="MANUAL_CLOSE", user_id=actor_id)
+                close_kb = (
+                    build_crypto_flex_keyboard(closed_hist.get("id", pos_id))
+                    if (ok and isinstance(closed_hist, dict))
+                    else None
+                )
+                send_telegram_message(close_msg, chat_id=chat_id, reply_markup=close_kb)
             except Exception as e:
                 send_telegram_message(f"❌ Failed to close position: {html.escape(sanitize_secrets(e))}", chat_id=chat_id)
             return
@@ -668,20 +1004,79 @@ def handle_callback_query(callback_query: dict) -> None:
             if not _verify_tier_access(actor_id, user_info, "poly", reply_chat_id=chat_id):
                 return
             pos_id = data.split(":", 1)[1].strip()
-            ok, close_msg, _ = close_poly_trade(pos_id, reason="MANUAL_CLOSE", user_id=actor_id)
-            send_telegram_message(
-                close_msg,
-                chat_id=chat_id,
-                reply_markup={"inline_keyboard": [
-                    [
-                        {"text": "📊 Active Bets (/pstatus)", "callback_data": "/pstatus"},
-                        {"text": "💼 Prediction Wallet (/pwallet)", "callback_data": "/pwallet"},
-                    ],
-                    [
-                        {"text": "🔮 Scan More (/poly)", "callback_data": "/poly"},
-                    ],
-                ]},
+            ok, close_msg, closed_obj = close_poly_trade(pos_id, reason="MANUAL_CLOSE", user_id=actor_id)
+            close_kb = (
+                build_poly_flex_keyboard(closed_obj.pos_id)
+                if (ok and closed_obj is not None)
+                else {
+                    "inline_keyboard": [
+                        [
+                            {"text": "📊 Active Bets (/pstatus)", "callback_data": "/pstatus"},
+                            {"text": "💼 Prediction Wallet (/pwallet)", "callback_data": "/pwallet"},
+                        ],
+                        [{"text": "🔮 Scan More (/poly)", "callback_data": "/poly"}],
+                    ]
+                }
             )
+            send_telegram_message(close_msg, chat_id=chat_id, reply_markup=close_kb)
+            return
+
+        # 5. Handle Manual "🔥 Flex PnL" Graphic Card Buttons (Crypto & Kalshi Predictions)
+        if data.startswith("flex_c:"):
+            if not _verify_tier_access(actor_id, user_info, "crypto", reply_chat_id=chat_id):
+                return
+            ref = data.split(":", 1)[1].strip()
+            _send_crypto_flex_card(actor_id, chat_id, user_info, trade_ref=ref)
+            return
+
+        if data.startswith("flex_p:"):
+            if not _verify_tier_access(actor_id, user_info, "poly", reply_chat_id=chat_id):
+                return
+            ref = data.split(":", 1)[1].strip()
+            _send_poly_flex_card(actor_id, chat_id, user_info, trade_ref=ref)
+            return
+
+        # 6. Handle PnL Card Studio Customization Callbacks
+        if data.startswith("pnlcard:"):
+            is_auth, _ = is_user_authorized(actor_id, user_info)
+            if not is_auth and not admin_flag:
+                send_telegram_message(UNAUTHORIZED_HELP_TEXT, chat_id=chat_id)
+                return
+            sub_action = data.split(":", 1)[1].strip()
+            cfg = get_pnl_card_config(actor_id)
+            if sub_action == "upload":
+                mark_awaiting_custom_photo(actor_id, True)
+                send_telegram_message(
+                    "📸 <b>Send Your Custom PnL Card Picture Now!</b>\n\n"
+                    "Drop any image or photo in this chat within the next 10 minutes and I'll save it as your personal Flex PnL background.\n"
+                    "<i>(Tip: 16:9 landscape or portrait photos both auto-fit cleanly with readable dark contrast!)</i>",
+                    chat_id=chat_id,
+                    reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "pnlcard:cancel_upload"}]]},
+                )
+                return
+            if sub_action == "cancel_upload":
+                mark_awaiting_custom_photo(actor_id, False)
+            elif sub_action == "clearphoto":
+                clear_custom_card_photo(actor_id)
+            elif sub_action == "toggle_usd":
+                update_pnl_card_config(actor_id, show_usd=(not cfg.show_usd))
+            elif sub_action == "toggle_handle":
+                update_pnl_card_config(actor_id, show_handle=(not cfg.show_handle))
+            elif sub_action.startswith("dim:"):
+                lvl = sub_action.split(":", 1)[1]
+                if lvl in DIM_LEVELS:
+                    update_pnl_card_config(actor_id, dim_level=lvl)
+            elif sub_action.startswith("theme:"):
+                th = sub_action.split(":", 1)[1]
+                if th in CARD_THEMES:
+                    update_pnl_card_config(actor_id, theme=th)
+            elif sub_action.startswith("preview:"):
+                m_type = sub_action.split(":", 1)[1]
+                _send_pnlcard_preview(actor_id, chat_id, user_info, market_type=("poly" if m_type == "poly" else "crypto"))
+                return
+
+            studio_msg, studio_kb = _build_pnlcard_studio_message_and_kb(actor_id, user_info)
+            send_telegram_message(studio_msg, chat_id=chat_id, reply_markup=studio_kb)
             return
 
         # Normalize data as standard command with slash if needed
@@ -849,15 +1244,64 @@ def _send_poly_summary(
 def handle_message(message: dict) -> None:
     if not isinstance(message, dict):
         return
-    chat_id = (message.get("chat") or {}).get("id")
+    chat_obj = message.get("chat") or {}
+    chat_id = chat_obj.get("id")
+    chat_type = str(chat_obj.get("type") or "private").lower()
     user_info = message.get("from") or {}
-    raw_text = (message.get("text") or "").strip()
-    text = raw_text.lower()
-
-    if not chat_id or not text:
+    if not chat_id:
         return
 
     actor_id = _actor_id(chat_id, user_info)
+    admin_flag = is_admin(chat_id) or (user_info and is_admin(user_info.get("id")))
+
+    # Handle user-uploaded custom PnL card background photos
+    photos = message.get("photo")
+    doc = message.get("document") if isinstance(message.get("document"), dict) else None
+    uploaded_file_id = ""
+    if isinstance(photos, list) and photos:
+        last_p = photos[-1] if isinstance(photos[-1], dict) else {}
+        uploaded_file_id = str(last_p.get("file_id") or "").strip()
+    elif doc and str(doc.get("mime_type") or "").lower().startswith("image/"):
+        uploaded_file_id = str(doc.get("file_id") or "").strip()
+
+    caption_raw = str(message.get("caption") or "").strip()
+    caption_low = caption_raw.lower()
+    if uploaded_file_id:
+        wants_card_bg = (
+            is_awaiting_custom_photo(actor_id)
+            or caption_low.startswith(("/pnlcard", "/setcard", "/card"))
+            or (chat_type == "private" and not caption_low.startswith("/"))
+        )
+        if wants_card_bg:
+            is_auth, _ = is_user_authorized(actor_id, user_info)
+            if not is_auth and not admin_flag:
+                send_telegram_message(UNAUTHORIZED_HELP_TEXT, chat_id=chat_id)
+                return
+            set_custom_card_photo(actor_id, uploaded_file_id)
+            send_telegram_message(
+                "✅ <b>Custom Flex PnL Background Picture Saved!</b> 🖼️\n\n"
+                "Every time you tap <b>🔥 Flex PnL</b> after closing a Crypto trade or Kalshi Prediction, your card will use this custom picture.\n\n"
+                "👇 <b>Tap a button below to preview your new card or adjust contrast/$ visibility:</b>",
+                chat_id=chat_id,
+                reply_markup={
+                    "inline_keyboard": [
+                        [
+                            {"text": "👀 Preview Crypto Card", "callback_data": "pnlcard:preview:crypto"},
+                            {"text": "👀 Preview Kalshi Card", "callback_data": "pnlcard:preview:poly"},
+                        ],
+                        [
+                            {"text": "🖼️ Card Settings (/pnlcard)", "callback_data": "/pnlcard"},
+                        ],
+                    ]
+                },
+            )
+            return
+
+    raw_text = (message.get("text") or caption_raw or "").strip()
+    text = raw_text.lower()
+
+    if not text:
+        return
     parts = raw_text.split()
     command = parts[0].split("@", 1)[0].lower()
     subcmd = parts[1] if len(parts) > 1 else ""
@@ -1198,6 +1642,7 @@ def handle_message(message: dict) -> None:
                 "/penter", "/polyenter", "/kenter",
                 "/pstatus", "/polystatus", "/pbets", "/kstatus", "/kbets",
                 "/pclose", "/polyclose", "/pcashout", "/kclose",
+                "/pflex", "/kflex", "/polyflex", "/kalshiflex",
                 "/pwallet", "/polywallet", "/pstats", "/preset", "/kwallet", "/kstats", "/kreset",
             }
             | _POLY_SUMMARY_COMMANDS
@@ -1334,8 +1779,13 @@ def handle_message(message: dict) -> None:
                     _, close_msg = close_all_poly_trades(user_id=actor_id)
                     send_telegram_message(close_msg, chat_id=chat_id)
                     return
-                ok, close_msg, _ = close_poly_trade(subcmd, reason="MANUAL_CLOSE", user_id=actor_id)
-                send_telegram_message(close_msg, chat_id=chat_id)
+                ok, close_msg, closed_obj = close_poly_trade(subcmd, reason="MANUAL_CLOSE", user_id=actor_id)
+                close_kb = build_poly_flex_keyboard(closed_obj.pos_id) if (ok and closed_obj is not None) else None
+                send_telegram_message(close_msg, chat_id=chat_id, reply_markup=close_kb)
+                return
+
+            if command in {"/pflex", "/kflex", "/polyflex", "/kalshiflex"}:
+                _send_poly_flex_card(actor_id, chat_id, user_info, trade_ref=subcmd)
                 return
 
             if command in {"/preset", "/kreset"} or (command in {"/pwallet", "/polywallet", "/kwallet"} and subcmd.lower() == "reset"):
@@ -1390,6 +1840,50 @@ def handle_message(message: dict) -> None:
             )
             return
 
+        if command in {"/pnlcard", "/setcard", "/cardsettings", "/flexsettings"}:
+            is_auth, _ = is_user_authorized(actor_id, user_info)
+            if not is_auth and not admin_flag:
+                send_telegram_message(UNAUTHORIZED_HELP_TEXT, chat_id=chat_id)
+                return
+            sub_low = subcmd.lower()
+            if sub_low in ("upload", "photo", "pic", "picture", "bg"):
+                mark_awaiting_custom_photo(actor_id, True)
+                send_telegram_message(
+                    "📸 <b>Send Your Custom PnL Card Picture Now!</b>\n\n"
+                    "Drop any photo in this chat within the next 10 minutes to set it as your Flex PnL card background.",
+                    chat_id=chat_id,
+                )
+                return
+            if sub_low in ("clear", "clearphoto", "resetphoto", "default"):
+                clear_custom_card_photo(actor_id)
+            elif sub_low in ("name", "handle", "tag"):
+                custom_val = " ".join(parts[2:]).strip()
+                if custom_val.lower() in ("off", "hide", "none"):
+                    update_pnl_card_config(actor_id, show_handle=False)
+                elif custom_val.lower() in ("reset", "default"):
+                    update_pnl_card_config(actor_id, custom_handle="", show_handle=True)
+                elif custom_val:
+                    update_pnl_card_config(actor_id, custom_handle=custom_val[:28], show_handle=True)
+                else:
+                    send_telegram_message(
+                        "🏷️ Usage: <code>/pnlcard name @YourHandle</code> (or <code>/pnlcard name reset</code>)",
+                        chat_id=chat_id,
+                    )
+                    return
+            elif sub_low in ("usd", "dollar", "dollars"):
+                arg2 = parts[2].lower() if len(parts) > 2 else ""
+                curr_cfg = get_pnl_card_config(actor_id)
+                new_usd = True if arg2 == "on" else (False if arg2 == "off" else (not curr_cfg.show_usd))
+                update_pnl_card_config(actor_id, show_usd=new_usd)
+            elif sub_low == "preview":
+                m_arg = parts[2].lower() if len(parts) > 2 else ("poly" if get_user_access_tier(actor_id) == "poly" and not admin_flag else "crypto")
+                _send_pnlcard_preview(actor_id, chat_id, user_info, market_type=("poly" if m_arg in ("poly", "kalshi", "prediction") else "crypto"))
+                return
+
+            studio_msg, studio_kb = _build_pnlcard_studio_message_and_kb(actor_id, user_info)
+            send_telegram_message(studio_msg, chat_id=chat_id, reply_markup=studio_kb)
+            return
+
         if command in {"/news", "/catalyst", "/catalysts"}:
             is_auth, _ = is_user_authorized(actor_id, user_info)
             if not is_auth and not admin_flag:
@@ -1413,14 +1907,19 @@ def handle_message(message: dict) -> None:
             "/setleverage", "/leverage", "/lev", "/setlev",
             "/enter", "/paper_enter", "/trade",
             "/close", "/closeall",
+            "/flex", "/cflex", "/cryptoflex",
         }
 
         if command in crypto_commands:
-            # If a Prediction-only user types /summary, /weekly, or /monthly, automatically show their Kalshi report
-            if command in _CRYPTO_SUMMARY_COMMANDS and get_user_access_tier(actor_id) == "poly" and not admin_flag:
-                period_mode, target_date = _parse_summary_args(command, subcmd)
-                _send_poly_summary(chat_id, period_mode=period_mode, target_date=target_date, user_id=actor_id)
-                return
+            # If a Prediction-only user types /summary, /weekly, /monthly, or /flex, automatically show their Kalshi version
+            if get_user_access_tier(actor_id) == "poly" and not admin_flag:
+                if command in _CRYPTO_SUMMARY_COMMANDS:
+                    period_mode, target_date = _parse_summary_args(command, subcmd)
+                    _send_poly_summary(chat_id, period_mode=period_mode, target_date=target_date, user_id=actor_id)
+                    return
+                if command == "/flex":
+                    _send_poly_flex_card(actor_id, chat_id, user_info, trade_ref=subcmd)
+                    return
 
             if not _verify_tier_access(actor_id, user_info, "crypto", reply_chat_id=chat_id):
                 return
@@ -1726,8 +2225,17 @@ def handle_message(message: dict) -> None:
                         chat_id=chat_id,
                     )
                     return
-                ok, msg, _ = close_paper_trade(target_sym, curr_price, reason="MANUAL_CLOSE", user_id=actor_id)
-                send_telegram_message(msg, chat_id=chat_id)
+                ok, msg, closed_hist = close_paper_trade(target_sym, curr_price, reason="MANUAL_CLOSE", user_id=actor_id)
+                close_kb = (
+                    build_crypto_flex_keyboard(closed_hist.get("id", target_sym))
+                    if (ok and isinstance(closed_hist, dict))
+                    else None
+                )
+                send_telegram_message(msg, chat_id=chat_id, reply_markup=close_kb)
+                return
+
+            if command in {"/flex", "/cflex", "/cryptoflex"}:
+                _send_crypto_flex_card(actor_id, chat_id, user_info, trade_ref=subcmd)
                 return
 
             if command in COMMANDS:
