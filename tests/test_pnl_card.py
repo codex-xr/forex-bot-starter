@@ -184,9 +184,23 @@ def test_custom_picture_upload_usd_privacy_toggle_and_group_chat_safety():
 
     cfg2 = get_pnl_card_config(uid)
     assert cfg2.show_usd is False
+    assert cfg2.show_stake is True
     assert cfg2.custom_handle == "@GoatKing"
 
-    # 4. Preview card composites the downloaded custom JPEG background cleanly
+    # 3b. Toggle Entry Stake OFF independently, and verify Hide Both / Show Both work too
+    with patch("bot.telegram_commands.send_telegram_message") as mock_studio_msg:
+        handle_callback_query({
+            "id": "cb_stk",
+            "from": {"id": uid, "username": "flex_artist"},
+            "message": {"chat": {"id": uid}},
+            "data": "pnlcard:toggle_stake",
+        })
+        assert "EVIL.FUN PNL CARD STUDIO" in mock_studio_msg.call_args[0][0]
+    cfg3 = get_pnl_card_config(uid)
+    assert cfg3.show_usd is False
+    assert cfg3.show_stake is False
+
+    # 4. Preview card composites the downloaded custom JPEG background cleanly & includes 1-tap Profit/Stake toggles
     sample_jpg = _make_sample_jpeg_bytes((140, 40, 190))
     with patch("bot.telegram_commands.download_telegram_file_bytes", return_value=sample_jpg), \
          patch("bot.telegram_commands.send_telegram_photo") as mock_preview_photo:
@@ -198,5 +212,19 @@ def test_custom_picture_upload_usd_privacy_toggle_and_group_chat_safety():
         })
         assert mock_preview_photo.call_count == 1
         out_png = mock_preview_photo.call_args[0][0]
+        prev_kb = mock_preview_photo.call_args[1]["reply_markup"]["inline_keyboard"]
+        assert prev_kb[0][0]["callback_data"] == "pnlcard:q_usd:prev_p"
+        assert prev_kb[0][1]["callback_data"] == "pnlcard:q_stk:prev_p"
         im = Image.open(io.BytesIO(out_png))
         assert im.size == (1200, 675)
+
+        # Tapping 1-tap Profit $ button directly under the preview card flips show_usd ON and re-renders immediately
+        handle_callback_query({
+            "id": "cb_quick_usd",
+            "from": {"id": uid, "username": "flex_artist"},
+            "message": {"chat": {"id": uid}},
+            "data": "pnlcard:q_usd:prev_p",
+        })
+        assert mock_preview_photo.call_count == 2
+        assert get_pnl_card_config(uid).show_usd is True
+        assert get_pnl_card_config(uid).show_stake is False

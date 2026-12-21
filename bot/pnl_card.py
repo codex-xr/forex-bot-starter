@@ -50,6 +50,7 @@ DIM_LEVELS: dict[str, int] = {
 class UserPnlCardConfig:
     bg_file_id: str = ""
     show_usd: bool = True
+    show_stake: bool = True
     show_handle: bool = True
     custom_handle: str = ""
     theme: str = "cyber"       # "cyber", "gold", "matrix"
@@ -365,9 +366,9 @@ def render_pnl_card_png(
 
     # 1. Top Terminal Header Pill + Exit Status Pill
     brand_text = (
-        "KALSHI PREDICTION  ·  GOAT FUNDED"
+        "EVIL.FUN  ·  PREDICTIONS"
         if market_type == "poly"
-        else "VIP CRYPTO & MEMECOIN TERMINAL"
+        else "EVIL.FUN"
     )
     brand_w = int(draw.textlength(brand_text, font=f_brand)) + 38
     draw.rounded_rectangle((56, 48, 56 + brand_w, 92), radius=14, fill=(15, 23, 42, 205), outline=(*accent_rgb, 140), width=1)
@@ -418,13 +419,17 @@ def render_pnl_card_png(
     draw.text((58, hero_y), hero_str, font=f_hero, fill=(*pnl_rgb, 255))
 
     sub_y = hero_y + 126
+    sub_parts: list[str] = []
     if card_cfg.show_usd:
         usd_sign = "+" if pnl_usd >= 0 else "-"
-        usd_str = f"{usd_sign}${abs(pnl_usd):,.2f} USD"
-        if stake_label:
-            usd_str += f"   ·   Stake {stake_label}"
-        draw.text((62, sub_y + 2), usd_str, font=f_sub_usd, fill=(0, 0, 0, 165))
-        draw.text((60, sub_y), usd_str, font=f_sub_usd, fill=(241, 245, 249, 245))
+        sub_parts.append(f"{usd_sign}${abs(pnl_usd):,.2f} USD")
+    if card_cfg.show_stake and stake_label:
+        sub_parts.append(f"Stake {stake_label}")
+
+    if sub_parts:
+        sub_str = "   ·   ".join(sub_parts)
+        draw.text((62, sub_y + 2), sub_str, font=f_sub_usd, fill=(0, 0, 0, 165))
+        draw.text((60, sub_y), sub_str, font=f_sub_usd, fill=(241, 245, 249, 245))
     else:
         roe_lbl = "REALIZED PREDICTION ROI" if market_type == "poly" else "REALIZED TRADE ROE"
         draw.text((62, sub_y + 6), roe_lbl, font=f_badge, fill=(148, 163, 184, 230))

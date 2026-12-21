@@ -579,7 +579,8 @@ def _build_pnlcard_studio_message_and_kb(user_id: int | str, user_info: dict | N
     cfg = get_pnl_card_config(user_id)
     has_pic = bool(cfg.bg_file_id)
     pic_status = "✅ <b>Custom Uploaded Picture Active</b>" if has_pic else f"🎨 <b>Built-In Theme ({cfg.theme.upper()})</b>"
-    usd_status = "🟢 <b>SHOWN</b> (ROI % + Dollar PnL)" if cfg.show_usd else "🔒 <b>HIDDEN</b> (ROI % Only)"
+    usd_status = "🟢 <b>SHOWN</b>" if cfg.show_usd else "🔒 <b>HIDDEN</b>"
+    stake_status = "🟢 <b>SHOWN</b>" if cfg.show_stake else "🔒 <b>HIDDEN</b>"
     if not cfg.show_handle:
         name_status = "🔒 <b>HIDDEN</b>"
     elif cfg.custom_handle.strip():
@@ -590,20 +591,27 @@ def _build_pnlcard_studio_message_and_kb(user_id: int | str, user_info: dict | N
         name_status = f"🟢 <b>{html.escape(default_lbl)}</b> <i>(Telegram default)</i>"
 
     msg = (
-        "🖼️ <b>FLEX PNL CARD STUDIO — CUSTOMIZATION</b>\n"
+        "🖼️ <b>EVIL.FUN PNL CARD STUDIO — CUSTOMIZATION</b>\n"
         "<i>Manual Shareable Cards for Crypto &amp; Kalshi Predictions</i>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"• <b>Background Picture:</b> {pic_status}\n"
-        f"• <b>Dollar Amount ($ PnL):</b> {usd_status}\n"
+        f"• <b>Dollar Profit ($ PnL):</b> {usd_status}\n"
+        f"• <b>Entry Stake / Margin ($):</b> {stake_status}\n"
         f"• <b>Trader Name on Card:</b> {name_status}\n"
         f"• <b>Photo Contrast Overlay:</b> <code>{cfg.dim_level.capitalize()}</code>\n\n"
-        "💡 <b>How to Set Your Custom Picture:</b>\n"
-        "Tap <b>📸 Upload Custom Picture</b> below (or send any photo directly to this chat with caption <code>/pnlcard</code>)!\n"
-        "To set a custom trader handle, type: <code>/pnlcard name @YourTag</code>"
+        "💡 <b>How to Customize:</b>\n"
+        "• Tap <b>💰 Profit $</b> or <b>💵 Stake $</b> below to toggle your profit amount and entry stake ON/OFF independently (or hide both for pure <code>%</code> ROI cards!).\n"
+        "• Tap <b>📸 Upload Custom Picture</b> to set any photo, or type <code>/pnlcard name @YourTag</code>."
     )
 
-    usd_btn_lbl = "🔒 Hide $ Amount" if cfg.show_usd else "💵 Show $ Amount"
-    name_btn_lbl = "🔒 Hide Trader Name" if cfg.show_handle else "👤 Show Trader Name"
+    usd_btn_lbl = "💰 Profit $: ON (Tap Off)" if cfg.show_usd else "🔒 Profit $: OFF (Tap On)"
+    stake_btn_lbl = "💵 Stake $: ON (Tap Off)" if cfg.show_stake else "🔒 Stake $: OFF (Tap On)"
+    both_btn = (
+        {"text": "🔒 Hide Both ($ & Stake)", "callback_data": "pnlcard:hide_both"}
+        if (cfg.show_usd or cfg.show_stake)
+        else {"text": "💵 Show Both ($ & Stake)", "callback_data": "pnlcard:show_both"}
+    )
+    name_btn_lbl = "👤 Name: ON" if cfg.show_handle else "🔒 Name: OFF"
     rows = [
         [
             {"text": "📸 Upload Custom Picture", "callback_data": "pnlcard:upload"},
@@ -611,6 +619,10 @@ def _build_pnlcard_studio_message_and_kb(user_id: int | str, user_info: dict | N
         ],
         [
             {"text": usd_btn_lbl, "callback_data": "pnlcard:toggle_usd"},
+            {"text": stake_btn_lbl, "callback_data": "pnlcard:toggle_stake"},
+        ],
+        [
+            both_btn,
             {"text": name_btn_lbl, "callback_data": "pnlcard:toggle_handle"},
         ],
         [
@@ -634,6 +646,16 @@ def _build_pnlcard_studio_message_and_kb(user_id: int | str, user_info: dict | N
     return msg, {"inline_keyboard": rows}
 
 
+def _build_card_quick_toggle_row(cfg, context_token: str) -> list[dict]:
+    """1-tap Profit $ and Entry Stake $ toggles placed directly underneath a rendered PnL card."""
+    p_lbl = "💰 Profit $: ON" if cfg.show_usd else "🔒 Profit $: OFF"
+    s_lbl = "💵 Stake $: ON" if cfg.show_stake else "🔒 Stake $: OFF"
+    return [
+        {"text": p_lbl, "callback_data": f"pnlcard:q_usd:{context_token}"},
+        {"text": s_lbl, "callback_data": f"pnlcard:q_stk:{context_token}"},
+    ]
+
+
 def _send_pnlcard_preview(
     user_id: int | str,
     chat_id: int | str,
@@ -642,6 +664,7 @@ def _send_pnlcard_preview(
 ) -> None:
     cfg = get_pnl_card_config(user_id)
     bg_bytes = _resolve_user_bg_bytes(cfg.bg_file_id)
+    ctx_tok = "prev_p" if market_type == "poly" else "prev_c"
     if market_type == "poly":
         png_bytes = render_pnl_card_png(
             market_type="poly",
@@ -660,7 +683,7 @@ def _send_pnlcard_preview(
             fallback_user=user_info,
             bg_image_bytes=bg_bytes,
         )
-        cap = "👀 <b>Kalshi Prediction PnL Card Preview</b>\n<i>Tap Customize below to adjust picture, contrast, or $ visibility.</i>"
+        cap = "👀 <b>EVIL.FUN Prediction Card Preview</b>\n<i>Tap the buttons below to toggle Profit $ or Entry Stake $ ON/OFF instantly.</i>"
     else:
         png_bytes = render_pnl_card_png(
             market_type="crypto",
@@ -679,13 +702,18 @@ def _send_pnlcard_preview(
             fallback_user=user_info,
             bg_image_bytes=bg_bytes,
         )
-        cap = "👀 <b>Crypto Flex PnL Card Preview</b>\n<i>Tap Customize below to adjust picture, contrast, or $ visibility.</i>"
+        cap = "👀 <b>EVIL.FUN Crypto Card Preview</b>\n<i>Tap the buttons below to toggle Profit $ or Entry Stake $ ON/OFF instantly.</i>"
 
     send_telegram_photo(
         png_bytes,
         caption=cap,
         chat_id=chat_id,
-        reply_markup={"inline_keyboard": [[{"text": "🖼️ Back to Card Settings (/pnlcard)", "callback_data": "/pnlcard"}]]},
+        reply_markup={
+            "inline_keyboard": [
+                _build_card_quick_toggle_row(cfg, ctx_tok),
+                [{"text": "🖼️ Back to Card Settings (/pnlcard)", "callback_data": "/pnlcard"}],
+            ]
+        },
     )
 
 
@@ -745,7 +773,7 @@ def _send_crypto_flex_card(
         entry_label=f"${_fmt_price(target.entry_price)}",
         exit_label=f"${_fmt_price(target.exit_price)}",
         status_badge=st_badge,
-        stake_label=f"${target.size_usd:,.2f}" if cfg.show_usd else "",
+        stake_label=f"${target.size_usd:,.2f}",
         confidence=getattr(target, "confidence", None),
         date_label=str(target.date_str or ""),
         cfg=cfg,
@@ -758,16 +786,18 @@ def _send_crypto_flex_card(
         f"🔥 <b>{html.escape(target.display_symbol)} ({side_str})</b> — "
         f"<b>{sign}{target.pnl_pct:.2f}%</b>{usd_part}"
     )
+    short_id = str(target.id or "")[-36:] or "-1"
     send_telegram_photo(
         png_bytes,
         caption=cap,
         chat_id=chat_id,
         reply_markup={
             "inline_keyboard": [
+                _build_card_quick_toggle_row(cfg, f"c:{short_id}"),
                 [
-                    {"text": "🖼️ Customize Card (/pnlcard)", "callback_data": "/pnlcard"},
+                    {"text": "🖼️ Card Studio (/pnlcard)", "callback_data": "/pnlcard"},
                     {"text": "📈 Crypto Menu", "callback_data": "menu_crypto"},
-                ]
+                ],
             ]
         },
     )
@@ -829,7 +859,7 @@ def _send_poly_flex_card(
         entry_label=f"{target.entry_price * 100:.1f}¢",
         exit_label=f"{target.exit_price * 100:.1f}¢",
         status_badge=st_badge,
-        stake_label=f"${target.bet_size_usd:,.2f}" if cfg.show_usd else "",
+        stake_label=f"${target.bet_size_usd:,.2f}",
         confidence=getattr(target, "confidence", None),
         date_label=str(target.exit_date or ""),
         cfg=cfg,
@@ -843,16 +873,18 @@ def _send_poly_flex_card(
         f"🔮 <b>{html.escape(short_q)} (BUY {html.escape(side_u)})</b> — "
         f"<b>{sign}{target.pnl_pct:.1f}%</b>{usd_part}"
     )
+    short_pid = str(target.pos_id or "")[-36:] or "-1"
     send_telegram_photo(
         png_bytes,
         caption=cap,
         chat_id=chat_id,
         reply_markup={
             "inline_keyboard": [
+                _build_card_quick_toggle_row(cfg, f"p:{short_pid}"),
                 [
-                    {"text": "🖼️ Customize Card (/pnlcard)", "callback_data": "/pnlcard"},
+                    {"text": "🖼️ Card Studio (/pnlcard)", "callback_data": "/pnlcard"},
                     {"text": "🔮 Prediction Menu", "callback_data": "menu_poly"},
-                ]
+                ],
             ]
         },
     )
@@ -1060,8 +1092,37 @@ def handle_callback_query(callback_query: dict) -> None:
                 clear_custom_card_photo(actor_id)
             elif sub_action == "toggle_usd":
                 update_pnl_card_config(actor_id, show_usd=(not cfg.show_usd))
+            elif sub_action == "toggle_stake":
+                update_pnl_card_config(actor_id, show_stake=(not cfg.show_stake))
+            elif sub_action == "hide_both":
+                update_pnl_card_config(actor_id, show_usd=False, show_stake=False)
+            elif sub_action == "show_both":
+                update_pnl_card_config(actor_id, show_usd=True, show_stake=True)
             elif sub_action == "toggle_handle":
                 update_pnl_card_config(actor_id, show_handle=(not cfg.show_handle))
+            elif sub_action.startswith(("q_usd:", "q_stk:")):
+                is_usd_toggle = sub_action.startswith("q_usd:")
+                ctx = sub_action.split(":", 1)[1]
+                if is_usd_toggle:
+                    update_pnl_card_config(actor_id, show_usd=(not cfg.show_usd))
+                else:
+                    update_pnl_card_config(actor_id, show_stake=(not cfg.show_stake))
+                if ctx == "prev_p":
+                    _send_pnlcard_preview(actor_id, chat_id, user_info, market_type="poly")
+                    return
+                if ctx == "prev_c":
+                    _send_pnlcard_preview(actor_id, chat_id, user_info, market_type="crypto")
+                    return
+                if ctx.startswith("c:"):
+                    if not _verify_tier_access(actor_id, user_info, "crypto", reply_chat_id=chat_id):
+                        return
+                    _send_crypto_flex_card(actor_id, chat_id, user_info, trade_ref=ctx[2:])
+                    return
+                if ctx.startswith("p:"):
+                    if not _verify_tier_access(actor_id, user_info, "poly", reply_chat_id=chat_id):
+                        return
+                    _send_poly_flex_card(actor_id, chat_id, user_info, trade_ref=ctx[2:])
+                    return
             elif sub_action.startswith("dim:"):
                 lvl = sub_action.split(":", 1)[1]
                 if lvl in DIM_LEVELS:
@@ -1870,11 +1931,20 @@ def handle_message(message: dict) -> None:
                         chat_id=chat_id,
                     )
                     return
-            elif sub_low in ("usd", "dollar", "dollars"):
+            elif sub_low in ("usd", "dollar", "dollars", "profit", "profits"):
                 arg2 = parts[2].lower() if len(parts) > 2 else ""
                 curr_cfg = get_pnl_card_config(actor_id)
                 new_usd = True if arg2 == "on" else (False if arg2 == "off" else (not curr_cfg.show_usd))
                 update_pnl_card_config(actor_id, show_usd=new_usd)
+            elif sub_low in ("stake", "margin", "amount", "entry"):
+                arg2 = parts[2].lower() if len(parts) > 2 else ""
+                curr_cfg = get_pnl_card_config(actor_id)
+                new_stk = True if arg2 == "on" else (False if arg2 == "off" else (not curr_cfg.show_stake))
+                update_pnl_card_config(actor_id, show_stake=new_stk)
+            elif sub_low in ("hideall", "%only", "roionly"):
+                update_pnl_card_config(actor_id, show_usd=False, show_stake=False)
+            elif sub_low == "showall":
+                update_pnl_card_config(actor_id, show_usd=True, show_stake=True)
             elif sub_low == "preview":
                 m_arg = parts[2].lower() if len(parts) > 2 else ("poly" if get_user_access_tier(actor_id) == "poly" and not admin_flag else "crypto")
                 _send_pnlcard_preview(actor_id, chat_id, user_info, market_type=("poly" if m_arg in ("poly", "kalshi", "prediction") else "crypto"))
