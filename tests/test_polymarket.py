@@ -58,6 +58,8 @@ def clean_test_state(monkeypatch):
     _SERIES_TITLE_CACHE.clear()
     _RECENT_SIGNALS_BY_USER.clear()
     _SIGNALS_BY_MARKET_ID.clear()
+    from bot.polymarket_engine import _CRYPTO_SPOT_CACHE
+    _CRYPTO_SPOT_CACHE.clear()
 
 
 SAMPLE_MARKET_RAW = {
@@ -941,6 +943,135 @@ class TestKalshiSignalTrapGuards:
         assert "KXBTCD-26DEC2117-T45999.99" not in returned_ids
         assert "KXPERFORMSUPERBOWL-27-ALI" not in returned_ids
         assert returned_ids == {"KXSB-27-SF", "KXBTCMINMON-BTC-26DEC31-4000000"}
+
+    def test_prioritizes_1day_maturity_and_blocks_multiday_unsynced_or_stale_games(self):
+        from datetime import datetime, timedelta, timezone
+
+        now_utc = datetime.now(timezone.utc)
+        iso = lambda dt: dt.isoformat().replace("+00:00", "Z")
+
+        # 1. Tonight's NBA game: expected_expiration_time in +9h, even though Kalshi pads close_time to +54h -> ACCEPTED & #1!
+        tonight_nba = {
+            **SAMPLE_MARKET_RAW,
+            "ticker": "KXNBAGAME-26DEC21NYKCLE-NYK",
+            "event_ticker": "KXNBAGAME-26DEC21NYKCLE",
+            "_series_ticker": "KXNBAGAME",
+            "_event_title": "New York vs Cleveland",
+            "_event_category": "Sports",
+            "title": "New York wins",
+            "yes_sub_title": "New York",
+            "strike_type": "",
+            "expected_expiration_time": iso(now_utc + timedelta(hours=9)),
+            "close_time": iso(now_utc + timedelta(hours=54)),
+            "yes_bid_dollars": "0.4100",
+            "yes_ask_dollars": "0.4200",
+            "volume_24h_fp": "120000.00",
+            "open_interest_fp": "65000.00",
+            "oneHourPriceChange": -0.01,
+            "oneDayPriceChange": -0.03,
+            "oneWeekPriceChange": -0.04,
+            "_live_kalshi_feed": True,
+        }
+
+        # 2. 5-day-ahead NFL game (+110h expected_expiration_time) -> BLOCKED on live Goat Funded feed
+        future_5d_nfl = {
+            **tonight_nba,
+            "ticker": "KXNFLGAME-26DEC26HOUPHI-HOU",
+            "event_ticker": "KXNFLGAME-26DEC26HOUPHI",
+            "_series_ticker": "KXNFLGAME",
+            "_event_title": "Houston vs Philadelphia",
+            "expected_expiration_time": iso(now_utc + timedelta(hours=110)),
+            "close_time": iso(now_utc + timedelta(hours=155)),
+        }
+
+        # 3. Already-finished game (-10h expected_expiration_time, +35h delayed close_time) -> REJECTED
+        stale_finished_game = {
+            **tonight_nba,
+            "ticker": "KXSWISSLEAGUEGAME-26DEC19FCBFCZ-FCB",
+            "event_ticker": "KXSWISSLEAGUEGAME-26DEC19FCBFCZ",
+            "_series_ticker": "KXSWISSLEAGUEGAME",
+            "_event_title": "Basel vs Zurich",
+            "expected_expiration_time": iso(now_utc - timedelta(hours=10)),
+            "close_time": iso(now_utc + timedelta(hours=35)),
+        }
+
+        # 4. 25-day verified Sports division future with higher volume/momentum -> must rank BEHIND tonight's 1-day game
+        division_future_25d = {
+            **tonight_nba,
+            "ticker": "KXNFLAFCWEST-26-DEN",
+            "event_ticker": "KXNFLAFCWEST-26",
+            "_series_ticker": "KXNFLAFCWEST",
+            "_event_title": "AFC West Division Winner",
+            "title": "Will Denver win the AFC West?",
+            "yes_sub_title": "Denver",
+            "expected_expiration_time": iso(now_utc + timedelta(days=25)),
+            "close_time": iso(now_utc + timedelta(days=40)),
+            "volume_24h_fp": "450000.00",
+            "oneDayPriceChange": -0.07,
+            "oneWeekPriceChange": -0.10,
+        }
+
+        # 5. Short-term (10d) vs 1-year (375d) S&P 500 Non-Sports: 10d MUST rank ahead of 375d
+        sp500_10d = {
+            **SAMPLE_MARKET_RAW,
+            "ticker": "KXINXY-26DEC31H1600-B6900",
+            "event_ticker": "KXINXY-26DEC31H1600",
+            "_series_ticker": "KXINXY",
+            "_event_title": "S&P close price end of 2026?",
+            "_event_category": "Financials",
+            "title": "S&P close price end of 2026?",
+            "yes_sub_title": "6,800 to 6,999.99",
+            "expected_expiration_time": iso(now_utc + timedelta(days=10)),
+            "close_time": iso(now_utc + timedelta(days=10)),
+            "yes_bid_dollars": "0.5500",
+            "yes_ask_dollars": "0.5600",
+            "volume_24h_fp": "45000.00",
+            "oneHourPriceChange": 0.01,
+            "oneDayPriceChange": 0.025,
+            "oneWeekPriceChange": 0.04,
+            "_live_kalshi_feed": True,
+        }
+        sp500_375d = {
+            **sp500_10d,
+            "ticker": "KXINXY-27DEC31H1600-B7500",
+            "event_ticker": "KXINXY-27DEC31H1600",
+            "_event_title": "S&P 2027 year end price range",
+            "expected_expiration_time": iso(now_utc + timedelta(days=375)),
+            "close_time": iso(now_utc + timedelta(days=375)),
+            "volume_24h_fp": "190000.00",
+            "oneDayPriceChange": 0.06,
+            "oneWeekPriceChange": 0.09,
+        }
+
+        # 6. Cheap 25c NO longshot trap (yes=0.75, Sports only allows NO=0.25 < 38c floor) -> REJECTED even in relaxed scan
+        cheap_25c_longshot = {
+            **division_future_25d,
+            "ticker": "KXPREMIERLEAGUE-26-ARS",
+            "event_ticker": "KXPREMIERLEAGUE-26",
+            "_series_ticker": "KXPREMIERLEAGUE",
+            "_event_title": "English Premier League Winner",
+            "yes_bid_dollars": "0.7450",
+            "yes_ask_dollars": "0.7550",
+        }
+
+        with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
+             patch("bot.polymarket_engine.fetch_raw_kalshi_markets", return_value=[
+                 future_5d_nfl, stale_finished_game, division_future_25d,
+                 tonight_nba, sp500_375d, sp500_10d, cheap_25c_longshot,
+             ]):
+            msg, picks = scan_kalshi_signals(query="", limit=10, min_confidence=70, user_id=777096)
+
+        pick_ids = [p.market_id for p in picks]
+        assert "KXNFLGAME-26DEC26HOUPHI-HOU" not in pick_ids
+        assert "KXSWISSLEAGUEGAME-26DEC19FCBFCZ-FCB" not in pick_ids
+        assert "KXPREMIERLEAGUE-26-ARS" not in pick_ids
+        # 1-day NBA game must rank #1 ahead of 25-day division future
+        assert pick_ids[0] == "KXNBAGAME-26DEC21NYKCLE-NYK"
+        assert pick_ids.index("KXNBAGAME-26DEC21NYKCLE-NYK") < pick_ids.index("KXNFLAFCWEST-26-DEN")
+        # 10-day S&P 500 must rank ahead of 375-day S&P 500
+        assert pick_ids.index("KXINXY-26DEC31H1600-B6900") < pick_ids.index("KXINXY-27DEC31H1600-B7500")
+        assert "1-Day Fast Pick" in msg
+
 
 
 
