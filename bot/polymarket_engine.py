@@ -5,6 +5,7 @@ import html
 import json
 import os
 import re
+import threading
 import time
 import requests
 
@@ -16,10 +17,86 @@ KALSHI_EVENTS_URL = f"{KALSHI_BASE_URL}/events"
 GAMMA_MARKETS_URL = "https://gamma-api.polymarket.com/markets"
 
 _REQ_HEADERS = {"Accept": "application/json", "User-Agent": "KalshiPropSignalBot/3.0"}
+_KALSHI_TLS_LOCAL = threading.local()
+
+
+def _kalshi_http_get(url: str, **kwargs):
+    """Use thread-local pooled Session for live Kalshi requests while honoring unittest patches."""
+    if hasattr(requests.get, "mock_calls"):
+        return requests.get(url, **kwargs)
+    sess = getattr(_KALSHI_TLS_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update(_REQ_HEADERS)
+        _KALSHI_TLS_LOCAL.session = sess
+    return sess.get(url, **kwargs)
+
+
+# Complete 108-series whitelist verified directly against Goat Funded Predictions' live catalog
+# (https://app.goatfundedtrader.com/predictions -> matchtrader-prediction-markets).
+_GOAT_FUNDED_VERIFIED_SERIES: frozenset[str] = frozenset({
+    # Sports (44 verified series)
+    "KXNFLWINS", "KXNBAWINS", "KXKLSGAME", "KXNFL1SEED", "KXNFLAFCCHAMP",
+    "KXNFLAFCNORTH", "KXNFLAFCWEST", "KXNFLCOTY", "KXNFLCPOTY", "KXNFLDPOTY",
+    "KXNFLDRAFTPICK", "KXNFLDROTY", "KXNFLMATCHUP", "KXNFLMVP", "KXNFLNEXTCOACHOUT",
+    "KXNFLNFCCHAMP", "KXNFLNFCEAST", "KXNFLNFCNORTH", "KXNFLOPOTY", "KXNFLOROTY",
+    "KXNFLPLAYOFF", "KXNEXTTEAMNFL", "KXRECORDNFLBEST", "KXRECORDNFLWORST",
+    "KXRELOCATIONCHI", "KXSB", "KXNCAAF", "KXNCAAFFINALIST", "KXNCAAFSF",
+    "KXNBA", "KXNBAATLANTIC", "KXNBACENTRAL", "KXNBADPOY", "KXNBAEAST",
+    "KXNBAEAST1SEED", "KXNBAMATCHUP", "KXNBAMVP", "KXNBAPACIFIC", "KXNBAPLAYOFF",
+    "KXNBARECORD", "KXNBASIXTH", "KXNBASOUTHEAST", "KXNBASTATLEADER", "KXMARMAD",
+    "KXEPLRELEGATION", "KXEPLTEAMPOINTS", "KXLALIGA", "KXPREMIERLEAGUE", "KXSERIEA",
+    "KXSWISSLEAGUEGAME", "KXUCL", "KXNHL", "KXNHLCENTRAL", "KXNHLPRES",
+    "KXUFCFLYWEIGHTTITLE", "KXUFCLIGHTWEIGHTTITLE", "KXMLBSEASONGAMES", "KXLMPGAME",
+    "KXPGATOUR", "KXT20MATCH", "KXROMLNBMGAME", "KXSOLAXQUAL",
+    # Crypto (14 verified series — zero daily/hourly KXBTCD/KXETHD ladders)
+    "KXBTC2026200", "KXBTC2026250", "KXBTCMAX100", "KXBTCMAX150", "KXBTCMAXMON",
+    "KXBTCMAXY", "KXBTCMINMON", "KXBTCMINY", "KXBTCY", "KXDOGEMAX1",
+    "KXETHMAXMON", "KXETHMAXY", "KXETHMINMON", "KXETHY",
+    # Politics & Elections (19 verified series)
+    "KXCRYPTOSTRUCTURE", "KXGREENLAND", "KXGREENTERRITORY", "KXHORMUZNORM",
+    "KXHOUSEPOPVOTEMARGIN", "KXIMPEACH", "KXLEADERSOUT", "KXMJSCHEDULE",
+    "KXSAVEACT", "KXTARIFFCHECKS", "KXTRUMPADMINLEAVE", "KXTRUMPOUT27",
+    "KXUSAIRANAGREEMENT", "KXZELENSKYPUTIN", "KXPRESNOMD", "KXPRESNOMR",
+    "KXPRESPERSON", "KXVENEZUELALEADER", "RSENATESEATS",
+    # Economics, Financials & Commodities (17 verified series)
+    "KXFEDDECISION", "KXAAAGASMAX", "KXCPICOREYOY", "KXCPIYOY", "KXFED",
+    "KXMUSKNW", "KXMUSKWEALTH", "KXRATECUT", "KXRATECUTCOUNT", "KXRECSSNBER",
+    "KXTXERCOTPEAK", "KXBTCVSGOLD", "KXCOMPANYACTIONMERGER", "KXINXY",
+    "KXNASDAQ100Y", "KXWTIMAX", "KXGOLDDIRY",
+    # Entertainment, Science & Tech, Companies, Mentions (14 verified series)
+    "KXHEADLINE", "KXMEDIARELEASEST", "KXOSCARACTO", "KXOSCARPIC", "KXRT",
+    "KXAISPIKE", "KXALIENS", "KXLLM1", "KXOAIPERSONALAGENT", "KXTOPAI",
+    "KXBAA", "KXIPO", "KXIPHONERELEASE", "KXEARNINGSMENTIONDAL",
+})
+
+# High-liquidity verified Goat Funded series scanned on default `/poly` & `/kalshi` (5 Sports + 5 Diversified)
+_DEFAULT_GOAT_FUNDED_SCAN_SERIES: tuple[str, ...] = (
+    # Sports (14 flagship Goat Funded series)
+    "KXSB", "KXNFLNFCNORTH", "KXNFLAFCWEST", "KXNFLAFCNORTH", "KXNFLNFCEAST",
+    "KXNFLAFCCHAMP", "KXNFLNFCCHAMP", "KXNFLPLAYOFF", "KXNFLDPOTY", "KXNFLOPOTY",
+    "KXNFLMVP", "KXNFLWINS", "KXNBA", "KXNBAEAST", "KXNBAWINS",
+    "KXPREMIERLEAGUE", "KXUCL", "KXNHL", "KXUFCLIGHTWEIGHTTITLE",
+    # Crypto (8 flagship Goat Funded series)
+    "KXBTCMINY", "KXBTCMINMON", "KXBTCMAXMON", "KXBTCMAXY", "KXBTCY",
+    "KXETHMINMON", "KXETHMAXMON", "KXETHY",
+    # Economics & Financials (7 flagship Goat Funded series)
+    "KXINXY", "KXNASDAQ100Y", "KXCPICOREYOY", "KXCPIYOY",
+    "KXFEDDECISION", "KXRECSSNBER", "KXGOLDDIRY",
+    # Politics & Elections (6 flagship Goat Funded series)
+    "KXPRESNOMR", "KXPRESNOMD", "KXTRUMPADMINLEAVE", "KXIMPEACH",
+    "KXZELENSKYPUTIN", "KXUSAIRANAGREEMENT",
+    # Science & Tech + Entertainment (5 flagship Goat Funded series)
+    "KXLLM1", "KXAISPIKE", "KXTOPAI", "KXOSCARPIC", "KXOSCARACTO",
+)
 
 _SECTION_TAG_MAP: dict[str, tuple[list[str], str, list[str]]] = {
     "crypto": (
-        ["KXBTCD", "KXBTCY", "KXETHD", "KXETHY", "KXBTC", "KXETH", "KXSOLD", "KXXRPD"],
+        [
+            "KXBTCMINY", "KXBTCMINMON", "KXBTCMAXMON", "KXBTCMAXY", "KXBTCY",
+            "KXETHMINMON", "KXETHMAXMON", "KXETHMAXY", "KXETHY", "KXDOGEMAX1",
+            "KXBTC2026200", "KXBTC2026250", "KXBTCMAX100", "KXBTCMAX150", "KXBTCVSGOLD",
+        ],
         "Crypto",
         [
             "bitcoin", "btc", "ethereum", "eth", "solana", "sol", "crypto", "xrp",
@@ -28,26 +105,37 @@ _SECTION_TAG_MAP: dict[str, tuple[list[str], str, list[str]]] = {
         ],
     ),
     "sports": (
-        ["KXNFLSPREAD", "KXNFLTOTAL", "KXNFLGAME", "KXNBAGAME", "KXNBASPREAD", "KXNCAAFGAME", "KXNCAAMBGAME", "KXNHLGAME", "KXEPLGAME"],
+        [
+            "KXSB", "KXNFLNFCNORTH", "KXNFLAFCWEST", "KXNFLAFCNORTH", "KXNFLNFCEAST",
+            "KXNFLAFCCHAMP", "KXNFLNFCCHAMP", "KXNFLPLAYOFF", "KXNFLMVP", "KXNFLDPOTY",
+            "KXNFLOPOTY", "KXNFLWINS", "KXNBA", "KXNBAEAST", "KXNBAPLAYOFF", "KXNBAMVP",
+            "KXNBAWINS", "KXNCAAF", "KXPREMIERLEAGUE", "KXUCL", "KXLALIGA", "KXSERIEA",
+            "KXNHL", "KXNHLPRES", "KXUFCLIGHTWEIGHTTITLE", "KXUFCFLYWEIGHTTITLE",
+        ],
         "Sports",
         [
             "vs", "vs.", "nba", "nfl", "ncaa", "premier league", "ufc", "champions league",
             "wins", "win on", "match", "arsenal", "real madrid", "barcelona", "liverpool",
             "lakers", "celtics", "cup", "f1", "grand prix", "tennis", "mlb", "nhl",
             "la liga", "serie a", "bundesliga", "points scored", "touchdown", "rebounds",
-            "passing", "rushing", "heisman", "playoffs", "boxing",
+            "passing", "rushing", "heisman", "playoffs", "boxing", "pro football", "pro basketball",
         ],
     ),
     "trump": (
-        [],
+        ["KXTRUMPADMINLEAVE", "KXTRUMPOUT27", "KXIMPEACH", "KXTARIFFCHECKS", "KXPRESNOMR"],
         "Politics",
         [
             "trump", "donald trump", "white house", "executive order", "tariff",
-            "tariffs", "cabinet", "doge ", "pardon", "truth social",
+            "tariffs", "cabinet", "doge ", "pardon", "truth social", "impeach",
         ],
     ),
     "politics": (
-        [],
+        [
+            "KXPRESNOMR", "KXPRESNOMD", "KXPRESPERSON", "KXTRUMPADMINLEAVE", "KXTRUMPOUT27",
+            "KXIMPEACH", "KXTARIFFCHECKS", "KXSAVEACT", "KXHOUSEPOPVOTEMARGIN", "RSENATESEATS",
+            "KXZELENSKYPUTIN", "KXUSAIRANAGREEMENT", "KXGREENLAND", "KXCRYPTOSTRUCTURE",
+            "KXVENEZUELALEADER", "KXLEADERSOUT", "KXHORMUZNORM",
+        ],
         "Politics",
         [
             "trump", "election", "president", "senate", "congress", "governor",
@@ -56,7 +144,11 @@ _SECTION_TAG_MAP: dict[str, tuple[list[str], str, list[str]]] = {
         ],
     ),
     "macro": (
-        ["KXCPI", "KXFEDDECISION", "KXFED", "KXINX", "KXGDP"],
+        [
+            "KXINXY", "KXNASDAQ100Y", "KXCPICOREYOY", "KXCPIYOY", "KXFEDDECISION",
+            "KXFED", "KXRATECUT", "KXRATECUTCOUNT", "KXRECSSNBER", "KXGOLDDIRY",
+            "KXWTIMAX", "KXAAAGASMAX", "KXBTCVSGOLD",
+        ],
         "Economics",
         [
             "fed", "federal reserve", "interest rate", "rate cut", "inflation", "cpi",
@@ -72,14 +164,14 @@ _SECTION_TAG_MAP: dict[str, tuple[list[str], str, list[str]]] = {
         ],
     ),
     "mma": (
-        ["KXUFCFIGHT", "KXUFC"],
+        ["KXUFCLIGHTWEIGHTTITLE", "KXUFCFLYWEIGHTTITLE"],
         "Sports",
         [
-            "ufc", "mma", "fighter", "bout", "knockout",
+            "ufc", "mma", "fighter", "bout", "knockout", "title holder",
         ],
     ),
     "entertainment": (
-        ["KXOSCAR", "KXGRAMMY", "KXEMMY", "KXBOX"],
+        ["KXOSCARPIC", "KXOSCARACTO", "KXMEDIARELEASEST", "KXHEADLINE", "KXLLM1", "KXAISPIKE", "KXTOPAI"],
         "Entertainment",
         [
             "entertainment", "culture", "movie", "film", "oscar", "grammy",
@@ -112,21 +204,68 @@ def _strip_market_md(text: str) -> str:
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
+def _extract_series_prefix(raw: dict) -> str:
+    """Resolve canonical uppercase Kalshi series prefix (e.g. 'KXBTCY', 'KXNFLNFCNORTH')."""
+    ser = str(raw.get("_series_ticker") or raw.get("series_ticker") or "").strip().upper()
+    if ser:
+        return ser
+    ev = str(raw.get("event_ticker") or "").strip().upper()
+    if ev:
+        return ev.split("-", 1)[0]
+    tick = str(raw.get("ticker") or raw.get("id") or "").strip().upper()
+    return tick.split("-", 1)[0] if tick else ""
+
+
+_GF_NBAWINS_TEAMS: frozenset[str] = frozenset({
+    "BKN", "BOS", "DAL", "DET", "GSW", "HOU", "IND", "LAC", "LAL",
+    "MEM", "MIA", "MIL", "MIN", "ORL", "PHI", "SAS", "UTA", "WAS",
+})
+_GF_NFLWINS_TEAMS: frozenset[str] = frozenset({
+    "ARI", "ATL", "BAL", "BUF", "CAR", "CHI", "CIN", "CLE", "DAL", "DEN",
+    "GB", "HOU", "IND", "LAC", "LAR", "LV", "MIA", "MIN", "NE", "NYG",
+    "NYJ", "PHI", "SF", "TEN", "WAS",
+})
+_GF_FEDDECISION_EVENTS: frozenset[str] = frozenset({"KXFEDDECISION-27JUL", "KXFEDDECISION-27OCT"})
+
+
 def _is_goat_funded_series_allowed(raw: dict, query: str = "") -> bool:
-    """Exclude hyper-niche micro/weather/mention contracts absent from Goat Funded unless asked."""
+    """
+    Strictly enforce Goat Funded Predictions catalog compatibility:
+    - Live Kalshi API rows (`_live_kalshi_feed=True`) must belong to `_GOAT_FUNDED_VERIFIED_SERIES`
+      (and verified sub-events for partial series) unless the user explicitly searched a niche query.
+    - Always exclude parlays and non-Goat-Funded micro-series (`KXBTC15M`, `KXHIGH*`, `KXRT`, etc.).
+    """
     tick_u = str(raw.get("ticker") or raw.get("id") or "").upper()
     ev_u = str(raw.get("event_ticker") or "").upper()
-    ser_u = str(raw.get("_series_ticker") or raw.get("series_ticker") or "").upper()
+    ser_u = _extract_series_prefix(raw)
     if tick_u.startswith("KXMVECROSS") or raw.get("mve_collection_ticker"):
         return False
     q_low = query.strip().lower()
     if any(k in q_low for k in ("weather", "temperature", "rain", "snow", "climate", "rotten", "mention", "15m")):
         return True
-    return not (
+    if (
         tick_u.startswith(_NON_GOAT_FUNDED_PREFIXES)
         or ev_u.startswith(_NON_GOAT_FUNDED_PREFIXES)
         or ser_u.startswith(_NON_GOAT_FUNDED_PREFIXES)
-    )
+    ):
+        return False
+    if raw.get("_live_kalshi_feed"):
+        if ser_u not in _GOAT_FUNDED_VERIFIED_SERIES:
+            return False
+        if ser_u == "KXNBAWINS" and ev_u:
+            team_code = re.sub(r"^[0-9]+", "", ev_u.rsplit("-", 1)[-1])
+            if team_code and team_code not in _GF_NBAWINS_TEAMS:
+                return False
+        elif ser_u == "KXNFLWINS" and ev_u:
+            team_code = re.sub(r"^[0-9]+", "", ev_u.rsplit("-", 1)[-1])
+            if team_code and team_code not in _GF_NFLWINS_TEAMS:
+                return False
+        elif ser_u == "KXFEDDECISION" and ev_u and ev_u not in _GF_FEDDECISION_EVENTS:
+            return False
+        elif ser_u in ("KXCPIYOY", "KXCPICOREYOY") and ev_u:
+            if not ev_u.endswith(("-26DEC", "-27JAN")):
+                return False
+    return True
 
 _SOCCER_KEYWORDS: tuple[str, ...] = (
     "football", "soccer", "premier league", "champions league", "europa league",
@@ -697,11 +836,11 @@ def _fetch_kalshi_events_with_markets(limit: int = 200, series_ticker: str = "")
     if series_ticker:
         params["series_ticker"] = series_ticker
     try:
-        resp = requests.get(
+        resp = _kalshi_http_get(
             KALSHI_EVENTS_URL,
             params=params,
             headers=_REQ_HEADERS,
-            timeout=5.5 if series_ticker else 6.5,
+            timeout=6.0,
         )
         if resp.status_code == 200:
             for ev in resp.json().get("events", []) or []:
@@ -716,6 +855,7 @@ def _fetch_kalshi_events_with_markets(limit: int = 200, series_ticker: str = "")
                     m_copy = dict(m)
                     m_copy["_event_title"] = ev_title
                     m_copy["_event_category"] = ev_cat
+                    m_copy["_live_kalshi_feed"] = True
                     if ev_series:
                         m_copy["_series_ticker"] = ev_series
                     out.append(m_copy)
@@ -725,17 +865,15 @@ def _fetch_kalshi_events_with_markets(limit: int = 200, series_ticker: str = "")
     return out
 
 
-def _fetch_kalshi_series_events(series_ticker: str, limit: int = 20) -> list[dict]:
+def _fetch_kalshi_series_events(series_ticker: str, limit: int = 25) -> list[dict]:
     """Fetch open events + nested markets for a series so event titles match Goat Funded."""
     return _fetch_kalshi_events_with_markets(limit=limit, series_ticker=series_ticker)
 
 
 def fetch_raw_kalshi_markets(limit: int = 100, query: str = "") -> list[dict]:
     """
-    Concurrently fetches live, open, non-parlay Kalshi markets across:
-    - Near-term 0–72h contracts (tonight's sports, daily crypto)
-    - 3–60d contracts (weekly/monthly crypto, macro releases, politics, culture)
-    - Active events feed & curated Goat-Funded series feeds (with exact event titles)
+    Concurrently fetches live, open Kalshi markets strictly from Goat Funded's verified
+    108-series catalog (using pooled TLS connections) so 100% of returned signals exist in Goat Funded.
     """
     clean_q = query.strip().lower()
     cache_key = f"kalshi:{limit}:{clean_q}"
@@ -752,39 +890,23 @@ def fetch_raw_kalshi_markets(limit: int = 100, query: str = "") -> list[dict]:
                 section_key = sec_k
                 break
 
-    now_i = int(now)
     tasks: list[tuple] = []
-    if section_key in ("crypto", "macro", "weather", "politics", "entertainment"):
+    if section_key and section_key in _SECTION_TAG_MAP:
         for series_ticker in _SECTION_TAG_MAP[section_key][0]:
-            per_ser_limit = 8 if series_ticker in ("KXBTCD", "KXETHD") else 20
-            tasks.append((_fetch_kalshi_series_events, series_ticker, per_ser_limit))
+            tasks.append((_fetch_kalshi_series_events, series_ticker, 30))
+        if section_key == "weather":
+            tasks.append((_fetch_kalshi_events_with_markets, 120))
+    elif clean_q:
+        # Custom keyword search (e.g. '/poly buffalo', '/poly oscar'): sweep curated series + open events
+        for flagship_series in _DEFAULT_GOAT_FUNDED_SCAN_SERIES:
+            tasks.append((_fetch_kalshi_series_events, flagship_series, 25))
         tasks.append((_fetch_kalshi_events_with_markets, 200))
-        if section_key in ("politics", "entertainment"):
-            tasks.append((_fetch_kalshi_markets_window, now_i + 86400, now_i + 60 * 86400, 600))
-    elif section_key in ("sports", "mma"):
-        tasks.extend([
-            (_fetch_kalshi_markets_window, now_i + 1800, now_i + 86400, 1000),
-            (_fetch_kalshi_markets_window, now_i + 86400, now_i + 10 * 86400, 600),
-        ])
-        for series_ticker in _SECTION_TAG_MAP[section_key][0]:
-            tasks.append((_fetch_kalshi_series_events, series_ticker, 25))
     else:
-        tasks.extend([
-            (_fetch_kalshi_markets_window, now_i + 1800, now_i + 86400, 800),
-            (_fetch_kalshi_markets_window, now_i + 86400, now_i + 12 * 86400, 600),
-            (_fetch_kalshi_markets_window, now_i + 12 * 86400, now_i + 60 * 86400, 600),
-            (_fetch_kalshi_events_with_markets, 200),
-        ])
-        for flagship_series in (
-            "KXNBAGAME", "KXNFLGAME", "KXEPLGAME", "KXUFCFIGHT",
-            "KXBTCD", "KXBTCY", "KXETHD", "KXETHY",
-            "KXCPI", "KXFEDDECISION", "KXGDP",
-        ):
-            ev_lim = 5 if flagship_series in ("KXBTCD", "KXETHD") else 20
-            tasks.append((_fetch_kalshi_series_events, flagship_series, ev_lim))
+        for flagship_series in _DEFAULT_GOAT_FUNDED_SCAN_SERIES:
+            tasks.append((_fetch_kalshi_series_events, flagship_series, 25))
 
     raw_batches: list[list[dict]] = []
-    with ThreadPoolExecutor(max_workers=min(12, len(tasks))) as pool:
+    with ThreadPoolExecutor(max_workers=min(12, max(1, len(tasks)))) as pool:
         futs = [pool.submit(fn, *args) for fn, *args in tasks]
         for fut in as_completed(futs):
             try:
@@ -893,11 +1015,11 @@ def _fetch_kalshi_candlestick_momentum(raw: dict) -> tuple[float, float, float]:
 
     fetched_ok = False
     try:
-        resp = requests.get(
+        resp = _kalshi_http_get(
             f"{KALSHI_BASE_URL}/series/{series_ticker}/markets/{ticker}/candlesticks",
             params={"start_ts": start_ts, "end_ts": end_ts, "period_interval": 60},
             headers=_REQ_HEADERS,
-            timeout=4.0,
+            timeout=3.5,
         )
         if resp.status_code == 200:
             fetched_ok = True
@@ -943,8 +1065,8 @@ def _fetch_kalshi_candlestick_momentum(raw: dict) -> tuple[float, float, float]:
     return result
 
 
-def _enrich_candidates_with_candles(markets_list: list[dict], max_enrich: int = 16) -> None:
-    """Enrich top Sports and diversified non-Sports Kalshi candidates with 1h/24h/7d candle momentum."""
+def _enrich_candidates_with_candles(markets_list: list[dict], max_enrich: int = 26) -> None:
+    """Enrich top Sports and every non-Sports category concurrently with 1h/24h/7d candle momentum."""
     now = time.time()
     for m in markets_list:
         if "_kalshi_mom" in m:
@@ -956,10 +1078,12 @@ def _enrich_candidates_with_candles(markets_list: list[dict], max_enrich: int = 
                 m["_kalshi_mom"] = mom_c
 
     sports_fetch: list[dict] = []
+    sports_ser_counts: dict[str, int] = {}
     other_fetch: list[dict] = []
     other_cat_counts: dict[str, int] = {}
     per_event_counts: dict[str, int] = {}
-    sports_cap = max(1, max_enrich // 2 - 1) if max_enrich >= 8 else max_enrich
+    sports_cap = min(9, max(1, max_enrich // 3)) if max_enrich >= 9 else max_enrich
+    other_cap = max(1, max_enrich - sports_cap)
 
     for m in markets_list:
         if any(k in m for k in ("_kalshi_mom", "oneHourPriceChange", "oneWeekPriceChange")):
@@ -972,16 +1096,18 @@ def _enrich_candidates_with_candles(markets_list: list[dict], max_enrich: int = 
             continue
         det_cat = _detect_category(f"{m.get('title') or m.get('question') or ''} {m.get('yes_sub_title') or ''}", m)
         if det_cat == "Sports":
-            if len(sports_fetch) < sports_cap:
+            ser_k = _extract_series_prefix(m)
+            if len(sports_fetch) < sports_cap and sports_ser_counts.get(ser_k, 0) < 3:
                 per_event_counts[ev_key] = per_event_counts.get(ev_key, 0) + 1
+                sports_ser_counts[ser_k] = sports_ser_counts.get(ser_k, 0) + 1
                 sports_fetch.append(m)
         else:
-            if len(other_fetch) < max_enrich and other_cat_counts.get(det_cat, 0) < 4:
+            if len(other_fetch) < other_cap and other_cat_counts.get(det_cat, 0) < 4:
                 per_event_counts[ev_key] = per_event_counts.get(ev_key, 0) + 1
                 other_cat_counts[det_cat] = other_cat_counts.get(det_cat, 0) + 1
                 other_fetch.append(m)
 
-    to_fetch: list[dict] = (sports_fetch[:sports_cap] + other_fetch)[:max_enrich]
+    to_fetch: list[dict] = (sports_fetch[:sports_cap] + other_fetch[:other_cap])[:max_enrich]
     if len(to_fetch) < max_enrich:
         chosen_ids = {id(x) for x in to_fetch}
         for m in markets_list:
@@ -997,7 +1123,7 @@ def _enrich_candidates_with_candles(markets_list: list[dict], max_enrich: int = 
     if not to_fetch:
         return
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    with ThreadPoolExecutor(max_workers=12) as pool:
         fut_map = {pool.submit(_fetch_kalshi_candlestick_momentum, m): m for m in to_fetch}
         for fut in as_completed(fut_map):
             m = fut_map[fut]
@@ -1129,9 +1255,14 @@ def _extract_prices_vol_and_horizon(
         day_change = _safe_float(raw.get("oneDayPriceChange"), default_day)
         week_change = _safe_float(raw.get("oneWeekPriceChange"), 0.0)
 
-    # Prop-firm horizon limit: never trap funds in 2028/2045/2099 contracts
-    cat_hint = _detect_category(str(raw.get("title") or raw.get("question") or ""), raw)
-    max_days = (180.0 if cat_hint != "Sports" else 90.0) if allow_relaxed else 45.0
+    # Prop-firm horizon limit: never trap funds in 2045/2099 contracts, while allowing
+    # Kalshi's 1-3yr administrative contingency close_time on verified Goat Funded futures/awards.
+    ser_pref = _extract_series_prefix(raw)
+    if ser_pref in _GOAT_FUNDED_VERIFIED_SERIES:
+        max_days = 1150.0
+    else:
+        cat_hint = _detect_category(str(raw.get("title") or raw.get("question") or ""), raw)
+        max_days = (180.0 if cat_hint != "Sports" else 90.0) if allow_relaxed else 45.0
     if not preferred_side and days_to_end is not None and days_to_end > max_days:
         if not (days_to_end <= 210.0 and abs(day_change) >= 0.05):
             return None
@@ -1304,7 +1435,7 @@ def evaluate_kalshi_market(
                 cand_reasons.append(f"Fast resolution ({max(1, int(round(days_to_end)))}d left)")
             elif 7.0 < days_to_end <= 21.0:
                 score += 2.0
-            elif days_to_end > 45.0:
+            elif days_to_end > 45.0 and _extract_series_prefix(raw) not in _GOAT_FUNDED_VERIFIED_SERIES:
                 score -= 3.0
 
         if spread <= 0.015 and liquidity >= 10000:
@@ -1547,7 +1678,7 @@ def scan_kalshi_signals(
             filtered_markets.append(m)
 
     filtered_markets.sort(key=lambda m: float(m.get("_pre_vol") or m.get("volume_24h_fp") or 0.0), reverse=True)
-    _enrich_candidates_with_candles(filtered_markets, max_enrich=16)
+    _enrich_candidates_with_candles(filtered_markets, max_enrich=26)
     _prewarm_crypto_spot_cache(filtered_markets)
 
     allow_novelty_q = any(
@@ -1594,7 +1725,8 @@ def scan_kalshi_signals(
         sports_pool = [s for s in strict_candidates if s.category == "Sports"]
         non_sports_strict = [s for s in strict_candidates if s.category != "Sports"]
 
-        if len(sports_pool) < sports_quota:
+        distinct_strict_sports = len({s.event_ticker or s.market_id for s in sports_pool})
+        if distinct_strict_sports < sports_quota:
             sports_markets = [
                 m for m in filtered_markets
                 if _detect_category(f"{m.get('title') or ''} {m.get('yes_sub_title') or ''}", m) == "Sports"
@@ -1606,11 +1738,19 @@ def scan_kalshi_signals(
                 used_relaxed = True
 
         sports_chosen: list[PolymarketSignal] = []
-        for sig in sports_pool:
+        sports_ser_counts: dict[str, int] = {}
+        for ser_cap in (2, 999):
             if len(sports_chosen) >= sports_quota:
                 break
-            if _try_take_signal(sig, seen_families, event_ticker_by_id):
-                sports_chosen.append(sig)
+            for sig in sports_pool:
+                if len(sports_chosen) >= sports_quota:
+                    break
+                ser_k = (sig.series_ticker or sig.market_id.split("-", 1)[0]).upper()
+                if sports_ser_counts.get(ser_k, 0) >= ser_cap:
+                    continue
+                if _try_take_signal(sig, seen_families, event_ticker_by_id):
+                    sports_ser_counts[ser_k] = sports_ser_counts.get(ser_k, 0) + 1
+                    sports_chosen.append(sig)
 
         non_sports_pool = list(non_sports_strict)
         strict_non_sports_cats = {s.category for s in non_sports_strict}

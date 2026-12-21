@@ -884,6 +884,65 @@ class TestKalshiSignalTrapGuards:
             assert sum(len(row) for row in kb[:5]) == 10
             assert all(len(row) == 2 for row in kb[:5])
 
+    def test_live_feed_enforces_strict_108_goat_funded_series_whitelist(self):
+        # Live Kalshi API rows (_live_kalshi_feed=True) outside Goat Funded's 108 series must be rejected
+        non_gf_hourly_btc = {
+            **SAMPLE_MARKET_RAW,
+            "ticker": "KXBTCD-26DEC2117-T45999.99",
+            "event_ticker": "KXBTCD-26DEC2117",
+            "_series_ticker": "KXBTCD",
+            "_live_kalshi_feed": True,
+        }
+        non_gf_halftime = {
+            **SAMPLE_MARKET_RAW,
+            "ticker": "KXPERFORMSUPERBOWL-27-ALI",
+            "event_ticker": "KXPERFORMSUPERBOWL-27",
+            "_series_ticker": "KXPERFORMSUPERBOWL",
+            "_event_category": "Entertainment",
+            "_live_kalshi_feed": True,
+        }
+        gf_verified_sb = {
+            **SAMPLE_MARKET_RAW,
+            "ticker": "KXSB-27-SF",
+            "event_ticker": "KXSB-27",
+            "_series_ticker": "KXSB",
+            "_event_title": "Pro Football Champion",
+            "_event_category": "Sports",
+            "title": "Will San Francisco win Pro Football Champion?",
+            "yes_sub_title": "San Francisco",
+            "strike_type": "",
+            "close_time": "2029-02-13T15:00:00Z",
+            "yes_bid_dollars": "0.3150",
+            "yes_ask_dollars": "0.3250",
+            "oneHourPriceChange": -0.015,
+            "oneDayPriceChange": -0.04,
+            "oneWeekPriceChange": -0.06,
+            "_live_kalshi_feed": True,
+        }
+        gf_verified_btc_mon = {
+            **SAMPLE_MARKET_RAW,
+            "ticker": "KXBTCMINMON-BTC-26DEC31-4000000",
+            "event_ticker": "KXBTCMINMON-BTC-26DEC31",
+            "_series_ticker": "KXBTCMINMON",
+            "_event_title": "How low will BTC get in December?",
+            "_event_category": "Crypto",
+            "title": "How low will BTC get in December?",
+            "yes_sub_title": "Below $40,000.00",
+            "_live_kalshi_feed": True,
+        }
+
+        with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
+             patch("bot.polymarket_engine.fetch_raw_kalshi_markets", return_value=[
+                 non_gf_hourly_btc, non_gf_halftime, gf_verified_sb, gf_verified_btc_mon
+             ]):
+            _, picks = scan_kalshi_signals(query="", limit=10, min_confidence=65, user_id=777095)
+
+        returned_ids = {p.market_id for p in picks}
+        assert "KXBTCD-26DEC2117-T45999.99" not in returned_ids
+        assert "KXPERFORMSUPERBOWL-27-ALI" not in returned_ids
+        assert returned_ids == {"KXSB-27-SF", "KXBTCMINMON-BTC-26DEC31-4000000"}
+
+
 
 
 
