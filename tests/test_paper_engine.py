@@ -950,6 +950,85 @@ class TestPendingLimitOrders:
             handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/summary 7d"})
             assert "CRYPTO &amp; MEMECOIN — 7-DAY PERFORMANCE SUMMARY" in mock_send.call_args[0][0]
 
+    def test_monthly_summary_report_volume_pnl_and_calendar_month(self):
+        from bot.access_control import ADMIN_CHAT_ID
+        from bot.paper_engine import get_monthly_summary_report
+        from bot.telegram_commands import get_crypto_menu_keyboard, handle_message
+
+        user = "monthly_crypto_user"
+        store = _load_paper_store()
+        ustate = store.get_user_state(user)
+        ustate.history = [
+            # 35 days old -> excluded from 30-day rolling window ending 2026-12-21
+            PaperTradeHistory(
+                id="m_old_35d", symbol="DOGE_USD", display_symbol="DOGE", action="BUY",
+                entry_price=0.20, exit_price=0.40, entry_time="2026-11-16 10:00 UTC",
+                exit_time="2026-11-16 12:00 UTC", exit_ts=1794830400.0,
+                exit_reason="TP1_HIT", pnl_usd=7777.0, pnl_pct=100.0, size_usd=500.0,
+                duration_seconds=7200, date_str="2026-11-16", leverage=5.0, user_id=user, confidence=82,
+            ),
+            # Inside 30-day window (Nov 25): $200 margin @ 5x = $1,000 entry notional; +10% exit -> $1,100 exit notional -> $2,100 turnover, +$100 PnL
+            PaperTradeHistory(
+                id="m_nov25", symbol="BTC_USD", display_symbol="BTC", action="BUY",
+                entry_price=90000.0, exit_price=99000.0, entry_time="2026-11-25 08:00 UTC",
+                exit_time="2026-11-25 14:00 UTC", exit_ts=1795615200.0,
+                exit_reason="TP1_HIT", pnl_usd=100.0, pnl_pct=50.0, size_usd=200.0,
+                duration_seconds=21600, date_str="2026-11-25", leverage=5.0, user_id=user, confidence=88,
+            ),
+            # Dec 10 loser: $100 margin @ 10x = $1,000 entry notional; -4% exit (2880/3000) -> $960 exit notional -> $1,960 turnover, -$40 PnL
+            PaperTradeHistory(
+                id="m_dec10", symbol="ETH_USD", display_symbol="ETH", action="BUY",
+                entry_price=3000.0, exit_price=2880.0, entry_time="2026-12-10 09:00 UTC",
+                exit_time="2026-12-10 11:00 UTC", exit_ts=1796900400.0,
+                exit_reason="SL_HIT", pnl_usd=-40.0, pnl_pct=-40.0, size_usd=100.0,
+                duration_seconds=7200, date_str="2026-12-10", leverage=10.0, user_id=user, confidence=79,
+            ),
+            # Dec 21 winner: $150 margin @ 2x = $300 entry notional; +20% exit (240/200) -> $360 exit notional -> $660 turnover, +$60 PnL
+            PaperTradeHistory(
+                id="m_dec21", symbol="SOL_USD", display_symbol="SOL", action="BUY",
+                entry_price=200.0, exit_price=240.0, entry_time="2026-12-21 07:00 UTC",
+                exit_time="2026-12-21 10:00 UTC", exit_ts=1797847200.0,
+                exit_reason="TP1_HIT", pnl_usd=60.0, pnl_pct=40.0, size_usd=150.0,
+                duration_seconds=10800, date_str="2026-12-21", leverage=2.0, user_id=user, confidence=91,
+            ),
+        ]
+        _save_paper_store(store)
+
+        # 1. Rolling 30-day summary (2026-11-22 -> 2026-12-21):
+        # Net PnL = +100 - 40 + 60 = +$120.00 | Gross Profit = +$160.00 | Gross Loss = -$40.00
+        # 1-Way Notional = 1000 + 1000 + 300 = $2,300.00 | 2-Way Turnover = 2100 + 1960 + 660 = $4,720.00
+        rep_30d = get_monthly_summary_report(days=30, target_date="2026-12-21", user_id=user)
+        assert "CRYPTO &amp; MEMECOIN — MONTHLY (30-DAY) VOLUME &amp; PNL SUMMARY" in rep_30d
+        assert "Separate from Predictions" in rep_30d
+        assert "2026-11-22 → 2026-12-21 (UTC)" in rep_30d
+        assert "7,777" not in rep_30d
+        assert "+$120.00" in rep_30d
+        assert "+$160.00" in rep_30d
+        assert "-$40.00" in rep_30d
+        assert "$4,720.00" in rep_30d
+        assert "$2,300.00" in rep_30d
+        assert "Monthly Week-by-Week Volume &amp; PnL:" in rep_30d
+
+        # 2. Specific calendar month (2026-12) excludes Nov 25 trade -> Net PnL = -40 + 60 = +$20.00, Turnover = 1960 + 660 = $2,620.00
+        rep_dec = get_monthly_summary_report(target_date="2026-12", user_id=user)
+        assert "DECEMBER 2026" in rep_dec
+        assert "+$20.00" in rep_dec
+        assert "$2,620.00" in rep_dec
+
+        kb_flat = [btn["callback_data"] for row in get_crypto_menu_keyboard()["inline_keyboard"] for btn in row]
+        assert "/monthly" in kb_flat
+
+        with patch("bot.paper_engine.check_open_trades"), \
+             patch("bot.telegram_commands.send_telegram_message") as mock_send:
+            handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/monthly"})
+            assert "VOLUME &amp; PNL SUMMARY" in mock_send.call_args[0][0]
+            admin_cbs = [btn["callback_data"] for row in mock_send.call_args[1]["reply_markup"]["inline_keyboard"] for btn in row]
+            assert "/pmonthly" in admin_cbs
+            mock_send.reset_mock()
+            handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/summary 30d"})
+            assert "VOLUME &amp; PNL SUMMARY" in mock_send.call_args[0][0]
+
+
 
 
 

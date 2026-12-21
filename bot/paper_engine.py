@@ -1,3 +1,4 @@
+import calendar
 import datetime
 import html
 import json
@@ -1239,17 +1240,44 @@ def _resolve_live_price_for_pos(pos: PaperPosition) -> float:
     return curr_price
 
 
-def _resolve_period_dates(days: int = 1, target_date: str | None = None) -> tuple[list[datetime.date], str, str]:
-    """Resolve inclusive UTC date list [start .. end] for 1-day or multi-day summaries."""
+def _resolve_period_dates(
+    days: int = 1,
+    target_date: str | None = None,
+) -> tuple[list[datetime.date], str, str, str | None]:
+    """
+    Resolve inclusive UTC date list [start .. end] for 1-day, 7-day, 30-day rolling,
+    or calendar-month ('YYYY-MM' / 'mtd') reports. Returns (dates, start_str, end_str, calendar_month_label).
+    """
+    today_dt = datetime.datetime.now(datetime.timezone.utc).date()
+    t_clean = str(target_date or "").strip().lower()
+    if t_clean in ("mtd", "thismonth", "this_month"):
+        start_dt = today_dt.replace(day=1)
+        span_days = (today_dt - start_dt).days + 1
+        dates = [start_dt + datetime.timedelta(days=i) for i in range(span_days)]
+        return dates, dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d"), today_dt.strftime("%B %Y (MTD)")
+
+    if len(t_clean) == 7 and t_clean[:4].isdigit() and t_clean[4] == "-" and t_clean[5:7].isdigit():
+        yr, mo = int(t_clean[:4]), int(t_clean[5:7])
+        if 1 <= mo <= 12:
+            start_dt = datetime.date(yr, mo, 1)
+            last_day = calendar.monthrange(yr, mo)[1]
+            end_dt = min(today_dt, datetime.date(yr, mo, last_day)) if (yr, mo) == (today_dt.year, today_dt.month) else datetime.date(yr, mo, last_day)
+            if end_dt < start_dt:
+                end_dt = start_dt
+            span_days = (end_dt - start_dt).days + 1
+            dates = [start_dt + datetime.timedelta(days=i) for i in range(span_days)]
+            suffix = " (MTD)" if (yr, mo) == (today_dt.year, today_dt.month) else ""
+            return dates, dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d"), f"{start_dt.strftime('%B %Y')}{suffix}"
+
     span = max(1, int(days))
-    end_dt = datetime.datetime.now(datetime.timezone.utc).date()
+    end_dt = today_dt
     if target_date:
         try:
             end_dt = datetime.date.fromisoformat(str(target_date).strip())
         except ValueError:
             pass
     dates = [end_dt - datetime.timedelta(days=offset) for offset in range(span - 1, -1, -1)]
-    return dates, dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d")
+    return dates, dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d"), None
 
 
 def _get_crypto_trade_date(trade: PaperTradeHistory) -> str:
@@ -1266,6 +1294,75 @@ def _get_crypto_trade_date(trade: PaperTradeHistory) -> str:
 def _fmt_signed_usd(value: float) -> str:
     """Format signed USD amounts cleanly as +$12.34 or -$12.34."""
     return f"{'+' if value >= 0 else '-'}${abs(value):,.2f}"
+
+
+def _compute_crypto_trade_volumes(trade: PaperTradeHistory) -> tuple[float, float, float]:
+    """Return (margin_usd, entry_notional_usd, two_way_turnover_usd) for a closed crypto trade."""
+    margin = max(0.0, float(getattr(trade, "size_usd", 0.0) or 0.0))
+    lev = max(1.0, float(getattr(trade, "leverage", 1.0) or 1.0))
+    entry_notional = margin * lev
+    entry_p = float(getattr(trade, "entry_price", 0.0) or 0.0)
+    exit_p = float(getattr(trade, "exit_price", 0.0) or 0.0)
+    if entry_p > 0 and exit_p > 0:
+        exit_notional = entry_notional * (exit_p / entry_p)
+    else:
+        exit_notional = max(0.0, entry_notional + float(getattr(trade, "pnl_usd", 0.0) or 0.0))
+    return margin, entry_notional, entry_notional + exit_notional
+
+
+def _format_crypto_monthly_breakdown(
+    period_trades: list[PaperTradeHistory],
+    dates: list[datetime.date],
+    today_str: str,
+) -> list[str]:
+    """Render compact week-by-week PnL + Volume buckets and active trading days for 30-day / monthly reports."""
+    by_day: dict[str, list[PaperTradeHistory]] = {}
+    for trade in period_trades:
+        d_key = _get_crypto_trade_date(trade)
+        by_day.setdefault(d_key, []).append(trade)
+
+    lines = ["📆 <b>Monthly Week-by-Week Volume &amp; PnL:</b>"]
+    # Split `dates` into chronological ~7-day slices
+    chunks: list[list[datetime.date]] = []
+    for idx in range(0, len(dates), 7):
+        chunks.append(dates[idx : idx + 7])
+
+    for w_idx, w_dates in enumerate(chunks, 1):
+        w_keys = {d.strftime("%Y-%m-%d") for d in w_dates}
+        w_trades = [t for d_k in w_keys for t in by_day.get(d_k, [])]
+        lbl = f"{w_dates[0].strftime('%b %d')} – {w_dates[-1].strftime('%b %d')}"
+        if not w_trades:
+            lines.append(f"   • <code>W{w_idx} ({lbl})</code>: ⚪ <i>No closed trades</i> (Vol: <code>$0.00</code>)")
+            continue
+        w_pnl = sum(t.pnl_usd for t in w_trades)
+        w_wins = sum(1 for t in w_trades if t.pnl_usd > 0)
+        w_losses = len(w_trades) - w_wins
+        w_turnover = sum(_compute_crypto_trade_volumes(t)[2] for t in w_trades)
+        w_icon = "🟢" if w_pnl >= 0 else "🔴"
+        lines.append(
+            f"   • <code>W{w_idx} ({lbl})</code>: {w_icon} <b>{_fmt_signed_usd(w_pnl)}</b> "
+            f"(<code>{w_wins}W-{w_losses}L</code>) | Vol: <code>${w_turnover:,.2f}</code>"
+        )
+    lines.append("")
+
+    active_days = [d for d in reversed(dates) if by_day.get(d.strftime("%Y-%m-%d"))]
+    if active_days:
+        lines.append(f"📅 <b>Active Crypto Trading Days ({len(active_days)}):</b>")
+        for d_obj in active_days[:12]:
+            d_key = d_obj.strftime("%Y-%m-%d")
+            d_label = d_obj.strftime("%b %d (%a)") + (" · Today" if d_key == today_str else "")
+            d_trades = by_day[d_key]
+            d_pnl = sum(t.pnl_usd for t in d_trades)
+            d_wins = sum(1 for t in d_trades if t.pnl_usd > 0)
+            d_losses = len(d_trades) - d_wins
+            d_turn = sum(_compute_crypto_trade_volumes(t)[2] for t in d_trades)
+            d_icon = "🟢" if d_pnl >= 0 else "🔴"
+            lines.append(
+                f"   • <code>{d_label}</code>: {d_icon} <b>{_fmt_signed_usd(d_pnl)}</b> "
+                f"(<code>{d_wins}W-{d_losses}L</code> | Vol: <code>${d_turn:,.2f}</code>)"
+            )
+        lines.append("")
+    return lines
 
 
 def _format_crypto_day_breakdown(
@@ -1430,14 +1527,15 @@ def _build_period_summary_report(
     target_date: str | None = None,
     user_id: str | int | None = None,
 ) -> str:
-    """Build a 1-day or multi-day crypto paper performance report sharing one formatting pipeline."""
+    """Build a 1-day, 7-day, or 30-day/monthly crypto paper performance & transaction volume report."""
     check_open_trades(user_id=user_id)
     store = _load_paper_store()
     ustate = store.get_user_state(user_id)
 
-    dates, start_str, end_str = _resolve_period_dates(days=days, target_date=target_date)
+    dates, start_str, end_str, cal_month_label = _resolve_period_dates(days=days, target_date=target_date)
     today_utc_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-    is_daily = len(dates) == 1
+    is_daily = (len(dates) == 1) and (cal_month_label is None)
+    is_monthly = (len(dates) >= 20) or (cal_month_label is not None)
 
     if is_daily:
         period_trades = [
@@ -1456,6 +1554,22 @@ def _build_period_summary_report(
         time_ref_date = end_str
         max_closed = None
         period_noun = "today"
+    elif is_monthly:
+        date_set = {d.strftime("%Y-%m-%d") for d in dates}
+        period_trades = [h for h in ustate.history if _get_crypto_trade_date(h) in date_set]
+        title_span = html.escape(cal_month_label.upper()) if cal_month_label else f"MONTHLY ({len(dates)}-DAY)"
+        lines = [
+            f"📈 <b>CRYPTO &amp; MEMECOIN — {title_span} VOLUME &amp; PNL SUMMARY</b>",
+            f"<i>Crypto Pairs Only (Separate from Predictions) · {start_str} → {end_str} (UTC)</i>",
+            "━━━━━━━━━━━━━━━━━━━━",
+        ]
+        empty_msg = f"ℹ️ <i>No crypto trades were taken or closed in this {len(dates)}-day monthly window yet.</i>"
+        pnl_label = "Crypto Monthly Net PnL:"
+        total_label = f"Crypto Trades ({len(dates)}d):"
+        closed_header = f"Closed Trades ({len(dates)}d)"
+        time_ref_date = ""
+        max_closed = 10
+        period_noun = "this month"
     else:
         date_set = {d.strftime("%Y-%m-%d") for d in dates}
         period_trades = [h for h in ustate.history if _get_crypto_trade_date(h) in date_set]
@@ -1478,6 +1592,8 @@ def _build_period_summary_report(
         lines.append(empty_msg)
         lines.append("")
         lines.append(f"💼 <b>Crypto Account Balance:</b> <code>${ustate.settings.virtual_balance:,.2f}</code>")
+        if is_monthly:
+            lines.append("🔄 <b>Monthly Transaction Volume:</b> <code>$0.00</code>")
         lines.append("⚡ <b>Active Crypto Positions:</b> <code>0</code>")
         return "\n".join(lines)
 
@@ -1486,19 +1602,70 @@ def _build_period_summary_report(
     losses = [t for t in period_trades if t.pnl_usd < 0]
     win_rate = (len(wins) / total_closed) * 100.0 if total_closed > 0 else 0.0
 
+    gross_profit_usd = sum(t.pnl_usd for t in wins)
+    gross_loss_usd = abs(sum(t.pnl_usd for t in losses))
     period_pnl_usd = sum(t.pnl_usd for t in period_trades)
     pnl_icon = "🟢" if period_pnl_usd >= 0 else "🔴"
 
+    closed_vols = [_compute_crypto_trade_volumes(t) for t in period_trades]
+    closed_margin_usd = sum(v[0] for v in closed_vols)
+    closed_notional_usd = sum(v[1] for v in closed_vols)
+    closed_turnover_usd = sum(v[2] for v in closed_vols)
+
+    active_filled = [p for p in open_positions if getattr(p, "status", "OPEN") != "PENDING_LIMIT"]
+    open_margin_usd = sum(max(0.0, float(p.size_usd)) for p in active_filled)
+    open_notional_usd = sum(
+        max(0.0, float(p.size_usd)) * max(1.0, float(getattr(p, "leverage", 1.0) or 1.0))
+        for p in active_filled
+    )
+    total_position_vol_usd = closed_notional_usd + open_notional_usd
+    total_tx_volume_usd = closed_turnover_usd + open_notional_usd
+
     lines.append(f"💰 <b>{pnl_label}</b> {pnl_icon} <b>{_fmt_signed_usd(period_pnl_usd)}</b>")
+    if is_monthly or total_closed > 0:
+        lines.append(
+            f"📊 <b>Gross Profit / Loss:</b> 🟢 <b>+${gross_profit_usd:,.2f}</b> (<code>{len(wins)}W</code>) | "
+            f"🔴 <b>-${gross_loss_usd:,.2f}</b> (<code>{len(losses)}L</code>)"
+        )
     lines.append(f"💼 <b>Crypto Account Balance:</b> <code>${ustate.settings.virtual_balance:,.2f}</code>")
     lines.append(f"🎯 <b>Win Rate:</b> <code>{win_rate:.1f}%</code> (<b>{len(wins)}</b> Wins / <b>{len(losses)}</b> Losses)")
+    if is_monthly:
+        roi_margin_pct = (period_pnl_usd / closed_margin_usd * 100.0) if closed_margin_usd > 0 else 0.0
+        roi_sign = "+" if roi_margin_pct >= 0 else ""
+        lines.append("")
+        lines.append("📦 <b>Crypto Monthly Volume Breakdown:</b>")
+        lines.append(
+            f"   • <b>Total Transaction Volume (Buy + Sell):</b> <code>${total_tx_volume_usd:,.2f}</code>"
+        )
+        lines.append(
+            f"   • <b>Position Notional Volume (1-Way):</b> <code>${total_position_vol_usd:,.2f}</code>"
+        )
+        open_m_note = f" + <code>${open_margin_usd:,.2f}</code> active" if open_margin_usd > 0 else ""
+        lines.append(
+            f"   • <b>Margin Deployed:</b> <code>${closed_margin_usd:,.2f}</code> settled{open_m_note} (<b>ROI: {roi_sign}{roi_margin_pct:.1f}%</b>)"
+        )
+        if cal_month_label is None:
+            mtd_prefix = today_utc_str[:7]
+            mtd_trades = [h for h in ustate.history if _get_crypto_trade_date(h).startswith(mtd_prefix)]
+            mtd_pnl = sum(t.pnl_usd for t in mtd_trades)
+            mtd_vol = sum(_compute_crypto_trade_volumes(t)[2] for t in mtd_trades) + open_notional_usd
+            mtd_lbl = datetime.datetime.now(datetime.timezone.utc).strftime("%b %Y")
+            lines.append(
+                f"   • <b>{mtd_lbl} Calendar MTD:</b> PnL <b>{_fmt_signed_usd(mtd_pnl)}</b> | Vol <code>${mtd_vol:,.2f}</code> (<code>{len(mtd_trades)}</code> closed)"
+            )
+        lines.append("")
+    elif total_tx_volume_usd > 0:
+        lines.append(f"🔄 <b>Transaction Volume (Buy + Sell):</b> <code>${total_tx_volume_usd:,.2f}</code>")
+
     lines.append(f"📊 <b>{total_label}</b> <code>{total_closed + len(open_positions)}</code> (<code>{total_closed}</code> Closed | <code>{len(open_positions)}</code> Ongoing)")
     side_split_line = _format_crypto_side_split(period_trades)
     if side_split_line:
         lines.append(side_split_line)
     lines.append("")
 
-    if not is_daily:
+    if is_monthly:
+        lines.extend(_format_crypto_monthly_breakdown(period_trades, dates, today_utc_str))
+    elif not is_daily:
         lines.extend(_format_crypto_day_breakdown(period_trades, dates, today_utc_str))
 
     lines.extend(_format_crypto_closed_lines(period_trades, closed_header, time_ref_date, max_items=max_closed))
@@ -1507,7 +1674,7 @@ def _build_period_summary_report(
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append(f"⚡ <b>Crypto Positions Still Running:</b> <code>{len(open_positions)}</code>")
-    lines.append("<i>Send <code>/status</code> to inspect active crypto positions.</i>")
+    lines.append("<i>Send <code>/status</code> to inspect active crypto positions, or <code>/monthly YYYY-MM</code> for a specific month.</i>")
 
     return "\n".join(lines)
 
@@ -1523,6 +1690,15 @@ def get_weekly_summary_report(
     user_id: str | int | None = None,
 ) -> str:
     """Build the rolling 7-day crypto paper performance report with day-by-day PnL breakdown."""
+    return _build_period_summary_report(days=days, target_date=target_date, user_id=user_id)
+
+
+def get_monthly_summary_report(
+    days: int = 30,
+    target_date: str | None = None,
+    user_id: str | int | None = None,
+) -> str:
+    """Build the 30-day rolling (or YYYY-MM / MTD calendar month) crypto volume & PnL report."""
     return _build_period_summary_report(days=days, target_date=target_date, user_id=user_id)
 
 

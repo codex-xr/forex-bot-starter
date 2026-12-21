@@ -1085,6 +1085,96 @@ class TestKalshiSignalTrapGuards:
         assert "1-Day Fast Pick" in msg
         assert "🏀 NBA · Mon, Dec 21" in msg
 
+    def test_poly_monthly_summary_report_volume_contracts_and_tier_routing(self):
+        from bot.access_control import ADMIN_CHAT_ID
+        from bot.poly_paper_engine import get_poly_monthly_summary_report
+        from bot.telegram_commands import get_poly_menu_keyboard
+
+        uid = 9098
+        reset_poly_wallet(100.0, user_id=uid)
+        store = _load_poly_store()
+        ustate = store.get_user_state(uid)
+        ustate.closed_trades = [
+            # 36 days old -> excluded from 30-day rolling window ending 2026-12-21
+            PolyClosedTrade(
+                pos_id="old_36d", market_id="m_old", question="Old Election 36d Ago?", side="YES",
+                entry_price=0.50, exit_price=1.00, bet_size_usd=900.0, shares=1800.0,
+                pnl_usd=900.0, pnl_pct=100.0, exit_reason="RESOLVED_WIN",
+                entry_time="2026-11-15 10:00 UTC", exit_time="2026-11-15 14:00 UTC",
+                exit_date="2026-11-15", confidence=80,
+            ),
+            # Nov 26 win: buy=$20, shares=40 @ 0.50 -> exit @ 0.80 ($32 exit) -> tx_vol=$52, pnl=+$12
+            PolyClosedTrade(
+                pos_id="nov_win", market_id="m_nov", question="Nov 26 NBA Game?", side="NO",
+                entry_price=0.50, exit_price=0.80, bet_size_usd=20.0, shares=40.0,
+                pnl_usd=12.0, pnl_pct=60.0, exit_reason="TP1_HIT",
+                entry_time="2026-11-26 18:00 UTC", exit_time="2026-11-26 22:00 UTC",
+                exit_date="2026-11-26", confidence=85,
+            ),
+            # Dec 09 loss: buy=$25, shares=50 @ 0.50 -> exit @ 0.30 ($15 exit) -> tx_vol=$40, pnl=-$10
+            PolyClosedTrade(
+                pos_id="dec_loss", market_id="m_dec1", question="Dec 9 NHL Matchup?", side="NO",
+                entry_price=0.50, exit_price=0.30, bet_size_usd=25.0, shares=50.0,
+                pnl_usd=-10.0, pnl_pct=-40.0, exit_reason="SL_HIT",
+                entry_time="2026-12-09 19:00 UTC", exit_time="2026-12-09 23:00 UTC",
+                exit_date="2026-12-09", confidence=76,
+            ),
+            # Dec 21 win: buy=$30, shares=50 @ 0.60 -> exit @ 1.00 ($50 exit) -> tx_vol=$80, pnl=+$20
+            PolyClosedTrade(
+                pos_id="dec_win", market_id="m_dec2", question="Dec 21 NBA Matchup?", side="NO",
+                entry_price=0.60, exit_price=1.00, bet_size_usd=30.0, shares=50.0,
+                pnl_usd=20.0, pnl_pct=66.7, exit_reason="RESOLVED_WIN",
+                entry_time="2026-12-21 19:00 UTC", exit_time="2026-12-21 22:00 UTC",
+                exit_date="2026-12-21", confidence=88,
+            ),
+        ]
+
+        # 1. Rolling 30-day report (2026-11-22 -> 2026-12-21):
+        # Net PnL = +12 - 10 + 20 = +$22.00 | Gross Profit = +$32.00 | Gross Loss = -$10.00
+        # Staked = 20 + 25 + 30 = $75.00 | Tx Volume = 52 + 40 + 80 = $172.00 | Contracts = 140.0
+        text, kb = get_poly_monthly_summary_report(days=30, target_date="2026-12-21", user_id=uid)
+        assert "KALSHI MONTHLY (30-DAY) SUMMARY — PREDICTION VOLUME &amp; PNL" in text
+        assert "Separate from Crypto" in text
+        assert "2026-11-22 → 2026-12-21 (UTC)" in text
+        assert "900.00" not in text
+        assert "+$22.00" in text
+        assert "+$32.00" in text
+        assert "-$10.00" in text
+        assert "$172.00" in text
+        assert "$75.00" in text
+        assert "140.0</code> contracts" in text
+        assert "Prediction Week-by-Week Volume &amp; PnL:" in text
+
+        # 2. Calendar month 2026-12 excludes Nov 26 bet -> Net PnL = +$10.00, Tx Vol = $120.00, Contracts = 100.0
+        dec_text, _ = get_poly_monthly_summary_report(target_date="2026-12", user_id=uid)
+        assert "DECEMBER 2026" in dec_text
+        assert "+$10.00" in dec_text
+        assert "$120.00" in dec_text
+        assert "100.0</code> contracts" in dec_text
+
+        poly_menu_cbs = [btn["callback_data"] for row in get_poly_menu_keyboard()["inline_keyboard"] for btn in row]
+        assert "/pmonthly" in poly_menu_cbs
+
+        # Poly-only subscriber typing /pmonthly, /kmonthly, OR /monthly gets Kalshi Monthly report without Crypto cross-switch
+        poly_key, _ = generate_key("30d", access_tier="poly")
+        redeem_key(uid, {"username": "poly_monthly_user"}, poly_key)
+        with patch("bot.poly_paper_engine.check_open_poly_trades"), \
+             patch("bot.telegram_commands.send_telegram_message") as mock_send:
+            for cmd_in in ("/pmonthly", "/kmonthly", "/psummary 30d", "/monthly"):
+                handle_message({"chat": {"id": uid}, "from": {"id": uid, "username": "poly_monthly_user"}, "text": cmd_in})
+                assert "PREDICTION VOLUME &amp; PNL" in mock_send.call_args[0][0]
+                cbs = [btn["callback_data"] for row in mock_send.call_args[1]["reply_markup"]["inline_keyboard"] for btn in row]
+                assert "/monthly" not in cbs
+                mock_send.reset_mock()
+
+        # Admin/Bundle user gets Crypto Monthly cross-switch button on /pmonthly
+        with patch("bot.poly_paper_engine.check_open_poly_trades"), \
+             patch("bot.telegram_commands.send_telegram_message") as mock_admin_send:
+            handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/pmonthly"})
+            admin_cbs = [btn["callback_data"] for row in mock_admin_send.call_args[1]["reply_markup"]["inline_keyboard"] for btn in row]
+            assert "/monthly" in admin_cbs
+
+
 
 
 

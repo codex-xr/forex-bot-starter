@@ -40,6 +40,7 @@ from bot.paper_engine import (
     get_status_report,
     get_daily_summary_report,
     get_weekly_summary_report,
+    get_monthly_summary_report,
     get_trade_history_report,
     set_virtual_balance,
     set_trade_size,
@@ -66,6 +67,7 @@ from bot.poly_paper_engine import (
     get_poly_wallet_report,
     get_poly_daily_summary_report,
     get_poly_weekly_summary_report,
+    get_poly_monthly_summary_report,
 )
 from bot.session_bot import build_session_scan, ALL_WATCHLIST
 from bot.signal_engine import analyze_setup, compute_trade_levels
@@ -134,6 +136,9 @@ def get_crypto_menu_keyboard(is_admin_user: bool = False) -> dict:
             {"text": "🗓️ Crypto 7-Day (/weekly)", "callback_data": "/weekly"},
         ],
         [
+            {"text": "📆 Crypto Monthly Volume & PnL (/monthly)", "callback_data": "/monthly"},
+        ],
+        [
             {"text": "❌ Close All Trades (/closeall)", "callback_data": "/closeall"},
         ],
         # 3. Position Sizing & Leverage
@@ -186,6 +191,9 @@ def get_poly_menu_keyboard(is_admin_user: bool = False) -> dict:
             {"text": "🗓️ Prediction 7-Day (/pweekly)", "callback_data": "/pweekly"},
         ],
         [
+            {"text": "📆 Prediction Monthly Volume & PnL (/pmonthly)", "callback_data": "/pmonthly"},
+        ],
+        [
             {"text": "💵 Set Bet Amount (/polybet)", "callback_data": "/polybet"},
             {"text": "❌ Cash Out All (/pclose all)", "callback_data": "/pclose all"},
         ],
@@ -235,6 +243,10 @@ def get_admin_keyboard() -> dict:
                 {"text": "🔮 Kalshi 7d (/pweekly)", "callback_data": "/pweekly"},
             ],
             [
+                {"text": "📆 Crypto 30d (/monthly)", "callback_data": "/monthly"},
+                {"text": "📆 Kalshi 30d (/pmonthly)", "callback_data": "/pmonthly"},
+            ],
+            [
                 {"text": "⏰ Active Schedules (/schedules)", "callback_data": "/schedules"},
                 {"text": "🤖 Auto-Pilot (/autopilot)", "callback_data": "/autopilot"},
             ],
@@ -252,11 +264,11 @@ Choose which terminal you want to open below:
 
 📈 <b>1. Crypto & Memecoin Menu</b>
 • Institutional Crypto & Memecoin signals (<code>/c1</code>, <code>/c2</code>, <code>/m1</code>, <code>/m2</code>)
-• Dedicated Crypto Paper Wallet, 24/7 TP1/SL Watcher, <code>/summary</code> (24h) &amp; <code>/weekly</code> (7d)
+• Dedicated Crypto Paper Wallet, 24/7 TP1/SL Watcher, <code>/summary</code> (24h), <code>/weekly</code> (7d) &amp; <code>/monthly</code> (30d Volume &amp; PnL)
 
 🔮 <b>2. Prediction Market Menu (Kalshi / Goat Funded)</b>
 • High-Edge Kalshi Predictions with Confidence % (<code>/poly</code> or <code>/kalshi</code>)
-• Separate Prediction Wallet (<code>$100</code> balance, <code>/pstatus</code>, <code>/pwallet</code>), <code>/psummary</code> (24h) &amp; <code>/pweekly</code> (7d)
+• Separate Prediction Wallet (<code>$100</code> balance, <code>/pstatus</code>, <code>/pwallet</code>), <code>/psummary</code> (24h), <code>/pweekly</code> (7d) &amp; <code>/pmonthly</code> (30d Volume &amp; PnL)
 
 👇 <b>Tap a menu below to begin:</b>"""
 
@@ -277,6 +289,7 @@ Tap any button below or type a command:
 • <code>/status</code> — Active open trades, live prices & floating PnL
 • <code>/summary</code> — End-of-day performance & daily PnL
 • <code>/weekly</code> — Past 7 days performance & day-by-day PnL (or <code>/summary 7d</code>)
+• <code>/monthly</code> — Monthly (30-day or <code>/monthly YYYY-MM</code>) profits, PnL &amp; total transaction volume
 • <code>/setbalance &lt;amt&gt;</code> — Set virtual account capital
 • <code>/setsize &lt;amt&gt;</code> — Set entry margin size per trade
 • <code>/setleverage &lt;multiplier&gt;</code> — Set trade leverage (e.g. <code>25x</code>)
@@ -298,6 +311,7 @@ Tap any button below or use the simple commands:
 • <code>/pstatus</code> — View active predictions, live Kalshi odds &amp; floating profit/loss
 • <code>/psummary</code> — End-of-day prediction summary &amp; daily profit/loss
 • <code>/pweekly</code> — Past 7 days prediction summary &amp; day-by-day profit/loss (or <code>/psummary 7d</code>)
+• <code>/pmonthly</code> — Monthly (30-day or <code>/pmonthly YYYY-MM</code>) prediction profits, PnL &amp; contract/dollar volume
 • <code>/pclose &lt;number&gt;</code> — Cash out a prediction early (or <code>/pclose all</code>)
 • <code>/pwallet</code> — View your separate Kalshi balance, bet size &amp; win rate (or <code>/pwallet reset 100</code>)
 • <code>/preset [amt]</code> — Reset your Prediction wallet balance &amp; stats
@@ -692,24 +706,49 @@ _CRYPTO_WEEKLY_COMMANDS = {
     "/weekly", "/7d", "/7dsummary", "/week", "/weeksummary",
     "/cweekly", "/cryptoweekly", "/crypto7d",
 }
-_CRYPTO_SUMMARY_COMMANDS = _CRYPTO_DAILY_COMMANDS | _CRYPTO_WEEKLY_COMMANDS
+_CRYPTO_MONTHLY_COMMANDS = {
+    "/monthly", "/30d", "/30dsummary", "/month", "/monthsummary",
+    "/cmonthly", "/cryptomonthly", "/crypto30d", "/volume", "/cvolume",
+}
+_CRYPTO_SUMMARY_COMMANDS = _CRYPTO_DAILY_COMMANDS | _CRYPTO_WEEKLY_COMMANDS | _CRYPTO_MONTHLY_COMMANDS
 _POLY_DAILY_COMMANDS = {"/psummary", "/polysummary", "/pdaily", "/ppnl", "/ksummary", "/kalshisummary", "/kdaily", "/kpnl"}
 _POLY_WEEKLY_COMMANDS = {
     "/pweekly", "/p7d", "/polyweekly", "/p7dsummary", "/pweek",
     "/predweekly", "/pred7d", "/predictionweekly", "/predictionsweekly", "/p7days",
     "/kweekly", "/k7d", "/kalshiweekly", "/k7dsummary", "/kweek",
 }
-_POLY_SUMMARY_COMMANDS = _POLY_DAILY_COMMANDS | _POLY_WEEKLY_COMMANDS
+_POLY_MONTHLY_COMMANDS = {
+    "/pmonthly", "/p30d", "/polymonthly", "/p30dsummary", "/pmonth",
+    "/predmonthly", "/pred30d", "/predictionmonthly", "/predictionsmonthly", "/p30days",
+    "/kmonthly", "/k30d", "/kalshimonthly", "/k30dsummary", "/kmonth",
+    "/pvolume", "/kvolume",
+}
+_POLY_SUMMARY_COMMANDS = _POLY_DAILY_COMMANDS | _POLY_WEEKLY_COMMANDS | _POLY_MONTHLY_COMMANDS
 _WEEKLY_COMMANDS = _CRYPTO_WEEKLY_COMMANDS | _POLY_WEEKLY_COMMANDS
+_MONTHLY_COMMANDS = _CRYPTO_MONTHLY_COMMANDS | _POLY_MONTHLY_COMMANDS
 _WEEKLY_SUBCMDS = {"7d", "7", "week", "weekly", "7days", "7day"}
+_MONTHLY_SUBCMDS = {"30d", "30", "month", "monthly", "30days", "30day", "vol", "volume"}
+_CALENDAR_MTD_SUBCMDS = {"mtd", "thismonth", "this_month"}
 
 
-def _parse_summary_args(command: str, subcmd: str) -> tuple[bool, str | None]:
-    """Resolve whether daily or 7-day summary was requested plus optional YYYY-MM-DD end date."""
+def _is_yyyy_mm_token(token: str) -> bool:
+    t = token.strip()
+    return len(t) == 7 and t[:4].isdigit() and t[4] == "-" and t[5:7].isdigit() and (1 <= int(t[5:7]) <= 12)
+
+
+def _parse_summary_args(command: str, subcmd: str) -> tuple[str, str | None]:
+    """Resolve summary period ('daily', 'weekly', or 'monthly') plus optional YYYY-MM-DD / YYYY-MM / mtd target."""
     sub_clean = (subcmd or "").strip()
-    is_weekly = (command in _WEEKLY_COMMANDS) or (sub_clean.lower() in _WEEKLY_SUBCMDS)
-    target_date = None if (not sub_clean or sub_clean.lower() in _WEEKLY_SUBCMDS) else sub_clean
-    return is_weekly, target_date
+    sub_low = sub_clean.lower()
+    if sub_low in _CALENDAR_MTD_SUBCMDS or _is_yyyy_mm_token(sub_low):
+        return "monthly", sub_low
+    if (command in _MONTHLY_COMMANDS) or (sub_low in _MONTHLY_SUBCMDS):
+        target_date = None if (not sub_clean or sub_low in _MONTHLY_SUBCMDS) else sub_clean
+        return "monthly", target_date
+    if (command in _WEEKLY_COMMANDS) or (sub_low in _WEEKLY_SUBCMDS):
+        target_date = None if (not sub_clean or sub_low in _WEEKLY_SUBCMDS) else sub_clean
+        return "weekly", target_date
+    return "daily", (sub_clean or None)
 
 
 def _has_both_tiers(user_id: int | str) -> bool:
@@ -724,15 +763,34 @@ def _with_switch_row(kb: dict, text: str, callback_data: str) -> dict:
     return {"inline_keyboard": rows}
 
 
-def _send_crypto_summary(chat_id: int | str, is_weekly: bool, target_date: str | None = None, user_id: int | str | None = None) -> None:
-    """Render and send either the daily or 7-day crypto paper performance report."""
+def _send_crypto_summary(
+    chat_id: int | str,
+    period_mode: str = "daily",
+    target_date: str | None = None,
+    user_id: int | str | None = None,
+) -> None:
+    """Render and send the 24h, 7-day, or 30-day/monthly crypto paper performance & volume report."""
     uid = user_id if user_id is not None else chat_id
-    if is_weekly:
+    if period_mode == "monthly":
+        summary_text = get_monthly_summary_report(days=30, target_date=target_date, user_id=uid)
+        reply_markup = {"inline_keyboard": [
+            [
+                {"text": "🔄 Refresh Monthly", "callback_data": "/monthly"},
+                {"text": "📅 24h (/summary)", "callback_data": "/summary"},
+                {"text": "🗓️ 7-Day (/weekly)", "callback_data": "/weekly"},
+            ],
+            [
+                {"text": "📊 Live Positions (/status)", "callback_data": "/status"},
+                {"text": "📈 Crypto Menu", "callback_data": "menu_crypto"},
+            ],
+        ]}
+    elif period_mode == "weekly":
         summary_text = get_weekly_summary_report(days=7, target_date=target_date, user_id=uid)
         reply_markup = {"inline_keyboard": [
             [
-                {"text": "🔄 Refresh Crypto 7-Day", "callback_data": "/weekly"},
-                {"text": "📅 Crypto 24h (/summary)", "callback_data": "/summary"},
+                {"text": "🔄 Refresh 7-Day", "callback_data": "/weekly"},
+                {"text": "📅 24h (/summary)", "callback_data": "/summary"},
+                {"text": "📆 Monthly (/monthly)", "callback_data": "/monthly"},
             ],
             [
                 {"text": "📊 Live Positions (/status)", "callback_data": "/status"},
@@ -743,8 +801,9 @@ def _send_crypto_summary(chat_id: int | str, is_weekly: bool, target_date: str |
         summary_text = get_daily_summary_report(target_date, user_id=uid)
         reply_markup = {"inline_keyboard": [
             [
-                {"text": "🔄 Refresh Crypto 24h", "callback_data": "/summary"},
-                {"text": "🗓️ Crypto 7-Day (/weekly)", "callback_data": "/weekly"},
+                {"text": "🔄 Refresh 24h", "callback_data": "/summary"},
+                {"text": "🗓️ 7-Day (/weekly)", "callback_data": "/weekly"},
+                {"text": "📆 Monthly (/monthly)", "callback_data": "/monthly"},
             ],
             [
                 {"text": "📊 Live Positions (/status)", "callback_data": "/status"},
@@ -752,22 +811,37 @@ def _send_crypto_summary(chat_id: int | str, is_weekly: bool, target_date: str |
             ],
         ]}
     if _has_both_tiers(uid):
-        switch_label = "🔮 Prediction 7-Day (/pweekly)" if is_weekly else "🔮 Prediction 24h (/psummary)"
-        switch_cb = "/pweekly" if is_weekly else "/psummary"
+        if period_mode == "monthly":
+            switch_label, switch_cb = "🔮 Prediction Monthly (/pmonthly)", "/pmonthly"
+        elif period_mode == "weekly":
+            switch_label, switch_cb = "🔮 Prediction 7-Day (/pweekly)", "/pweekly"
+        else:
+            switch_label, switch_cb = "🔮 Prediction 24h (/psummary)", "/psummary"
         reply_markup = _with_switch_row(reply_markup, switch_label, switch_cb)
     send_telegram_message(summary_text, chat_id=chat_id, reply_markup=reply_markup)
 
 
-def _send_poly_summary(chat_id: int | str, is_weekly: bool, target_date: str | None = None, user_id: int | str | None = None) -> None:
-    """Render and send either the daily or 7-day Kalshi prediction summary report."""
+def _send_poly_summary(
+    chat_id: int | str,
+    period_mode: str = "daily",
+    target_date: str | None = None,
+    user_id: int | str | None = None,
+) -> None:
+    """Render and send the 24h, 7-day, or 30-day/monthly Kalshi prediction summary & volume report."""
     uid = user_id if user_id is not None else chat_id
-    if is_weekly:
+    if period_mode == "monthly":
+        sum_text, sum_kb = get_poly_monthly_summary_report(days=30, target_date=target_date, user_id=uid)
+    elif period_mode == "weekly":
         sum_text, sum_kb = get_poly_weekly_summary_report(days=7, target_date=target_date, user_id=uid)
     else:
         sum_text, sum_kb = get_poly_daily_summary_report(target_date=target_date, user_id=uid)
     if _has_both_tiers(uid):
-        switch_label = "📈 Crypto 7-Day (/weekly)" if is_weekly else "📈 Crypto 24h (/summary)"
-        switch_cb = "/weekly" if is_weekly else "/summary"
+        if period_mode == "monthly":
+            switch_label, switch_cb = "📈 Crypto Monthly (/monthly)", "/monthly"
+        elif period_mode == "weekly":
+            switch_label, switch_cb = "📈 Crypto 7-Day (/weekly)", "/weekly"
+        else:
+            switch_label, switch_cb = "📈 Crypto 24h (/summary)", "/summary"
         sum_kb = _with_switch_row(sum_kb, switch_label, switch_cb)
     send_telegram_message(sum_text, chat_id=chat_id, reply_markup=sum_kb)
 
@@ -1284,8 +1358,8 @@ def handle_message(message: dict) -> None:
                 return
 
             if command in _POLY_SUMMARY_COMMANDS:
-                is_weekly, target_date = _parse_summary_args(command, subcmd)
-                _send_poly_summary(chat_id, is_weekly=is_weekly, target_date=target_date, user_id=actor_id)
+                period_mode, target_date = _parse_summary_args(command, subcmd)
+                _send_poly_summary(chat_id, period_mode=period_mode, target_date=target_date, user_id=actor_id)
                 return
 
             if command in {"/pwallet", "/polywallet", "/pstats", "/kwallet", "/kstats"}:
@@ -1342,10 +1416,10 @@ def handle_message(message: dict) -> None:
         }
 
         if command in crypto_commands:
-            # If a Prediction-only user types /summary or /weekly, automatically show their Kalshi report
+            # If a Prediction-only user types /summary, /weekly, or /monthly, automatically show their Kalshi report
             if command in _CRYPTO_SUMMARY_COMMANDS and get_user_access_tier(actor_id) == "poly" and not admin_flag:
-                is_weekly, target_date = _parse_summary_args(command, subcmd)
-                _send_poly_summary(chat_id, is_weekly=is_weekly, target_date=target_date, user_id=actor_id)
+                period_mode, target_date = _parse_summary_args(command, subcmd)
+                _send_poly_summary(chat_id, period_mode=period_mode, target_date=target_date, user_id=actor_id)
                 return
 
             if not _verify_tier_access(actor_id, user_info, "crypto", reply_chat_id=chat_id):
@@ -1357,8 +1431,8 @@ def handle_message(message: dict) -> None:
                 return
 
             if command in _CRYPTO_SUMMARY_COMMANDS:
-                is_weekly, target_date = _parse_summary_args(command, subcmd)
-                _send_crypto_summary(chat_id, is_weekly=is_weekly, target_date=target_date, user_id=actor_id)
+                period_mode, target_date = _parse_summary_args(command, subcmd)
+                _send_crypto_summary(chat_id, period_mode=period_mode, target_date=target_date, user_id=actor_id)
                 return
 
             if command in {"/history", "/trades_history"}:

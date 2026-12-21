@@ -1,3 +1,4 @@
+import calendar
 from dataclasses import dataclass, asdict, field, fields
 from datetime import date, datetime, timedelta, timezone
 import html
@@ -208,7 +209,7 @@ def _serialize_poly_store(store: MultiUserPolyStore) -> dict:
             "initial_balance": ustate.initial_balance,
             "bet_size_usd": ustate.bet_size_usd,
             "positions": {k: asdict(v) for k, v in ustate.positions.items()},
-            "closed_trades": [asdict(t) for t in ustate.closed_trades[-500:]],
+            "closed_trades": [asdict(t) for t in ustate.closed_trades[-1500:]],
         }
     return {"users": users_dict}
 
@@ -785,8 +786,9 @@ def get_poly_wallet_report(user_id: int | str | None = None) -> tuple[str, dict]
                 {"text": "📊 Open Bets (/pstatus)", "callback_data": "/pstatus"},
             ],
             [
-                {"text": "📈 Daily Summary (/psummary)", "callback_data": "/psummary"},
-                {"text": "🗓️ 7-Day PnL (/pweekly)", "callback_data": "/pweekly"},
+                {"text": "📈 24h (/psummary)", "callback_data": "/psummary"},
+                {"text": "🗓️ 7-Day (/pweekly)", "callback_data": "/pweekly"},
+                {"text": "📆 Monthly (/pmonthly)", "callback_data": "/pmonthly"},
             ],
             [
                 {"text": "🔄 Reset Wallet ($100)", "callback_data": "/pwallet reset 100"},
@@ -800,17 +802,44 @@ def get_poly_wallet_report(user_id: int | str | None = None) -> tuple[str, dict]
     return "\n".join(lines).strip(), kb
 
 
-def _resolve_poly_period_dates(days: int = 1, target_date: str | None = None) -> tuple[list[date], str, str]:
-    """Resolve inclusive UTC calendar dates [start .. end] for 1-day or multi-day Poly reports."""
+def _resolve_poly_period_dates(
+    days: int = 1,
+    target_date: str | None = None,
+) -> tuple[list[date], str, str, str | None]:
+    """
+    Resolve inclusive UTC calendar dates [start .. end] for 1-day, 7-day, 30-day rolling,
+    or calendar-month ('YYYY-MM' / 'mtd') Poly reports.
+    """
+    today_dt = datetime.now(timezone.utc).date()
+    t_clean = str(target_date or "").strip().lower()
+    if t_clean in ("mtd", "thismonth", "this_month"):
+        start_dt = today_dt.replace(day=1)
+        span_days = (today_dt - start_dt).days + 1
+        dates = [start_dt + timedelta(days=i) for i in range(span_days)]
+        return dates, dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d"), today_dt.strftime("%B %Y (MTD)")
+
+    if len(t_clean) == 7 and t_clean[:4].isdigit() and t_clean[4] == "-" and t_clean[5:7].isdigit():
+        yr, mo = int(t_clean[:4]), int(t_clean[5:7])
+        if 1 <= mo <= 12:
+            start_dt = date(yr, mo, 1)
+            last_day = calendar.monthrange(yr, mo)[1]
+            end_dt = min(today_dt, date(yr, mo, last_day)) if (yr, mo) == (today_dt.year, today_dt.month) else date(yr, mo, last_day)
+            if end_dt < start_dt:
+                end_dt = start_dt
+            span_days = (end_dt - start_dt).days + 1
+            dates = [start_dt + timedelta(days=i) for i in range(span_days)]
+            suffix = " (MTD)" if (yr, mo) == (today_dt.year, today_dt.month) else ""
+            return dates, dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d"), f"{start_dt.strftime('%B %Y')}{suffix}"
+
     span = max(1, int(days))
-    end_dt = datetime.now(timezone.utc).date()
+    end_dt = today_dt
     if target_date:
         try:
             end_dt = date.fromisoformat(str(target_date).strip())
         except ValueError:
             pass
     dates = [end_dt - timedelta(days=offset) for offset in range(span - 1, -1, -1)]
-    return dates, dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d")
+    return dates, dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d"), None
 
 
 def _get_poly_trade_date(trade: PolyClosedTrade) -> str:
@@ -824,19 +853,26 @@ def _get_poly_trade_date(trade: PolyClosedTrade) -> str:
     return ""
 
 
-def _build_poly_summary_keyboard(is_daily: bool) -> dict:
-    """Build inline action keyboard for daily (/psummary) or weekly (/pweekly) prediction reports."""
-    top_row = (
-        [
-            {"text": "🔄 Refresh Prediction 24h", "callback_data": "/psummary"},
-            {"text": "🗓️ Prediction 7-Day (/pweekly)", "callback_data": "/pweekly"},
+def _build_poly_summary_keyboard(period_mode: str = "daily") -> dict:
+    """Build inline action keyboard for daily (/psummary), weekly (/pweekly), or monthly (/pmonthly) prediction reports."""
+    if period_mode == "daily":
+        top_row = [
+            {"text": "🔄 Refresh 24h", "callback_data": "/psummary"},
+            {"text": "🗓️ 7-Day (/pweekly)", "callback_data": "/pweekly"},
+            {"text": "📆 Monthly (/pmonthly)", "callback_data": "/pmonthly"},
         ]
-        if is_daily
-        else [
-            {"text": "🔄 Refresh Prediction 7-Day", "callback_data": "/pweekly"},
-            {"text": "🔮 Prediction 24h (/psummary)", "callback_data": "/psummary"},
+    elif period_mode == "monthly":
+        top_row = [
+            {"text": "🔄 Refresh Monthly", "callback_data": "/pmonthly"},
+            {"text": "🔮 24h (/psummary)", "callback_data": "/psummary"},
+            {"text": "🗓️ 7-Day (/pweekly)", "callback_data": "/pweekly"},
         ]
-    )
+    else:
+        top_row = [
+            {"text": "🔄 Refresh 7-Day", "callback_data": "/pweekly"},
+            {"text": "🔮 24h (/psummary)", "callback_data": "/psummary"},
+            {"text": "📆 Monthly (/pmonthly)", "callback_data": "/pmonthly"},
+        ]
     return {
         "inline_keyboard": [
             top_row,
@@ -890,6 +926,67 @@ def _format_poly_exit_breakdown(period_trades: list[PolyClosedTrade]) -> str:
     if res_losses:
         parts.append(f"<code>{res_losses}</code> Resolved Loss")
     return f"📌 <b>How Bets Settled:</b> {' | '.join(parts)}"
+
+
+def _compute_poly_trade_volumes(trade: PolyClosedTrade) -> tuple[float, float, float]:
+    """Return (buy_stake_usd, two_way_tx_volume_usd, contracts_count) for a settled prediction."""
+    buy_usd = max(0.0, float(getattr(trade, "bet_size_usd", 0.0) or 0.0))
+    shares = max(0.0, float(getattr(trade, "shares", 0.0) or 0.0))
+    exit_p = max(0.0, float(getattr(trade, "exit_price", 0.0) or 0.0))
+    exit_usd = round(shares * exit_p, 2)
+    return buy_usd, buy_usd + exit_usd, shares
+
+
+def _format_poly_monthly_breakdown(
+    period_trades: list[PolyClosedTrade],
+    dates: list[date],
+    today_utc_str: str,
+) -> list[str]:
+    """Render compact week-by-week PnL + Volume buckets and active prediction days for 30-day / monthly reports."""
+    by_day: dict[str, list[PolyClosedTrade]] = {}
+    for trade in period_trades:
+        d_key = _get_poly_trade_date(trade)
+        by_day.setdefault(d_key, []).append(trade)
+
+    lines = ["📆 <b>Prediction Week-by-Week Volume &amp; PnL:</b>"]
+    chunks: list[list[date]] = [dates[idx : idx + 7] for idx in range(0, len(dates), 7)]
+    for w_idx, w_dates in enumerate(chunks, 1):
+        w_keys = {d.strftime("%Y-%m-%d") for d in w_dates}
+        w_trades = [t for d_k in w_keys for t in by_day.get(d_k, [])]
+        lbl = f"{w_dates[0].strftime('%b %d')} – {w_dates[-1].strftime('%b %d')}"
+        if not w_trades:
+            lines.append(f"   • <code>W{w_idx} ({lbl})</code>: ⚪ <i>No settled bets</i> (Vol: <code>$0.00</code>)")
+            continue
+        w_pnl = sum(t.pnl_usd for t in w_trades)
+        w_wins = sum(1 for t in w_trades if t.pnl_usd > 0)
+        w_losses = len(w_trades) - w_wins
+        w_tx_vol = sum(_compute_poly_trade_volumes(t)[1] for t in w_trades)
+        w_contracts = sum(_compute_poly_trade_volumes(t)[2] for t in w_trades)
+        w_icon = "🟢" if w_pnl >= 0 else "🔴"
+        lines.append(
+            f"   • <code>W{w_idx} ({lbl})</code>: {w_icon} <b>{_fmt_poly_signed_usd(w_pnl)}</b> "
+            f"(<code>{w_wins}W-{w_losses}L</code>) | Vol: <code>${w_tx_vol:,.2f}</code> (<code>{w_contracts:,.1f}</code> cts)"
+        )
+    lines.append("")
+
+    active_days = [d for d in reversed(dates) if by_day.get(d.strftime("%Y-%m-%d"))]
+    if active_days:
+        lines.append(f"📅 <b>Active Prediction Days ({len(active_days)}):</b>")
+        for d_obj in active_days[:12]:
+            d_key = d_obj.strftime("%Y-%m-%d")
+            d_label = d_obj.strftime("%b %d (%a)") + (" · Today" if d_key == today_utc_str else "")
+            d_trades = by_day[d_key]
+            d_pnl = sum(t.pnl_usd for t in d_trades)
+            d_wins = sum(1 for t in d_trades if t.pnl_usd > 0)
+            d_losses = len(d_trades) - d_wins
+            d_tx_vol = sum(_compute_poly_trade_volumes(t)[1] for t in d_trades)
+            d_icon = "🟢" if d_pnl >= 0 else "🔴"
+            lines.append(
+                f"   • <code>{d_label}</code>: {d_icon} <b>{_fmt_poly_signed_usd(d_pnl)}</b> "
+                f"(<code>{d_wins}W-{d_losses}L</code> | Vol: <code>${d_tx_vol:,.2f}</code>)"
+            )
+        lines.append("")
+    return lines
 
 
 def _format_poly_day_breakdown(
@@ -1054,10 +1151,12 @@ def _build_poly_period_summary_report(
     store = _load_poly_store(force=True)
     ustate = store.get_user_state(uid)
 
-    dates, start_str, end_str = _resolve_poly_period_dates(days=days, target_date=target_date)
+    dates, start_str, end_str, cal_month_label = _resolve_poly_period_dates(days=days, target_date=target_date)
     today_utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    is_daily = len(dates) == 1
-    kb = _build_poly_summary_keyboard(is_daily=is_daily)
+    is_daily = (len(dates) == 1) and (cal_month_label is None)
+    is_monthly = (len(dates) >= 20) or (cal_month_label is not None)
+    p_mode = "daily" if is_daily else ("monthly" if is_monthly else "weekly")
+    kb = _build_poly_summary_keyboard(period_mode=p_mode)
 
     if is_daily:
         period_trades = [
@@ -1077,6 +1176,23 @@ def _build_poly_period_summary_report(
         max_closed = None
         suffix_title = "Today"
         period_noun = "today"
+    elif is_monthly:
+        date_set = {d.strftime("%Y-%m-%d") for d in dates}
+        period_trades = [t for t in ustate.closed_trades if _get_poly_trade_date(t) in date_set]
+        title_span = html.escape(cal_month_label.upper()) if cal_month_label else f"MONTHLY ({len(dates)}-DAY)"
+        lines = [
+            f"🔮 <b>KALSHI {title_span} SUMMARY — PREDICTION VOLUME &amp; PNL</b>",
+            f"<i>Kalshi Prediction Markets Only (Separate from Crypto) · {html.escape(start_str)} → {html.escape(end_str)} (UTC)</i>",
+            "━━━━━━━━━━━━━━━━━━━━",
+        ]
+        empty_msg = f"ℹ️ <i>No prediction bets were taken or settled in this {len(dates)}-day monthly window yet.</i>"
+        pnl_label = "Prediction Monthly Net PnL:"
+        count_label = f"Prediction Bets ({len(dates)}d):"
+        closed_header = f"Settled Predictions ({len(dates)}d)"
+        time_ref_date = ""
+        max_closed = 10
+        suffix_title = f"({len(dates)}d)"
+        period_noun = "this month"
     else:
         date_set = {d.strftime("%Y-%m-%d") for d in dates}
         period_trades = [t for t in ustate.closed_trades if _get_poly_trade_date(t) in date_set]
@@ -1107,6 +1223,8 @@ def _build_poly_period_summary_report(
         lines.append("")
         lines.append(f"🏦 <b>Prediction Wallet Balance:</b> <code>${ustate.virtual_balance:,.2f}</code>")
         lines.append(f"💵 <b>Bet Stake Per Pick:</b> <code>${ustate.bet_size_usd:,.2f}</code>")
+        if is_monthly:
+            lines.append("🔄 <b>Monthly Transaction Volume:</b> <code>$0.00</code> (<code>0</code> contracts)")
         lines.append("🔮 <b>Active Prediction Bets:</b> <code>0</code>")
         if all_closed:
             lines.append("")
@@ -1120,17 +1238,59 @@ def _build_poly_period_summary_report(
     losses = [t for t in period_trades if t.pnl_usd < 0]
     win_rate = (len(wins) / total_closed) * 100.0 if total_closed > 0 else 0.0
 
+    gross_profit_usd = sum(t.pnl_usd for t in wins)
+    gross_loss_usd = abs(sum(t.pnl_usd for t in losses))
     period_pnl_usd = sum(t.pnl_usd for t in period_trades)
     pnl_icon = "🟢" if period_pnl_usd >= 0 else "🔴"
-    total_staked = sum(t.bet_size_usd for t in period_trades)
+
+    closed_vols = [_compute_poly_trade_volumes(t) for t in period_trades]
+    total_staked = sum(v[0] for v in closed_vols)
+    closed_tx_vol = sum(v[1] for v in closed_vols)
+    closed_contracts = sum(v[2] for v in closed_vols)
+
+    open_staked = sum(max(0.0, float(p.bet_size_usd)) for p in open_positions)
+    open_contracts = sum(max(0.0, float(p.shares)) for p in open_positions)
+    total_buy_vol = total_staked + open_staked
+    total_tx_vol = closed_tx_vol + open_staked
+    total_contracts = closed_contracts + open_contracts
+
     roi_pct = (period_pnl_usd / total_staked) * 100.0 if total_staked > 0 else 0.0
     roi_sign = "+" if roi_pct >= 0 else ""
 
     lines.append(f"🎟️ <b>{pnl_label}</b> {pnl_icon} <b>{_fmt_poly_signed_usd(period_pnl_usd)}</b>")
+    if is_monthly or total_closed > 0:
+        lines.append(
+            f"📊 <b>Gross Profit / Loss:</b> 🟢 <b>+${gross_profit_usd:,.2f}</b> (<code>{len(wins)}W</code>) | "
+            f"🔴 <b>-${gross_loss_usd:,.2f}</b> (<code>{len(losses)}L</code>)"
+        )
     lines.append(f"🏦 <b>Prediction Wallet Balance:</b> <code>${ustate.virtual_balance:,.2f}</code>")
     lines.append(f"🎯 <b>Prediction Win Rate:</b> <code>{win_rate:.1f}%</code> (<b>{len(wins)}</b> Wins / <b>{len(losses)}</b> Losses)")
-    if total_closed > 0:
+    if is_monthly:
+        lines.append("")
+        lines.append("📦 <b>Prediction Monthly Volume Breakdown:</b>")
+        lines.append(
+            f"   • <b>Total Transaction Volume (Buy + Payout/Exit):</b> <code>${total_tx_vol:,.2f}</code>"
+        )
+        open_stake_note = f" (Settled: <code>${total_staked:,.2f}</code> + Live: <code>${open_staked:,.2f}</code>)" if open_staked > 0 else ""
+        lines.append(
+            f"   • <b>Total Staked (Buy-In Volume):</b> <code>${total_buy_vol:,.2f}</code>{open_stake_note} (<b>ROI: {roi_sign}{roi_pct:.1f}%</b>)"
+        )
+        lines.append(
+            f"   • <b>Total Contracts Traded:</b> <code>{total_contracts:,.1f}</code> contracts"
+        )
+        if cal_month_label is None:
+            mtd_prefix = today_utc_str[:7]
+            mtd_trades = [t for t in ustate.closed_trades if _get_poly_trade_date(t).startswith(mtd_prefix)]
+            mtd_pnl = sum(t.pnl_usd for t in mtd_trades)
+            mtd_vol = sum(_compute_poly_trade_volumes(t)[1] for t in mtd_trades) + open_staked
+            mtd_lbl = datetime.now(timezone.utc).strftime("%b %Y")
+            lines.append(
+                f"   • <b>{mtd_lbl} Calendar MTD:</b> PnL <b>{_fmt_poly_signed_usd(mtd_pnl)}</b> | Vol <code>${mtd_vol:,.2f}</code> (<code>{len(mtd_trades)}</code> settled)"
+            )
+        lines.append("")
+    elif total_closed > 0:
         lines.append(f"💵 <b>Total Staked:</b> <code>${total_staked:,.2f}</code> (<b>ROI: {roi_sign}{roi_pct:.1f}%</b>)")
+        lines.append(f"🔄 <b>Transaction Volume (Buy + Exit):</b> <code>${total_tx_vol:,.2f}</code> (<code>{total_contracts:,.1f}</code> contracts)")
     lines.append(f"📊 <b>{count_label}</b> <code>{total_closed + len(open_positions)}</code> (<code>{total_closed}</code> Settled | <code>{len(open_positions)}</code> Live)")
     side_split_line = _format_poly_side_split(period_trades)
     if side_split_line:
@@ -1139,7 +1299,9 @@ def _build_poly_period_summary_report(
         lines.append(_format_poly_exit_breakdown(period_trades))
     lines.append("")
 
-    if not is_daily:
+    if is_monthly:
+        lines.extend(_format_poly_monthly_breakdown(period_trades, dates, today_utc_str))
+    elif not is_daily:
         lines.extend(_format_poly_day_breakdown(period_trades, dates, today_utc_str))
 
     lines.extend(_format_poly_closed_lines(period_trades, closed_header, time_ref_date, max_items=max_closed))
@@ -1149,7 +1311,7 @@ def _build_poly_period_summary_report(
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append(f"🔮 <b>Open Prediction Bets Running:</b> <code>{len(open_positions)}</code>")
-    lines.append("<i>Send <code>/pstatus</code> to inspect open prediction bets &amp; cash-out targets.</i>")
+    lines.append("<i>Send <code>/pstatus</code> for open bets, or <code>/pmonthly YYYY-MM</code> for a specific calendar month.</i>")
 
     return "\n".join(lines).strip(), kb
 
@@ -1168,4 +1330,13 @@ def get_poly_weekly_summary_report(
     user_id: int | str | None = None,
 ) -> tuple[str, dict]:
     """Build the rolling 7-day Polymarket prediction summary report with daily breakdown."""
+    return _build_poly_period_summary_report(days=days, target_date=target_date, user_id=user_id)
+
+
+def get_poly_monthly_summary_report(
+    days: int = 30,
+    target_date: str | None = None,
+    user_id: int | str | None = None,
+) -> tuple[str, dict]:
+    """Build the 30-day rolling (or YYYY-MM / MTD calendar month) Kalshi prediction volume & PnL report."""
     return _build_poly_period_summary_report(days=days, target_date=target_date, user_id=user_id)
