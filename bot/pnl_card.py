@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from dataclasses import asdict, dataclass, fields
 import io
 import json
@@ -5,7 +7,12 @@ import os
 from pathlib import Path
 import textwrap
 import time
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+try:
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+    PIL_AVAILABLE = True
+except ImportError:  # pragma: no cover - defensive fallback so bot startup never breaks
+    Image = ImageDraw = ImageFilter = ImageFont = ImageOps = None  # type: ignore[assignment]
+    PIL_AVAILABLE = False
 import requests
 
 REDIS_PNL_CARD_KEY = "pnl_card_settings_v1"
