@@ -21,9 +21,9 @@ jobs:
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
           if [ -n "${CRON_SECRET:-}" ]; then
-            resp=$(curl -fsS -X POST -H "Authorization: Bearer $CRON_SECRET" -H "Content-Type: application/json" -d '{"action":"run_cron"}' --max-time 55 "https://forex-bot-starter-codex.vercel.app/api/cron")
+            resp=$(curl -fsS -X POST -H "Authorization: Bearer $CRON_SECRET" -H "Content-Type: application/json" -d '{"action":"run_cron"}' --max-time 55 "https://forex-bot-starter.vercel.app/api/cron")
           else
-            resp=$(curl -fsS -X POST -H "Content-Type: application/json" -d '{"action":"run_cron"}' --max-time 55 "https://forex-bot-starter-codex.vercel.app/api/cron")
+            resp=$(curl -fsS -X POST -H "Content-Type: application/json" -d '{"action":"run_cron"}' --max-time 55 "https://forex-bot-starter.vercel.app/api/cron")
           fi
           echo "$resp"
           echo "$resp" | grep -Eq '"status":[[:space:]]*"success"'

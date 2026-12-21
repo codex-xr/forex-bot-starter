@@ -504,18 +504,28 @@ def run_cron_cycle(run_autopilot: bool = True) -> dict:
     except Exception as exc:
         print(f"[Cron Broadcast] Error: {exc}")
 
+    did_full_scan = False
     if run_autopilot and autopilot:
-        try:
-            alerts = autopilot.run_cycle()
-        except Exception as exc:
-            print(f"[Cron Scan] AutoPilot cycle error: {exc}")
+        from bot.web_security import acquire_redis_lock
+        cadence_sec = int(os.getenv("AUTOPILOT_CRON_INTERVAL_SEC", "1200") or "1200")
+        if acquire_redis_lock("autopilot:cron_scan_cadence", ttl_seconds=max(60, cadence_sec)):
+            try:
+                alerts = autopilot.run_cycle()
+                did_full_scan = True
+            except Exception as exc:
+                print(f"[Cron Scan] AutoPilot cycle error: {exc}")
+        else:
+            try:
+                autopilot._sync_from_cloud()
+            except Exception:
+                pass
     elif autopilot:
         try:
             autopilot._sync_from_cloud()
         except Exception as exc:
             print(f"[Cron Sync] AutoPilot sync error: {exc}")
 
-    will_scan = bool(run_autopilot and autopilot and autopilot.is_active and autopilot.is_within_scan_window())
+    will_scan = bool(did_full_scan and autopilot and autopilot.is_active and autopilot.is_within_scan_window())
     mode_val = getattr(autopilot, "schedule_mode", "24/7") if autopilot else "24/7"
     if mode_val not in ("24/7", "golden_wat"):
         mode_val = "24/7"
