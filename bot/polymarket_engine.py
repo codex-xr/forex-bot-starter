@@ -93,21 +93,20 @@ _GOAT_FUNDED_VERIFIED_SERIES: frozenset[str] = frozenset({
     "KXBAA", "KXIPO", "KXIPHONERELEASE", "KXEARNINGSMENTIONDAL",
 })
 
-# Single-game / single-fight matchup series synced on Goat Funded Predictions for the 1-day slate.
-# Allowed on live Kalshi scans strictly when true maturity (`expected_expiration_time`) is within 36 hours,
-# blocking 3-7d ahead unsynced matchups while putting tonight's & tomorrow's 1-day games first.
+# Single-game matchup series verified directly in Goat Funded Predictions' afternoon catalog.
+# Allowed on live Kalshi scans strictly when pre-game & maturing within 1 day (`3.25h <= exp_hrs <= 36.0h`),
+# because Kalshi sets `expected_expiration_time = kickoff + ~3h` and Goat Funded removes games once started.
 _GOAT_FUNDED_1DAY_GAME_SERIES: frozenset[str] = frozenset({
-    "KXNBAGAME", "KXNFLGAME", "KXNHLGAME", "KXNCAAMBGAME", "KXNCAAFGAME",
-    "KXEPLGAME", "KXLALIGAGAME", "KXSERIEAGAME", "KXUCLGAME",
-    "KXBUNDESLIGAGAME", "KXLIGUE1GAME", "KXMLBGAME", "KXUFCFIGHT",
+    "KXNBAGAME", "KXNFLGAME", "KXNHLGAME", "KXNCAAMBGAME", "KXNCAAWBGAME",
+    "KXNCAAFGAME", "KXEUROLEAGUEGAME", "KXEUROCUPGAME", "KXLMPGAME", "KXT20MATCH",
 })
 
 # High-liquidity Goat Funded series scanned on default `/poly` & `/kalshi`
-# (25 focused series: 1-day Sports matchups FIRST + shortest-maturity verified Non-Sports, avoiding Kalshi 429 bursts)
+# (23 focused series: 1-day Goat Funded Sports matchups FIRST + shortest-maturity verified Non-Sports)
 _DEFAULT_GOAT_FUNDED_SCAN_SERIES: tuple[str, ...] = (
-    # 1-Day Sports Matchups (maturing within <= 36 hours)
+    # 1-Day Pre-Game Sports Matchups verified on Goat Funded (maturing within 3.25h..36h)
     "KXNBAGAME", "KXNFLGAME", "KXNHLGAME", "KXNCAAMBGAME", "KXNCAAFGAME",
-    "KXEPLGAME", "KXLALIGAGAME", "KXUCLGAME", "KXUFCFIGHT",
+    "KXNCAAWBGAME", "KXEUROLEAGUEGAME", "KXLMPGAME", "KXT20MATCH",
     # Backup Verified Sports Futures (only used if < 5 one-day games are active)
     "KXNFLNFCNORTH", "KXNBA",
     # Crypto (shortest-maturity monthly / year-end verified Goat Funded series)
@@ -137,8 +136,8 @@ _SECTION_TAG_MAP: dict[str, tuple[list[str], str, list[str]]] = {
     "sports": (
         [
             "KXNBAGAME", "KXNFLGAME", "KXNHLGAME", "KXNCAAMBGAME", "KXNCAAFGAME",
-            "KXEPLGAME", "KXLALIGAGAME", "KXSERIEAGAME", "KXUCLGAME", "KXUFCFIGHT",
-            "KXKLSGAME", "KXSWISSLEAGUEGAME", "KXT20MATCH", "KXLMPGAME", "KXROMLNBMGAME",
+            "KXNCAAWBGAME", "KXEUROLEAGUEGAME", "KXEUROCUPGAME", "KXLMPGAME", "KXT20MATCH",
+            "KXKLSGAME", "KXSWISSLEAGUEGAME", "KXROMLNBMGAME",
             "KXNFLNFCNORTH", "KXNFLAFCWEST", "KXNFLAFCNORTH", "KXNFLNFCEAST",
             "KXNFLAFCCHAMP", "KXNFLNFCCHAMP", "KXNFLPLAYOFF", "KXNFLWINS",
             "KXNBA", "KXNBAEAST", "KXNBAWINS", "KXSB", "KXPREMIERLEAGUE", "KXUCL", "KXNHL",
@@ -360,9 +359,14 @@ def _is_goat_funded_series_allowed(raw: dict, query: str = "") -> bool:
             if mat_ts is None:
                 return False
             hrs_left = (mat_ts - time.time()) / 3600.0
-            return 0.75 <= hrs_left <= 36.0
+            # Kalshi expected_expiration_time = kickoff + ~3h; Goat Funded removes games once kickoff occurs
+            return 3.25 <= hrs_left <= 36.0
         if ser_u not in _GOAT_FUNDED_VERIFIED_SERIES:
             return False
+        if ser_u.endswith(("GAME", "MATCH")):
+            mat_ts = _extract_true_maturity_ts(raw)
+            if mat_ts is not None and ((mat_ts - time.time()) / 3600.0) < 3.25:
+                return False
         if ser_u == "KXNBAWINS" and ev_u:
             team_code = re.sub(r"^[0-9]+", "", ev_u.rsplit("-", 1)[-1])
             if team_code and team_code not in _GF_NBAWINS_TEAMS:
@@ -557,6 +561,53 @@ def _fetch_kalshi_series_title(series_ticker: str) -> str:
     return title
 
 
+_SPORTS_LEAGUE_LABELS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("KXNBAGAME", "KXNBA"), "🏀 NBA"),
+    (("KXNHLGAME", "KXNHL"), "🏒 NHL"),
+    (("KXNFLGAME", "KXNFL", "KXSB", "KXRECORDNFL", "KXNEXTTEAMNFL"), "🏈 NFL"),
+    (("KXNCAAMB", "KXMARMAD"), "🏀 NCAAMB (College Basketball)"),
+    (("KXNCAAWB",), "🏀 NCAAWB (Women's College Basketball)"),
+    (("KXNCAAF",), "🏈 NCAAF (College Football)"),
+    (("KXEUROLEAGUE", "KXEUROCUP"), "🏀 EuroLeague"),
+    (("KXEPL", "KXPREMIERLEAGUE"), "⚽ EPL"),
+    (("KXLALIGA",), "⚽ La Liga"),
+    (("KXSERIEA",), "⚽ Serie A"),
+    (("KXUCL",), "⚽ Champions League"),
+    (("KXSWISSLEAGUE",), "⚽ Swiss Super League"),
+    (("KXMLB", "KXLMP", "KXLIDOM"), "⚾ Baseball"),
+    (("KXUFC",), "🥊 UFC"),
+    (("KXT20", "KXWODI", "KXWTGL"), "🏏 Cricket"),
+    (("KXPGATOUR",), "⛳ PGA Golf"),
+)
+
+
+def _format_sports_league_and_date(series_ticker: str, event_ticker: str, market_id: str) -> str:
+    """Extract League badge and game date (e.g. '🏀 NBA · Tue, Dec 22') matching Goat Funded cards."""
+    ser_u = str(series_ticker or "").strip().upper()
+    ev_u = str(event_ticker or market_id or "").strip().upper()
+    if not ser_u and ev_u:
+        ser_u = ev_u.split("-", 1)[0]
+
+    league = ""
+    for prefixes, label in _SPORTS_LEAGUE_LABELS:
+        if ser_u.startswith(prefixes):
+            league = label
+            break
+
+    date_label = ""
+    m_dt = re.search(r"-(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})", ev_u)
+    if m_dt:
+        try:
+            dt_obj = datetime.strptime(f"20{m_dt.group(1)}{m_dt.group(2)}{m_dt.group(3)}", "%Y%b%d")
+            date_label = dt_obj.strftime("%a, %b ") + str(dt_obj.day)
+        except ValueError:
+            pass
+
+    if league and date_label:
+        return f"{league} · {date_label}"
+    return league or date_label
+
+
 @dataclass(frozen=True)
 class PolymarketSignal:
     """Prediction signal contract (powered by live Kalshi markets, compatible with Goat Funded)."""
@@ -659,6 +710,12 @@ class PolymarketSignal:
             )
             action_line = f"🎯 <b>Action:</b> {side_emoji} <b>{html.escape(self.action)}</b>\n"
 
+        league_line = ""
+        if self.category == "Sports":
+            league_badge = _format_sports_league_and_date(self.series_ticker, self.event_ticker, self.market_id)
+            if league_badge:
+                league_line = f"🏟️ <b>League &amp; Date:</b> <code>{html.escape(league_badge)}</code>\n"
+
         maturity_line = ""
         now_msg_ts = time.time()
         if self.close_ts and self.close_ts > now_msg_ts:
@@ -673,6 +730,7 @@ class PolymarketSignal:
         return (
             f"🔮 <b>KALSHI SIGNAL {idx_prefix}— <code>{self.confidence}%</code> CONFIDENCE</b> <i>(Setup Score)</i>\n"
             f"{location_lines}"
+            f"{league_line}"
             f"🏷️ Category: <b>{safe_cat}</b> | 🎫 Ticker: <code>{safe_ticker}</code>\n"
             f"💧 24h Contracts: <code>{self.volume_24h:,.0f}</code> | 📊 Open Interest: <code>{self.liquidity:,.0f}</code>\n"
             f"{maturity_line}"

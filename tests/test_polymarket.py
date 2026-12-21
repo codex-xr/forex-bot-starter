@@ -995,6 +995,17 @@ class TestKalshiSignalTrapGuards:
             "close_time": iso(now_utc + timedelta(hours=35)),
         }
 
+        # 3b. Already-started in-play game (+2.2h expected_expiration_time -> kickoff already passed & hidden on Goat Funded) -> REJECTED
+        in_play_started_nhl = {
+            **tonight_nba,
+            "ticker": "KXNHLGAME-26DEC21WSHTOR-TOR",
+            "event_ticker": "KXNHLGAME-26DEC21WSHTOR",
+            "_series_ticker": "KXNHLGAME",
+            "_event_title": "Washington vs Toronto",
+            "expected_expiration_time": iso(now_utc + timedelta(hours=2, minutes=15)),
+            "close_time": iso(now_utc + timedelta(hours=47, minutes=15)),
+        }
+
         # 4. 25-day verified Sports division future with higher volume/momentum -> must rank BEHIND tonight's 1-day game
         division_future_25d = {
             **tonight_nba,
@@ -1056,7 +1067,7 @@ class TestKalshiSignalTrapGuards:
 
         with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
              patch("bot.polymarket_engine.fetch_raw_kalshi_markets", return_value=[
-                 future_5d_nfl, stale_finished_game, division_future_25d,
+                 future_5d_nfl, stale_finished_game, in_play_started_nhl, division_future_25d,
                  tonight_nba, sp500_375d, sp500_10d, cheap_25c_longshot,
              ]):
             msg, picks = scan_kalshi_signals(query="", limit=10, min_confidence=70, user_id=777096)
@@ -1064,6 +1075,7 @@ class TestKalshiSignalTrapGuards:
         pick_ids = [p.market_id for p in picks]
         assert "KXNFLGAME-26DEC26HOUPHI-HOU" not in pick_ids
         assert "KXSWISSLEAGUEGAME-26DEC19FCBFCZ-FCB" not in pick_ids
+        assert "KXNHLGAME-26DEC21WSHTOR-TOR" not in pick_ids
         assert "KXPREMIERLEAGUE-26-ARS" not in pick_ids
         # 1-day NBA game must rank #1 ahead of 25-day division future
         assert pick_ids[0] == "KXNBAGAME-26DEC21NYKCLE-NYK"
@@ -1071,6 +1083,7 @@ class TestKalshiSignalTrapGuards:
         # 10-day S&P 500 must rank ahead of 375-day S&P 500
         assert pick_ids.index("KXINXY-26DEC31H1600-B6900") < pick_ids.index("KXINXY-27DEC31H1600-B7500")
         assert "1-Day Fast Pick" in msg
+        assert "🏀 NBA · Mon, Dec 21" in msg
 
 
 
