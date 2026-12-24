@@ -141,30 +141,112 @@ class NewsArticle:
     published_ts: float | None = None
 
 
+# Words that negate a following bearish keyword ("no hack", "denies exploit").
+_BEARISH_NEGATORS = (
+    "no", "not", "never", "without", "denies", "denied", "deny", "denying",
+    "false", "untrue", "debunks", "debunked", "refutes", "refuted",
+    "no evidence of", "rules out", "ruled out",
+)
+
+
+def _kw_pattern(kw: str) -> str:
+    """Whole-phrase match: keyword must not be glued to other letters/digits.
+
+    Prevents "eth" matching inside "whether", "sol" inside "solution",
+    "sec" inside "second", while still allowing "$people" / "d.o.g.e".
+    """
+    return r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])"
+
+
+def _is_negated(text: str, start: int, negators: tuple[str, ...]) -> bool:
+    """True if a negator appears within the 3 words before position *start*."""
+    prefix = text[:start]
+    neg_group = "|".join(re.escape(n) for n in sorted(negators, key=len, reverse=True))
+    return re.search(r"(?<![a-z0-9])(?:" + neg_group + r")(?:\s+\w+){0,3}\s*$", prefix) is not None
+
+
+def _is_negated_after(text: str, end: int, negators: tuple[str, ...]) -> bool:
+    """True if a negator follows within 3 words ("ETF approval denied")."""
+    neg_group = "|".join(re.escape(n) for n in sorted(negators, key=len, reverse=True))
+    return re.search(r"^(?:\s+\w+){0,3}\s+(?:" + neg_group + r")(?![a-z0-9])", text[end:]) is not None
+
+
+_AFTER_NEGATORS = (
+    "denied", "denies", "rejected", "delayed", "cancelled", "canceled",
+    "blocked", "postponed", "debunked", "refuted", "ruled out",
+)
+
+
 def analyze_headline_sentiment(title: str, body: str = "") -> tuple[int, str, str, list[str]]:
     """
     Computes sentiment score (-100 to +100), sentiment label, impact level,
-    and maps target affected symbols (with negation awareness so flipped headlines
-    like 'SEC rejects ETF approval' do not score Bullish).
+    and maps target affected symbols.
+
+    Honesty rules:
+    - Negation works both ways: "SEC rejects ETF approval" is bearish, and
+      "exchange denies hack" / "no hack occurred" is NOT bearish.
+    - Overlapping keyword phrases count once (longest match wins), so
+      "strategic bitcoin reserve" or "sec lawsuit" cannot stack three
+      weights for one fact.
     """
     text = (title + " " + body).lower()
 
     bullish_score = 0
     bearish_score = 0
-    neg_group = "|".join(_NEGATION_WORDS)
+    counted_spans: list[tuple[int, int]] = []
 
-    for kw, weight in BULLISH_KEYWORDS.items():
-        kw_pattern = r"\b" + re.escape(kw) + r"\b"
-        if re.search(kw_pattern, text):
-            neg_pattern = r"\b(?:" + neg_group + r")\s+(?:\w+\s+){0,3}" + re.escape(kw) + r"\b"
-            if re.search(neg_pattern, text):
+    def overlaps(span: tuple[int, int]) -> bool:
+        return any(span[0] < e and s < span[1] for s, e in counted_spans)
+
+    # Longest phrases first so specific phrases claim their span before the
+    # generic words inside them ("etf approved" before "approved").
+    bull_items = sorted(BULLISH_KEYWORDS.items(), key=lambda kv: len(kv[0]), reverse=True)
+    bear_items = sorted(BEARISH_KEYWORDS.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+    for kw, weight in bull_items:
+        for m in re.finditer(_kw_pattern(kw), text):
+            if overlaps(m.span()):
+                continue
+            counted_spans.append(m.span())
+            if _is_negated(text, m.start(), _NEGATION_WORDS) or _is_negated_after(text, m.end(), _AFTER_NEGATORS):
                 bearish_score += weight
             else:
                 bullish_score += weight
+            break  # one count per keyword, however often repeated
 
-    for kw, weight in BEARISH_KEYWORDS.items():
-        if re.search(r"\b" + re.escape(kw) + r"\b", text):
+    for kw, weight in bear_items:
+        for m in re.finditer(_kw_pattern(kw), text):
+            if overlaps(m.span()):
+                continue
+            if _is_negated(text, m.start(), _BEARISH_NEGATORS) or _is_negated_after(text, m.end(), _AFTER_NEGATORS):
+                # Negated bearish fact ("denies hack"): not bearish evidence.
+                # Claim the span so inner keywords cannot re-count it.
+                counted_spans.append(m.span())
+                break
+            if kw in ("denies", "denied") and any(
+                re.search(_kw_pattern(k), text[max(0, m.start() - 60):m.start()])
+                for k in list(BULLISH_KEYWORDS) + list(BEARISH_KEYWORDS)
+                if k not in ("denies", "denied")
+            ):
+                # "approval denied" / "hack denied": the denial negates the
+                # keyword before it (already flipped/skipped); counting the
+                # denial again would double-count one fact.
+                counted_spans.append(m.span())
+                break
+            if kw in ("denies", "denied") and re.search(
+                r"^\s+(?:\w+\s+){0,3}(?:" + "|".join(
+                    re.escape(k) for k in sorted(BEARISH_KEYWORDS, key=len, reverse=True)
+                    if k not in ("denies", "denied")
+                ) + r")(?![a-z0-9])",
+                text[m.end():],
+            ):
+                # "denies hack/exploit/..." — the denial itself is not the
+                # bearish event; the negated keyword above already skipped.
+                counted_spans.append(m.span())
+                break
+            counted_spans.append(m.span())
             bearish_score += weight
+            break
 
     net_score = max(-100, min(100, (bullish_score - bearish_score) * 2))
 
@@ -185,15 +267,15 @@ def analyze_headline_sentiment(title: str, body: str = "") -> tuple[int, str, st
     else:
         impact_level = "LOW"
 
-    # Identify affected symbols
+    # Identify affected symbols (whole-phrase matching only)
     affected = []
     for sym, kws in SYMBOL_KEYWORD_MAP.items():
-        if any(re.search(r"\b" + re.escape(k) + r"\b", text) for k in kws):
+        if any(re.search(_kw_pattern(k), text) for k in kws):
             affected.append(sym)
 
     # General market defaults if crypto/macro news
     if not affected:
-        if any(w in text for w in ("crypto", "sec", "market", "fomc", "cpi", "fed ", "powell", "rate cut", "rate hike")):
+        if any(re.search(_kw_pattern(w), text) for w in ("crypto", "sec", "market", "fomc", "cpi", "fed", "powell", "rate cut", "rate hike")):
             affected = ["BTC_USD", "ETH_USD"]
 
     return net_score, sentiment_label, impact_level, affected
@@ -204,6 +286,11 @@ import threading
 _NEWS_CACHE: list[NewsArticle] = []
 _NEWS_CACHE_TIME: float = 0.0
 _NEWS_LOCK = threading.Lock()
+# Serve stale cache on feed failure for at most this long; after that the
+# honest answer is "no news", not hours-old headlines presented as fresh.
+_NEWS_CACHE_MAX_STALE_SECONDS = 900.0
+# Articles dated further than this into the future are treated as bad data.
+_NEWS_FUTURE_SKEW_SECONDS = 300.0
 
 
 def fetch_latest_news(limit: int = 15, force_refresh: bool = False) -> list[NewsArticle]:
@@ -271,6 +358,9 @@ def fetch_latest_news(limit: int = 15, force_refresh: bool = False) -> list[News
                         except Exception:
                             time_part = "Recent"
 
+                    if pub_ts is not None and pub_ts > time.time() + _NEWS_FUTURE_SKEW_SECONDS:
+                        continue  # future-dated article: bad feed data, ignore
+
                     if not title:
                         continue
 
@@ -299,8 +389,11 @@ def fetch_latest_news(limit: int = 15, force_refresh: bool = False) -> list[News
         if articles:
             _NEWS_CACHE = articles
             _NEWS_CACHE_TIME = time.time()
-        elif _NEWS_CACHE:
+        elif _NEWS_CACHE and (time.time() - _NEWS_CACHE_TIME) <= _NEWS_CACHE_MAX_STALE_SECONDS:
             return _NEWS_CACHE[:limit]
+        elif _NEWS_CACHE:
+            _NEWS_CACHE = []
+            _NEWS_CACHE_TIME = 0.0
 
         return articles[:limit]
 
@@ -313,7 +406,10 @@ def get_asset_catalyst(symbol: str, max_age_seconds: int = 43200) -> tuple[str, 
     articles = fetch_latest_news(limit=25)
     now_ts = time.time()
     for art in articles:
-        if art.published_ts is not None and (now_ts - art.published_ts) > max_age_seconds:
+        if art.published_ts is not None and (
+            (now_ts - art.published_ts) > max_age_seconds
+            or art.published_ts > now_ts + _NEWS_FUTURE_SKEW_SECONDS
+        ):
             continue
         if symbol in art.affected_symbols and art.impact_level in ("HIGH", "CRITICAL") and art.sentiment_label != "Neutral":
             return art.sentiment_label, art.sentiment_score, art.title
@@ -336,14 +432,19 @@ def should_pause_for_news_whipsaw(symbol: str, max_age_seconds: int = 2700) -> t
     now_ts = time.time()
     macro_shocks = ("fomc", "fed rate decision", "cpi report", "emergency rate", "flash crash")
     for art in articles:
-        if art.published_ts is None or (now_ts - art.published_ts) > max_age_seconds:
+        if art.published_ts is None or (now_ts - art.published_ts) > max_age_seconds \
+                or art.published_ts > now_ts + _NEWS_FUTURE_SKEW_SECONDS:
             continue
         text = f"{art.title} {art.body}".lower()
-        is_macro_shock = any(re.search(r"\b" + re.escape(k) + r"\b", text) for k in macro_shocks)
+        is_macro_shock = any(re.search(_kw_pattern(k), text) for k in macro_shocks)
         is_asset_shock = (
             symbol in art.affected_symbols
             and art.impact_level == "CRITICAL"
-            and any(re.search(r"\b" + re.escape(k) + r"\b", text) for k in _WHIPSAW_PAUSE_KEYWORDS)
+            and any(
+                not _is_negated(text, m.start(), _BEARISH_NEGATORS)
+                for k in _WHIPSAW_PAUSE_KEYWORDS
+                for m in re.finditer(_kw_pattern(k), text)
+            )
         )
         if is_macro_shock or is_asset_shock:
             return True, f"Breaking news whipsaw guard ({art.source}): {art.title[:75]}"

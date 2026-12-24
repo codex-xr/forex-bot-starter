@@ -1,7 +1,9 @@
 import hmac
 import os
 import re
+import threading
 import time
+import uuid
 import requests
 
 _SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::[0-9]{1,5})?$")
@@ -105,43 +107,128 @@ def _redis_credentials() -> tuple[str, str]:
     return url, token
 
 
-def acquire_redis_lock(lock_key: str, ttl_seconds: int = 15, fail_closed_on_error: bool = False) -> bool:
-    """Acquire an atomic Redis SET NX EX lock across serverless/worker instances."""
-    if os.getenv("PYTEST_CURRENT_TEST"):
+# --- Owner-token locks -------------------------------------------------------
+# A lock is only ever released by the token that acquired it.  The previous
+# bare-DEL release could delete a lock that had expired and been re-acquired
+# by someone else.  When Redis is not configured we fall back to a local
+# in-process lock (correct for a single instance / tests); when Redis IS
+# configured but erroring, fail_closed_on_error=True fails closed instead of
+# silently running unprotected.
+_LOCAL_LOCKS: dict[str, tuple[str, float]] = {}
+_LOCAL_LOCKS_GUARD = threading.Lock()
+# Tokens acquired through the legacy bool API, so release_redis_lock(key) can
+# still release exactly the lock this process took.
+_LEGACY_LOCK_TOKENS: dict[str, str] = {}
+
+
+def _local_acquire(lock_key: str, ttl_seconds: int) -> str | None:
+    now = time.time()
+    with _LOCAL_LOCKS_GUARD:
+        held = _LOCAL_LOCKS.get(lock_key)
+        if held and held[1] > now:
+            return None
+        token = uuid.uuid4().hex
+        _LOCAL_LOCKS[lock_key] = (token, now + max(1, int(ttl_seconds)))
+        return token
+
+
+def _local_release(lock_key: str, token: str) -> bool:
+    with _LOCAL_LOCKS_GUARD:
+        held = _LOCAL_LOCKS.get(lock_key)
+        if not held or held[0] != token:
+            return False
+        del _LOCAL_LOCKS[lock_key]
         return True
-    url, token = _redis_credentials()
-    if not url or not token:
-        return True
+
+
+def acquire_redis_lock_token(
+    lock_key: str, ttl_seconds: int = 15, fail_closed_on_error: bool = False
+) -> str | None:
+    """Acquire a lock and return its owner token, or None if not acquired.
+
+    Redis configured: atomic SET NX EX with the token as value.
+    Redis not configured: local in-process lock with the same semantics.
+    Redis configured but unreachable: None when fail_closed_on_error, else a
+    synthetic fail-open token (release is then a no-op).
+    """
+    url, token_cred = _redis_credentials()
+    if not url or not token_cred:
+        return _local_acquire(lock_key, ttl_seconds)
+    token = uuid.uuid4().hex
     try:
         resp = requests.post(
             url,
-            headers={"Authorization": f"Bearer {token}"},
-            json=["SET", lock_key, str(time.time()), "NX", "EX", str(max(1, int(ttl_seconds)))],
+            headers={"Authorization": f"Bearer {token_cred}"},
+            json=["SET", lock_key, token, "NX", "EX", str(max(1, int(ttl_seconds)))],
             timeout=1.5,
         )
         if resp.status_code == 200:
-            return resp.json().get("result") == "OK"
-        return not fail_closed_on_error
+            return token if resp.json().get("result") == "OK" else None
+        return None if fail_closed_on_error else f"fail-open:{token}"
     except Exception:
-        return not fail_closed_on_error
+        return None if fail_closed_on_error else f"fail-open:{token}"
+
+
+def release_redis_lock_token(lock_key: str, token: str | None) -> bool:
+    """Release a lock only if ``token`` is its current owner. Returns success."""
+    if not token or str(token).startswith("fail-open:"):
+        return False
+    url, token_cred = _redis_credentials()
+    if not url or not token_cred:
+        return _local_release(lock_key, str(token))
+    headers = {"Authorization": f"Bearer {token_cred}"}
+    script = (
+        "if redis.call('GET', KEYS[1]) == ARGV[1] then "
+        "return redis.call('DEL', KEYS[1]) else return 0 end"
+    )
+    try:
+        resp = requests.post(
+            url, headers=headers,
+            json=["EVAL", script, "1", lock_key, str(token)], timeout=1.5,
+        )
+        if resp.status_code == 200:
+            return resp.json().get("result") in (1, "1", True)
+    except Exception:
+        pass
+    # Fallback: GET-then-DEL (small race window, still owner-checked).
+    try:
+        resp = requests.post(url, headers=headers, json=["GET", lock_key], timeout=1.5)
+        if resp.status_code == 200 and resp.json().get("result") == str(token):
+            resp = requests.post(url, headers=headers, json=["DEL", lock_key], timeout=1.5)
+            return resp.status_code == 200
+    except Exception:
+        pass
+    return False
+
+
+def acquire_redis_lock(lock_key: str, ttl_seconds: int = 15, fail_closed_on_error: bool = False) -> bool:
+    """Legacy bool API. Prefer acquire_redis_lock_token for new code.
+
+    Under pytest with no Redis configured this stays permissive (historical
+    behaviour other suites rely on); the paper engines use the token API
+    directly, which is a real local lock even in tests.
+    """
+    url, token_cred = _redis_credentials()
+    if os.getenv("PYTEST_CURRENT_TEST") and (not url or not token_cred):
+        return True
+    token = acquire_redis_lock_token(lock_key, ttl_seconds, fail_closed_on_error)
+    if token is None:
+        return False
+    with _LOCAL_LOCKS_GUARD:
+        _LEGACY_LOCK_TOKENS[lock_key] = token
+    return True
 
 
 def release_redis_lock(lock_key: str) -> None:
-    """Release an atomic Redis lock."""
-    if os.getenv("PYTEST_CURRENT_TEST"):
-        return
-    url, token = _redis_credentials()
-    if not url or not token:
-        return
-    try:
-        requests.post(
-            url,
-            headers={"Authorization": f"Bearer {token}"},
-            json=["DEL", lock_key],
-            timeout=1.5,
-        )
-    except Exception:
-        pass
+    """Release a lock taken via acquire_redis_lock in this process.
+
+    Never bare-DELs: if this process holds no token for the key, the lock
+    belongs to someone else (or already expired) and is left alone.
+    """
+    with _LOCAL_LOCKS_GUARD:
+        token = _LEGACY_LOCK_TOKENS.pop(lock_key, None)
+    if token:
+        release_redis_lock_token(lock_key, token)
 
 
 def fetch_webhook_debug_logs(limit: int = 30) -> list[dict]:

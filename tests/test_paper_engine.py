@@ -90,11 +90,14 @@ class TestPaperTradeLifecycle:
         # Units = ($1000 * 10) / $50000 = 0.2 BTC
         assert pos["units"] == 0.2
 
-        # Close at +10% price gain (55000) -> 100% ROE gain ($1000 profit on $1000 margin)
-        ok_c, _, hist = close_paper_trade(pos["id"], 55000.0, reason="TP1_HIT")
+        # Close at +10% price gain: gross +$1000, minus taker fees on entry
+        # ($10,000 notional) and exit ($11,000) at 0.05% = $10.50.
+        ok_c, close_msg, hist = close_paper_trade(pos["id"], 55000.0, reason="TP1_HIT")
         assert ok_c is True
-        assert hist["pnl_usd"] == 1000.0
-        assert hist["pnl_pct"] == 100.0
+        assert hist["pnl_usd"] == pytest.approx(989.50, abs=0.02)
+        assert hist["pnl_pct"] == pytest.approx(98.95, abs=0.01)
+        assert hist["fees_usd"] == pytest.approx(10.50, abs=0.01)
+        assert "paper estimate after fees" in close_msg
     def test_open_buy_trade_success(self):
         set_trade_size(1000.0)
         ok, msg, pos = open_paper_trade("BTC_USD", "BUY", 60000.0, 58000.0, 63000.0)
@@ -133,12 +136,11 @@ class TestPaperTradeLifecycle:
         assert ok_close is True
         assert "Take Profit 1 Reached" in close_msg
         assert hist["exit_reason"] == "TP1_HIT"
-        # +10% gain on $1,000 = +$100
-        assert hist["pnl_usd"] == 100.0
-        assert hist["pnl_pct"] == 10.0
-        # Balance should be updated from 10000 -> 10100
+        # +10% gain on $1,000 = +$100 gross, minus $1.05 entry+exit fees
+        assert hist["pnl_usd"] == pytest.approx(98.95, abs=0.02)
+        assert hist["fees_usd"] > 0
         settings = get_paper_settings()
-        assert settings["virtual_balance"] == 10100.0
+        assert settings["virtual_balance"] == pytest.approx(10098.95, abs=0.02)
 
     def test_sl_immediate_close_loss_calculation(self):
         set_virtual_balance(10000.0)
@@ -151,12 +153,11 @@ class TestPaperTradeLifecycle:
         assert ok_close is True
         assert "Stop Loss Hit" in close_msg
         assert hist["exit_reason"] == "SL_HIT"
-        # -5% loss on $1,000 = -$50
-        assert hist["pnl_usd"] == -50.0
-        assert hist["pnl_pct"] == -5.0
-        # Balance should be updated from 10000 -> 9950
+        # -5% loss on $1,000 = -$50 gross, minus ~$0.98 fees
+        assert hist["pnl_usd"] == pytest.approx(-50.98, abs=0.02)
+        assert hist["pnl_usd"] < -50.0
         settings = get_paper_settings()
-        assert settings["virtual_balance"] == 9950.0
+        assert settings["virtual_balance"] == pytest.approx(9949.02, abs=0.02)
 
     def test_close_by_symbol_name(self):
         open_paper_trade("PEPE_USD", "BUY", 0.00001, 0.000009, 0.000012)
@@ -295,7 +296,7 @@ class TestReports:
         hist_report = get_trade_history_report()
         assert "Recent Paper Trade History" in hist_report
         assert "BTC" in hist_report
-        assert "+$100.00" in hist_report
+        assert "+$98.95" in hist_report
 
 
 class TestCloudPersistence:
@@ -740,7 +741,7 @@ class TestPendingLimitOrders:
         store = _load_paper_store()
         assert pos["id"] in store.get_user_state(user).positions
 
-    def test_summary_and_status_include_signal_confidence(self):
+    def test_summary_and_status_include_setup_score(self):
         from bot.telegram_commands import handle_callback_query
         from bot.paper_engine import _LATEST_PRICE_CACHE
         _LATEST_PRICE_CACHE.clear()
@@ -748,31 +749,31 @@ class TestPendingLimitOrders:
 
         live_df = pd.DataFrame([{"open": 150.0, "high": 152.0, "low": 149.0, "close": 151.0}])
         with patch("bot.paper_engine.fetch_live_candles", return_value=live_df):
-            # Ongoing position shows confidence in /status and /summary
+            # Ongoing position shows setup score (not a probability) in /status and /summary
             ok, enter_msg, pos = open_paper_trade(
                 "SOL_USD", "BUY", 150.0, 145.0, 155.0, user_id=user, confidence=86
             )
             assert ok is True
-            assert "86%</code>" in enter_msg
+            assert "Setup score:</b> <code>86/100</code>" in enter_msg
 
             status_text, _ = get_status_report(user_id=user)
-            assert "86%" in status_text
+            assert "86/100" in status_text
 
             sum_open = get_daily_summary_report(user_id=user)
             assert "Ongoing Trades Still On" in sum_open
-            assert "Conf: <code>86%</code>" in sum_open
+            assert "Setup score: <code>86/100</code>" in sum_open
 
-            # Closed trade preserves confidence in /summary and /history
+            # Closed trade preserves setup score in /summary and /history
             c_ok, close_msg, hist = close_paper_trade(pos["id"], 155.0, reason="TP1_HIT", user_id=user)
             assert c_ok is True
             assert hist["confidence"] == 86
-            assert "86%" in close_msg
+            assert "86/100" in close_msg
 
             sum_closed = get_daily_summary_report(user_id=user)
             assert "Closed Trades Today" in sum_closed
-            assert "Conf: <code>86%</code>" in sum_closed
+            assert "Setup score: <code>86/100</code>" in sum_closed
             hist_report = get_trade_history_report(user_id=user)
-            assert "86%" in hist_report
+            assert "86/100" in hist_report
             assert "→" in hist_report
             assert "$\\rightarrow$" not in hist_report
             assert "/f1" not in get_status_report(user_id=user)[0]
@@ -789,7 +790,7 @@ class TestPendingLimitOrders:
                 "message": {"chat": {"id": 888333}},
                 "data": "paper_enter:AVAX_USD:BUY:84",
             })
-        assert "84%</code>" in mock_send.call_args[0][0]
+        assert "84/100</code>" in mock_send.call_args[0][0]
 
     def test_late_entry_anti_chase_guard_and_force_bypass(self):
         from bot.autopilot import _SIGNAL_SNAPSHOTS, record_signal_snapshot
@@ -872,6 +873,9 @@ class TestPendingLimitOrders:
             "MOG_USD", "SELL", entry_p, sl_p, tp1_p, user_id=user
         )
         assert ok is True
+        # SL is ~3.57% away, so 25x is capped to 13x (stop loss <= ~50% margin)
+        assert pos["leverage"] == 13.0
+        assert "Leverage capped" in open_msg
         assert pos is not None
         assert pos["entry_price"] == entry_p
         assert pos["tp1"] == tp1_p
@@ -883,7 +887,7 @@ class TestPendingLimitOrders:
         assert ok_c is True
         assert closed is not None
         assert closed["exit_price"] == tp1_p
-        assert closed["pnl_usd"] > 10.0
+        assert closed["pnl_usd"] == pytest.approx(9.16, abs=0.05)  # capped leverage, net of fees
 
     def test_weekly_summary_report_and_telegram_commands(self):
         from bot.access_control import ADMIN_CHAT_ID
@@ -1033,3 +1037,136 @@ class TestPendingLimitOrders:
 
 
 
+
+
+class TestHonestPaperRules:
+    def test_geometry_rejected_both_directions(self):
+        ok, msg, pos = open_paper_trade("BTC_USD", "BUY", 100.0, 105.0, 120.0, user_id="geo1")
+        assert ok is False and pos is None and "Invalid trade levels" in msg
+        ok, msg, _ = open_paper_trade("BTC_USD", "BUY", 100.0, 95.0, 99.0, user_id="geo1")
+        assert ok is False
+        ok, msg, _ = open_paper_trade("ETH_USD", "SELL", 100.0, 95.0, 90.0, user_id="geo1")
+        assert ok is False and "Invalid trade levels" in msg
+        ok, _, _ = open_paper_trade("ETH_USD", "SELL", 100.0, 105.0, 90.0, user_id="geo1")
+        assert ok is True
+
+    def test_market_fills_at_current_price_and_rejects_past_tp(self):
+        ok, _, pos = open_paper_trade(
+            "SOL_USD", "BUY", 100.0, 95.0, 110.0, user_id="fill1", current_price=102.0
+        )
+        assert ok is True
+        assert pos["entry_price"] == 102.0  # live price, not stale signal price
+        ok2, msg2, _ = open_paper_trade(
+            "ETH_USD", "BUY", 100.0, 95.0, 110.0, user_id="fill1", current_price=111.0
+        )
+        assert ok2 is False and "Invalid trade levels" in msg2
+
+    def test_leverage_cap_and_liquidation_before_tp(self):
+        set_trade_size(1000.0, user_id="liq1")
+        ok, msg, pos = open_paper_trade(
+            "BTC_USD", "BUY", 100.0, 90.0, 120.0, leverage=125.0, user_id="liq1"
+        )
+        assert ok is True
+        assert pos["leverage"] == 5.0  # floor(0.5 / 10% SL distance)
+        assert pos["liquidation_price"] == pytest.approx(80.5)
+        assert "Leverage capped" in msg
+        # Candle wicks through liquidation AND TP: liquidation wins, margin gone.
+        df = pd.DataFrame([{"open": 100.0, "high": 125.0, "low": 79.0, "close": 110.0}])
+        with patch("bot.paper_engine.fetch_live_candles", return_value=df):
+            alerts = check_open_trades(user_id="liq1")
+        assert any("Liquidated" in a for a in alerts)
+        hist = _load_paper_store().get_user_state("liq1").history[-1]
+        assert hist.exit_reason == "LIQUIDATION"
+        assert hist.pnl_usd == -1000.0
+
+    def test_gap_through_sl_exits_at_open_not_exact_sl(self):
+        open_paper_trade("SOL_USD", "BUY", 100.0, 95.0, 110.0, user_id="gap1")
+        df = pd.DataFrame([{"open": 90.0, "high": 96.0, "low": 89.0, "close": 92.0}])
+        with patch("bot.paper_engine.fetch_live_candles", return_value=df):
+            check_open_trades(user_id="gap1")
+        hist = _load_paper_store().get_user_state("gap1").history[-1]
+        assert hist.exit_reason == "SL_HIT"
+        assert hist.exit_price == 90.0  # gapped open, worse than the 95 SL
+        assert hist.pnl_usd < -100.0  # -10% on $1000, plus fees
+
+    def test_funding_charged_for_time_held(self):
+        import time as _time
+        ok, _, pos = open_paper_trade("BTC_USD", "BUY", 100.0, 95.0, 110.0, user_id="fund1")
+        store = _load_paper_store()
+        store.get_user_state("fund1").positions[pos["id"]].entry_ts = _time.time() - 16 * 3600
+        _save_paper_store(store)
+        ok_c, _, hist = close_paper_trade(pos["id"], 100.0, user_id="fund1")
+        assert ok_c is True
+        # fees $0.50+$0.50, funding 2 x 0.01% x $1000 = $0.20
+        assert hist["funding_usd"] == pytest.approx(0.20, abs=0.01)
+        assert hist["pnl_usd"] == pytest.approx(-1.20, abs=0.02)
+
+    def test_pending_limit_expiry_frees_margin(self):
+        import time as _time
+        ok, _, pos = open_paper_trade(
+            "BTC_USD", "BUY", 90.0, 85.0, 100.0, user_id="exp1",
+            order_type="LIMIT", current_price=95.0,
+        )
+        assert ok is True and pos["status"] == "PENDING_LIMIT"
+        store = _load_paper_store()
+        p = store.get_user_state("exp1").positions[pos["id"]]
+        p.created_ts = _time.time() - 25 * 3600
+        p.entry_ts = p.created_ts
+        _save_paper_store(store)
+        df = pd.DataFrame([{"open": 95.0, "high": 96.0, "low": 94.0, "close": 95.0}])
+        with patch("bot.paper_engine.fetch_live_candles", return_value=df):
+            alerts = check_open_trades(user_id="exp1")
+        assert any("EXPIRED" in a for a in alerts)
+        assert pos["id"] not in _load_paper_store().get_user_state("exp1").positions
+
+    def test_pending_fill_needs_trade_through_and_tp_waits_a_candle(self):
+        ok, _, pos = open_paper_trade(
+            "SOL_USD", "BUY", 145.0, 135.0, 155.0, user_id="thru1",
+            order_type="LIMIT", current_price=150.0,
+        )
+        assert ok is True
+        # Touching the limit exactly is not a fill.
+        touch = pd.DataFrame([{"open": 150.0, "high": 151.0, "low": 145.0, "close": 146.0}])
+        with patch("bot.paper_engine.fetch_live_candles", return_value=touch):
+            alerts = check_open_trades(user_id="thru1")
+        assert not any("FILLED" in a for a in alerts)
+        assert _load_paper_store().get_user_state("thru1").positions[pos["id"]].status == "PENDING_LIMIT"
+        # Trade-through + TP in the same candle: fills, but TP not credited yet.
+        both = pd.DataFrame([{"open": 150.0, "high": 160.0, "low": 144.9, "close": 150.0}])
+        with patch("bot.paper_engine.fetch_live_candles", return_value=both):
+            alerts = check_open_trades(user_id="thru1")
+        assert any("FILLED" in a for a in alerts)
+        assert pos["id"] in _load_paper_store().get_user_state("thru1").positions
+        # Next candle at TP closes it.
+        tp = pd.DataFrame([{"open": 152.0, "high": 156.0, "low": 151.0, "close": 155.0}])
+        with patch("bot.paper_engine.fetch_live_candles", return_value=tp):
+            check_open_trades(user_id="thru1")
+        hist = _load_paper_store().get_user_state("thru1").history[-1]
+        assert hist.exit_reason == "TP1_HIT"
+
+    def test_pending_same_candle_sl_after_fill_is_honoured(self):
+        ok, _, pos = open_paper_trade(
+            "SOL_USD", "BUY", 145.0, 135.0, 155.0, user_id="thru2",
+            order_type="LIMIT", current_price=150.0,
+        )
+        crash = pd.DataFrame([{"open": 150.0, "high": 151.0, "low": 130.0, "close": 132.0}])
+        with patch("bot.paper_engine.fetch_live_candles", return_value=crash):
+            check_open_trades(user_id="thru2")
+        hist = _load_paper_store().get_user_state("thru2").history[-1]
+        assert hist.exit_reason == "SL_HIT"
+        assert hist.exit_price == 135.0
+
+    def test_max_positions_and_save_failure_rollback(self):
+        set_trade_size(10.0, user_id="max1")
+        syms = ["BTC_USD", "ETH_USD", "SOL_USD", "XRP_USD", "DOGE_USD",
+                "ADA_USD", "AVAX_USD", "LINK_USD", "DOT_USD", "LTC_USD"]
+        for sym in syms:
+            ok, _, _ = open_paper_trade(sym, "BUY", 100.0, 95.0, 110.0, user_id="max1")
+            assert ok is True, sym
+        ok, msg, _ = open_paper_trade("NEAR_USD", "BUY", 100.0, 95.0, 110.0, user_id="max1")
+        assert ok is False and "Position limit" in msg
+
+        with patch("bot.paper_engine._save_paper_store", return_value=False):
+            ok, msg, pos = open_paper_trade("BTC_USD", "BUY", 100.0, 95.0, 110.0, user_id="savefail1")
+        assert ok is False and pos is None
+        assert len(_load_paper_store().get_user_state("savefail1").positions) == 0

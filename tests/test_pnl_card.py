@@ -84,22 +84,29 @@ def test_kalshi_tp1_and_manual_close_attach_flex_button_and_render_poly_card():
     redeem_key(uid, {"username": "kalshi_pro"}, p_key)
     reset_poly_wallet(100.0, user_id=uid)
 
-    long_ticker = "KXNBAGAME-26DEC21NYKCLE-NEWYORKKNICKSLONGTICKERTEST12345"
+    # Game date must be in the future: strict maturity checks reject past games.
+    from datetime import datetime, timedelta, timezone
+    _now = datetime.now(timezone.utc)
+    game_day = (_now + timedelta(days=1)).strftime("%y%b%d").upper()
+    long_ticker = f"KXNBAGAME-{game_day}NYKCLE-NEWYORKKNICKSLONGTICKERTEST12345"
     sig = evaluate_kalshi_market({
         "ticker": long_ticker,
-        "event_ticker": "KXNBAGAME-26DEC21NYKCLE",
+        "event_ticker": f"KXNBAGAME-{game_day}NYKCLE",
         "_event_title": "New York vs Cleveland",
         "_event_category": "Sports",
         "title": "New York wins",
         "yes_sub_title": "New York",
         "status": "active",
+        "expected_expiration_time": (_now + timedelta(days=1)).isoformat(),
+        "close_time": (_now + timedelta(days=2)).isoformat(),
         "yes_bid_dollars": "0.4100",
         "yes_ask_dollars": "0.4200",
         "volume_24h_fp": "120000.00",
         "open_interest_fp": "65000.00",
-        "oneHourPriceChange": -0.01,
-        "oneDayPriceChange": -0.03,
-        "oneWeekPriceChange": -0.05,
+        # True-fade sports logic: BUY NO into rising YES hype.
+        "oneHourPriceChange": 0.01,
+        "oneDayPriceChange": 0.03,
+        "oneWeekPriceChange": 0.05,
     }, check_crypto_live=False)
     assert sig is not None
     ok, _, _ = open_poly_trade(sig, user_id=uid)
@@ -228,3 +235,17 @@ def test_custom_picture_upload_usd_privacy_toggle_and_group_chat_safety():
         assert mock_preview_photo.call_count == 2
         assert get_pnl_card_config(uid).show_usd is True
         assert get_pnl_card_config(uid).show_stake is False
+
+
+def test_pnl_card_uses_signal_score_wording_not_confidence():
+    import pathlib
+    src = pathlib.Path("bot/pnl_card.py").read_text()
+    assert "CONFIDENCE" not in src
+    assert "SIGNAL SCORE {confidence}/100" in src
+    png = render_pnl_card_png(
+        market_type="poly", title="Example market", side_badge="BUY NO",
+        is_bull_side=False, pnl_pct=12.5, pnl_usd=1.25,
+        entry_label="52.0¢", exit_label="58.0¢", status_badge="CASHED OUT",
+        confidence=82,
+    )
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")

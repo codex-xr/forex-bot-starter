@@ -11,11 +11,8 @@ from bot.signal_engine import (
     check_rejection,
     compute_indicators,
     htf_bias,
-    _smc_sweep,
-    _mean_reversion,
     _fallback_scoring,
     _quality_gate,
-    _crypto_momentum_surge,
     _analyze_crypto_setup,
     analyze_setup,
 )
@@ -64,9 +61,25 @@ class TestATR:
 
 class TestADX:
     def test_adx_trending(self):
-        prices = _ohcv_close(list(range(1, 101)))
+        prices = _ohcv_close([100.0 + i * 0.5 for i in range(200)])
         vals = adx(prices).dropna()
         assert vals.iloc[-1] > 20
+        assert vals.between(0, 100).all()
+
+    def test_adx_flat_is_low(self):
+        prices = _ohcv_close([100.0] * 200)
+        vals = adx(prices).dropna()
+        assert vals.iloc[-1] < 10
+
+    def test_adx_trend_beats_chop(self):
+        trend = adx(_ohcv_close([100.0 + i * 0.5 for i in range(200)])).iloc[-1]
+        closes = [100.0 + (1.0 if i % 2 else -1.0) for i in range(200)]
+        chop_df = pd.DataFrame({
+            "open": closes, "close": closes,
+            "high": [c + 0.1 for c in closes], "low": [c - 0.1 for c in closes],
+        })
+        chop = adx(chop_df).iloc[-1]
+        assert trend > chop
 
 
 class TestMACD:
@@ -144,49 +157,21 @@ class TestSignalReport:
         msg = r.to_message()
         assert "EURUSD" in msg
         assert "WAIT" in msg
-        assert "50%" in msg
+        assert "Setup score" in msg and "50/100" in msg
 
     def test_buy_message(self):
         r = SignalReport("EURUSD", "BUY", 88, "Bullish", 1.0850, 1.0800, 1.0950, "ICT Sweep")
         msg = r.to_message()
         assert "EURUSD" in msg
         assert "BUY SETUP" in msg
-        assert "88%" in msg
+        assert "Setup score" in msg and "88/100" in msg
+        assert "gross, before fees" in msg
         assert "1.08500" in msg
         assert "1.08000" in msg
 
 
 # ============================== STRATEGIES ==============================
 
-
-class TestSMC_Sweep:
-    def test_returns_hold_without_sweep(self):
-        c = [1.0] * 50 + [1.01] * 50
-        data = compute_indicators(_ohcv_close(c))
-        sig = _smc_sweep(data)
-        assert sig.action == "HOLD"
-
-
-
-class TestMeanReversion:
-    def test_high_adx_returns_hold(self):
-        c = list(range(1, 101))
-        data = compute_indicators(_ohcv_close(c))
-        sig = _mean_reversion(data)
-        assert sig.action == "HOLD"
-
-
-class TestCryptoMomentumSurge:
-    def test_non_crypto_symbol_returns_hold(self):
-        data = compute_indicators(_ohcv_close(list(range(1, 101))))
-        sig = _crypto_momentum_surge(data, "EUR_USD")
-        assert sig.action == "HOLD"
-
-    def test_crypto_symbol_runs(self):
-        data = compute_indicators(_ohcv_close(list(range(1, 101))))
-        sig = _crypto_momentum_surge(data, "BTC_USD")
-        assert sig.action in ("BUY", "SELL", "HOLD")
-        assert sig.name == "Crypto Momentum Surge"
 
 
 # ============================== FALLBACK SCORING ==============================
@@ -260,20 +245,20 @@ class TestQualityGate:
 
 class TestAnalyzeSetup:
     def test_not_enough_candles(self):
-        prices = _ohcv_close([1.0] * 50)
-        report = analyze_setup("BTC_USD", prices)
-        assert report.action == "WAIT"
-        assert "Not enough candle data" in report.reason
+        for n in (50, 150, 219):
+            report = analyze_setup("BTC_USD", _ohcv_close([1.0] * n))
+            assert report.action == "WAIT"
+            assert "Not enough history" in report.reason
 
     def test_sufficient_candles_returns_report(self):
-        prices = _ohcv_close([1.0] * 100)
+        prices = _ohcv_close([100.0] * 300)
         report = analyze_setup("BTC_USD", prices)
         assert isinstance(report, SignalReport)
         assert report.action in ("BUY", "SELL", "WAIT")
         assert 0 <= report.confidence <= 95
 
     def test_display_symbol_used(self):
-        prices = _ohcv_close([1.0] * 100)
+        prices = _ohcv_close([100.0] * 300)
         assert analyze_setup("BTC_USD", prices).symbol == "BTCUSD"
         assert analyze_setup("SOL_USD", prices).symbol == "SOLUSD"
         assert analyze_setup("ETH_USD", prices).symbol == "ETHUSD"
@@ -282,7 +267,7 @@ class TestAnalyzeSetup:
         assert analyze_setup("WIF_USD", prices).symbol == "WIFUSD"
 
     def test_min_confidence_zero_allows_fallback(self):
-        n = 100
+        n = 300
         np.random.seed(0)
         close = 1.0 + np.random.randn(n).cumsum() * 0.01
         prices = _ohcv_close(close.tolist())
@@ -306,15 +291,6 @@ class TestAnalyzeSetup:
         assert _sl_tp_mult("TRUMP_USD") == (3.5, 5.0)
 
 
-class TestMeanReversionCryptoAware:
-    def test_crypto_allows_higher_adx(self):
-        """Crypto should allow mean reversion up to ADX 28, not just 22."""
-        from bot.signal_engine import _mean_reversion, CRYPTO_SYMBOLS
-        data = compute_indicators(_ohcv_close([1.0] * 100))
-        sig = _mean_reversion(data, "BTC_USD")
-        assert sig.action in ("BUY", "SELL", "HOLD")
-
-
 class TestSmartMoneyVeto:
     def test_buy_vetoed_when_whales_are_short(self):
         from bot.binance_engine import BinanceSmartMoneyMetrics
@@ -325,7 +301,7 @@ class TestSmartMoneyVeto:
         )
         is_vetoed, reason = metrics.is_vetoed("BUY")
         assert is_vetoed is True
-        assert "Top Trader Whales are heavily short" in reason
+        assert "Top trader accounts are heavily short" in reason
 
     def test_buy_vetoed_when_funding_overheated(self):
         from bot.binance_engine import BinanceSmartMoneyMetrics
@@ -346,7 +322,7 @@ class TestSmartMoneyVeto:
         )
         is_vetoed, reason = metrics.is_vetoed("SELL")
         assert is_vetoed is True
-        assert "Top Trader Whales are heavily long" in reason
+        assert "Top trader accounts are heavily long" in reason
 
     def test_sell_vetoed_when_funding_negative_squeeze(self):
         from bot.binance_engine import BinanceSmartMoneyMetrics
@@ -469,24 +445,6 @@ class TestLimitOrderSignals:
 
 
 class TestSignalQualityUpgrades:
-    def test_rvol_carries_over_from_closed_candle(self):
-        prices = _ohcv_close([100.0] * 30)
-        prices["volume"] = [1000.0] * 28 + [2500.0, 100.0]  # prev candle 2.5x RVol, current unclosed candle 0.1x
-        data = compute_indicators(prices)
-        assert data["rvol"].iloc[-1] >= 2.0
-
-    def test_anti_chasing_overextended_climax_blocked(self):
-        # Normal steady uptrend followed by an extreme 10x ATR climax candle
-        closes = [100.0 + i * 0.2 for i in range(99)] + [145.0]
-        prices = _ohcv_close(closes)
-        prices.loc[99, "open"] = 120.0
-        prices.loc[99, "high"] = 146.0
-        prices.loc[99, "low"] = 119.5
-        prices["volume"] = [1000.0] * 99 + [5000.0]
-        data = compute_indicators(prices)
-        sig = _crypto_momentum_surge(data, "BTC_USD")
-        assert sig.action == "HOLD"
-
     def test_fallback_scoring_blocks_opposite_color_candle(self):
         # Uptrending series where the final candle dumps hard red below open
         closes = [100.0 + i * 0.5 for i in range(99)] + [148.0]
@@ -552,19 +510,6 @@ class TestRSIExhaustionGuard:
             assert report.action == "BUY"
             assert report.order_type == "LIMIT"
             assert report.market_price == 100.0
-
-    def test_vwap_orderflow_and_volatility_squeeze_strategies_run(self):
-        from bot.signal_engine import _vwap_orderflow_surge, _volatility_squeeze_breakout
-        prices = _ohcv_close([100.0 + i * 0.15 for i in range(100)])
-        prices["volume"] = [1000.0] * 97 + [2200.0, 2500.0, 2800.0]
-        prices["taker_buy_base_vol"] = [600.0] * 97 + [1500.0, 1750.0, 1950.0]
-        data = compute_indicators(prices)
-        assert "vwap20" in data.columns
-        assert "taker_buy_ratio" in data.columns
-        s_vwap = _vwap_orderflow_surge(data, "BTC_USD", "bullish")
-        s_sqz = _volatility_squeeze_breakout(data, "BTC_USD", "bullish")
-        assert s_vwap.action in ("BUY", "SELL", "HOLD")
-        assert s_sqz.action in ("BUY", "SELL", "HOLD")
 
     def test_fallback_capped_below_autopilot_threshold(self):
         # Even a clean steady uptrend without a primary pattern stays below 75% AutoPilot bar
@@ -633,3 +578,219 @@ class TestCrypto4HEngine:
 
 
 
+
+
+# ============================== AUDIT FIXES 2026-12 ==============================
+
+
+def _fresh_4h_df(n=300, close=100.0, volume=10000.0, end=None):
+    """n closed 4H bars ending with the most recent closed bar."""
+    now = pd.Timestamp.now(tz="UTC").floor("4h")
+    end = end if end is not None else now - pd.Timedelta(hours=4)
+    times = pd.date_range(end=end, periods=n, freq="4h", tz="UTC")
+    return pd.DataFrame({
+        "time": times, "open": [close] * n, "high": [close * 1.01] * n,
+        "low": [close * 0.99] * n, "close": [close] * n,
+        "volume": [volume] * n,
+    })
+
+
+class TestMarketDataHonesty:
+    def test_no_csv_fallback_when_venues_fail(self, tmp_path, monkeypatch):
+        import pytest
+        from bot.market_data import fetch_live_candles
+        # Even with a stale local CSV sitting in data/, live fetch must raise.
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "btc_usd.csv").write_text("time,open,high,low,close\n2020-01-01,1,1,1,1\n")
+        monkeypatch.chdir(tmp_path)
+        with patch("bot.binance_engine.fetch_binance_klines", side_effect=RuntimeError("down")), \
+             patch("bot.market_data.fetch_gate_candles", side_effect=RuntimeError("down")):
+            with pytest.raises(RuntimeError):
+                fetch_live_candles("BTC_USD", interval="4h")
+
+    def test_unknown_interval_raises(self):
+        import pytest
+        from bot.market_data import fetch_live_candles
+        with pytest.raises(ValueError):
+            fetch_live_candles("BTC_USD", interval="7h")
+        with pytest.raises(ValueError):
+            fetch_live_candles("BTC_USD", interval="")
+
+    def test_source_tagged_and_live_price(self):
+        from bot.market_data import fetch_live_candles, fetch_live_price
+        df = _fresh_4h_df(20, close=123.0)
+        with patch("bot.binance_engine.fetch_binance_klines", return_value=df.copy()):
+            out = fetch_live_candles("BTC_USD", interval="4h")
+            assert out.attrs["source"] == "binance"
+            assert "fetched_at" in out.attrs
+            assert fetch_live_price("BTC_USD") == 123.0
+
+
+class TestFreshnessAndLivePrice:
+    def test_stale_bars_wait_when_require_fresh(self):
+        old_end = pd.Timestamp.now(tz="UTC").floor("4h") - pd.Timedelta(days=3)
+        report = analyze_setup("BTC_USD", _fresh_4h_df(end=old_end), require_fresh=True)
+        assert report.action == "WAIT"
+        assert "Stale data" in report.reason
+
+    def test_wrong_timeframe_wait_when_require_fresh(self):
+        df = _fresh_4h_df()
+        df["time"] = pd.date_range(end=df["time"].iloc[-1], periods=len(df), freq="15min", tz="UTC")
+        report = analyze_setup("BTC_USD", df, require_fresh=True)
+        assert report.action == "WAIT"
+        assert "Wrong timeframe" in report.reason
+
+    def test_missing_timestamps_wait_when_require_fresh(self):
+        df = _fresh_4h_df().drop(columns=["time"])
+        report = analyze_setup("BTC_USD", df, require_fresh=True)
+        assert report.action == "WAIT"
+        assert "no timestamps" in report.reason
+
+    def test_fresh_bars_pass_freshness_gate(self):
+        report = analyze_setup("BTC_USD", _fresh_4h_df(), require_fresh=True)
+        assert "Stale" not in report.reason and "Wrong timeframe" not in report.reason
+
+    def _buy_report(self):
+        return SignalReport("BTCUSD", "BUY", 86, "Bullish", 100.0, 96.0, 108.0,
+                            "test setup", tp1=108.0, tp2=112.0, tp3=116.0)
+
+    def test_live_price_moved_cancels_signal(self):
+        with patch("bot.signal_engine._quality_gate", return_value=self._buy_report()):
+            report = analyze_setup("BTC_USD", _fresh_4h_df(), live_price=103.0)
+        assert report.action == "WAIT"
+        assert "price moved/stale entry" in report.reason
+
+    def test_live_price_beyond_tp1_cancels_signal(self):
+        with patch("bot.signal_engine._quality_gate", return_value=self._buy_report()):
+            report = analyze_setup("BTC_USD", _fresh_4h_df(), live_price=109.0)
+        assert report.action == "WAIT"
+        assert "beyond TP1/SL" in report.reason
+
+    def test_live_price_near_entry_keeps_signal(self):
+        with patch("bot.signal_engine._quality_gate", return_value=self._buy_report()):
+            report = analyze_setup("BTC_USD", _fresh_4h_df(), live_price=100.2)
+        assert report.action == "BUY"
+        assert report.market_price == 100.2
+
+
+class TestUniverseAndLiquidity:
+    def test_unsupported_symbol_never_signals(self):
+        closes = [100.0 + i * 0.5 for i in range(300)]
+        df = _ohcv_close(closes)
+        df["volume"] = [100000.0] * 300
+        report = analyze_setup("EUR_USD", df, min_confidence=0)
+        assert report.action == "WAIT"
+        assert "Unsupported symbol" in report.reason
+
+    def test_illiquid_market_waits(self):
+        # $100 close x 10 units = $1k quote volume per bar, far below floor.
+        report = analyze_setup("BTC_USD", _fresh_4h_df(volume=10.0))
+        assert report.action == "WAIT"
+        assert "Illiquid" in report.reason
+
+    def test_missing_volume_blocks_only_fresh_mode(self):
+        df = _fresh_4h_df().drop(columns=["volume"])
+        fresh = analyze_setup("BTC_USD", df, require_fresh=True)
+        assert fresh.action == "WAIT" and "no volume data" in fresh.reason
+        relaxed = analyze_setup("BTC_USD", df, require_fresh=False)
+        assert "no volume data" not in relaxed.reason
+
+    def test_missing_volume_rvol_is_nan_not_fabricated(self):
+        data = compute_indicators(_ohcv_close([100.0] * 50))
+        assert data["rvol"].isna().all()
+        df = _ohcv_close([100.0] * 50)
+        df["volume"] = [0.0] * 50
+        assert compute_indicators(df)["rvol"].isna().all()
+
+
+def _strategy_df(last_close, prior_lows=None, prior_closes=None, rsi_last=45.0,
+                 prior_rsi=44.0, ema20=100.0, atr_val=2.0, hi30=99.0, lo20=101.0,
+                 rvol=1.5):
+    n = 60
+    closes = [last_close] * n
+    df = pd.DataFrame({
+        "open": [c - 0.5 for c in closes], "close": closes,
+        "high": [c + 0.5 for c in closes], "low": [c - 0.5 for c in closes],
+        "ema20": [ema20] * n, "ema50": [ema20 + 2] * n, "ema200": [ema20 - 5] * n,
+        "rsi": [prior_rsi] * (n - 1) + [rsi_last],
+        "atr": [atr_val] * n, "hi30": [hi30] * n, "lo20": [lo20] * n,
+        "rvol": [rvol] * n,
+    })
+    if prior_lows is not None:
+        df.loc[df.index[-7:-1], "low"] = prior_lows
+    if prior_closes is not None:
+        df.loc[df.index[-7:-1], "close"] = prior_closes
+    return df
+
+
+class TestPullbackAndBreakoutRules:
+    def test_pullback_requires_actual_dip(self):
+        import bot.signal_engine as se
+        btc_ok = {"close": 90000.0, "ema50": 85000.0, "ema200": 80000.0}
+        # Green reclaim above EMA20 but price never dipped to EMA20 and RSI
+        # never dipped: old code fired, new code must HOLD.
+        no_dip = _strategy_df(101.0, prior_lows=[105.0] * 6,
+                              prior_closes=[106.0] * 6, prior_rsi=49.0, rsi_last=48.0)
+        assert se._crypto_trend_pullback_4h(no_dip, "ETH_USD", btc_ok).action == "HOLD"
+        # Same reclaim after a genuine dip to EMA20 fires.
+        dipped = _strategy_df(101.0, prior_lows=[99.5] * 6,
+                              prior_closes=[100.2] * 6, prior_rsi=44.0, rsi_last=45.0)
+        sig = se._crypto_trend_pullback_4h(dipped, "ETH_USD", btc_ok)
+        assert sig.action == "BUY" and sig.confidence == 86
+
+    def test_pullback_extension_cap(self):
+        import bot.signal_engine as se
+        btc_ok = {"close": 90000.0, "ema50": 85000.0, "ema200": 80000.0}
+        # Dipped, but close is 5 above EMA20 with ATR 2 (>1 ATR): chasing.
+        extended = _strategy_df(105.0, prior_lows=[99.5] * 6,
+                                prior_closes=[100.2] * 6)
+        assert se._crypto_trend_pullback_4h(extended, "ETH_USD", btc_ok).action == "HOLD"
+
+    def test_breakout_extension_cap(self):
+        import bot.signal_engine as se
+        btc_ok = {"close": 90000.0, "ema50": 85000.0, "ema200": 80000.0}
+        near = _strategy_df(100.5, hi30=99.0, atr_val=2.0, rsi_last=60.0)
+        near.loc[near.index[-1], "ema50"] = 98.0
+        near["ema50"] = 98.0
+        assert se._crypto_bull_breakout_4h(near, "ETH_USD", btc_ok).action == "BUY"
+        far = _strategy_df(103.0, hi30=99.0, atr_val=2.0, rsi_last=60.0)
+        far["ema50"] = 98.0
+        assert se._crypto_bull_breakout_4h(far, "ETH_USD", btc_ok).action == "HOLD"
+
+    def test_breakout_missing_volume_no_confirmation(self):
+        import bot.signal_engine as se
+        btc_ok = {"close": 90000.0, "ema50": 85000.0, "ema200": 80000.0}
+        df = _strategy_df(100.5, hi30=99.0, atr_val=2.0, rsi_last=60.0, rvol=float("nan"))
+        df["ema50"] = 98.0
+        assert se._crypto_bull_breakout_4h(df, "ETH_USD", btc_ok).action == "HOLD"
+
+
+class TestLeverageGuidance:
+    def test_suggested_max_leverage_from_stop_distance(self):
+        import bot.signal_engine as se
+        data = compute_indicators(_ohcv_close([100.0] * 100))
+        # Meme max stop 4.5% -> 0.25/0.045 = 5.6x, never a blanket 10-15x.
+        rep = se._make_report("DOGE_USD", "BUY", 86, "Bullish", 100.0, 5.0, "t", data=data)
+        assert rep.suggested_max_leverage is not None
+        assert rep.suggested_max_leverage <= 5.6
+        assert "Suggested max leverage" in rep.to_message()
+        # Tight stop is capped at 20x.
+        rep2 = se._make_report("BTC_USD", "BUY", 86, "Bullish", 100.0, 0.1, "t", data=data)
+        assert rep2.suggested_max_leverage == 20.0
+
+
+class TestTrimFormingBar:
+    def test_trim_applies_to_small_frames_too(self):
+        import bot.signal_engine as se
+        now = pd.Timestamp.now(tz="UTC").floor("4h")
+        times = pd.date_range(end=now, periods=30, freq="4h", tz="UTC")
+        df = pd.DataFrame({
+            "time": times, "open": [100.0] * 30, "high": [101.0] * 30,
+            "low": [99.0] * 30, "close": [100.0] * 30, "volume": [100.0] * 30,
+        })
+        trimmed = se._trim_unclosed_4h_candle(df)
+        age = pd.Timestamp.now(tz="UTC") - now
+        if pd.Timedelta(0) <= age < pd.Timedelta(hours=4):
+            assert len(trimmed) == 29
+        else:
+            assert len(trimmed) == 30

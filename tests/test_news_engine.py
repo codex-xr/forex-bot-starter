@@ -113,3 +113,53 @@ class TestNewsEngine(unittest.TestCase):
             paused, reason = should_pause_for_news_whipsaw("BTC_USD")
             self.assertTrue(paused)
             self.assertIn("whipsaw guard", reason)
+
+
+class TestNewsHonesty(unittest.TestCase):
+    def test_denied_hack_is_not_bearish(self):
+        for title in (
+            "Exchange denies hack, funds are safe",
+            "No hack occurred at the exchange",
+            "Hack claims denied by exchange",
+            "Exchange not hacked, CEO confirms",
+        ):
+            score, label, impact, _ = analyze_headline_sentiment(title)
+            self.assertNotEqual(label, "Bearish", title)
+            self.assertGreaterEqual(score, 0, title)
+
+    def test_real_hack_still_bearish(self):
+        score, label, impact, _ = analyze_headline_sentiment("Major exchange hack, funds stolen")
+        self.assertEqual(label, "Bearish")
+        self.assertEqual(impact, "CRITICAL")
+
+    def test_overlapping_keywords_count_once(self):
+        # One fact, three overlapping phrases: must not stack to CRITICAL.
+        score, label, impact, _ = analyze_headline_sentiment(
+            "Trump proposes Strategic Bitcoin Reserve for US Treasury")
+        self.assertEqual(label, "Bullish")
+        self.assertNotEqual(impact, "CRITICAL")
+        score2, _, impact2, _ = analyze_headline_sentiment("SEC lawsuit filed")
+        self.assertNotEqual(impact2, "CRITICAL")
+
+    def test_symbol_substrings_do_not_match(self):
+        # "eth" in whether / "sol" in solution / "sec" in second
+        _, _, _, targets = analyze_headline_sentiment(
+            "Whether the solution works in a second attempt is unclear")
+        self.assertEqual(targets, [])
+
+    def test_approval_denied_is_bearish(self):
+        score, label, _, _ = analyze_headline_sentiment("ETF approval denied by SEC")
+        self.assertEqual(label, "Bearish")
+        self.assertLess(score, 0)
+
+    def test_future_dated_article_ignored_as_catalyst(self):
+        import time
+        from bot.news_engine import get_asset_catalyst
+        future = NewsArticle(
+            id="f1", title="Bitcoin ETF approved", url="u", source="Decrypt",
+            body="", published_at="12:00 UTC", sentiment_score=70,
+            sentiment_label="Bullish", impact_level="CRITICAL",
+            affected_symbols=["BTC_USD"], published_ts=time.time() + 86400,
+        )
+        with patch("bot.news_engine.fetch_latest_news", return_value=[future]):
+            self.assertIsNone(get_asset_catalyst("BTC_USD"))

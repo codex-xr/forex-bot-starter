@@ -1,17 +1,110 @@
 import calendar
+import contextlib
+import copy
 import datetime
+import functools
 import html
 import json
 import math
 import os
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 import requests
 
 from bot.market_data import fetch_live_candles
+from bot.risk import liquidation_price as _liq_price, max_leverage_for_sl
 from bot.symbols import DISPLAY_NAMES, normalize_symbol
-from bot.web_security import acquire_redis_lock, release_redis_lock
+from bot.web_security import acquire_redis_lock_token, release_redis_lock_token
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        v = float(os.getenv(name, "") or default)
+        return v if math.isfinite(v) and v >= 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+# Honest-cost model (estimates, labelled as such to users):
+# taker fee on entry AND exit notional; funding per 8h held, pro-rated.
+TAKER_FEE_PCT = _env_float("PAPER_TAKER_FEE_PCT", 0.0005)       # 0.05%
+FUNDING_PCT_PER_8H = _env_float("PAPER_FUNDING_PCT_PER_8H", 0.0001)  # 0.01%
+MAX_OPEN_POSITIONS = 10
+DAILY_LOSS_HALT_PCT = 0.10
+PENDING_LIMIT_EXPIRY_SECONDS = 24 * 3600
+MIN_LEVEL_DIST_PCT = 0.0001  # SL/TP must be at least 1bp from entry
+BREAKEVEN_EPS = 0.005
+
+
+def _is_win(pnl: float) -> bool:
+    return pnl >= BREAKEVEN_EPS
+
+
+def _is_loss(pnl: float) -> bool:
+    return pnl <= -BREAKEVEN_EPS
+
+
+def _score_tag(conf: int | None) -> str:
+    return f" | <b>Setup score:</b> <code>{conf}/100</code>" if conf is not None else ""
+
+
+# --- Store mutation mutex ----------------------------------------------------
+# The whole multi-user store is one blob; without serialising mutations two
+# concurrent webhook/cron writers overwrite each other (lost opens,
+# resurrected positions, other users' balances).  One owner-token lock around
+# every public mutation, re-entrant per thread (check -> close, status ->
+# check -> close, close_all -> close).
+_MUTATION_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def _store_mutation_lock(ttl_seconds: int = 60, wait_seconds: float = 10.0):
+    depth = getattr(_MUTATION_LOCAL, "depth", 0)
+    if depth > 0:
+        _MUTATION_LOCAL.depth = depth + 1
+        try:
+            yield True
+        finally:
+            _MUTATION_LOCAL.depth = depth
+        return
+    # Brief wait so a user tap during a cron check queues instead of failing;
+    # the watcher itself passes wait_seconds=0 and simply skips a busy cycle.
+    deadline = time.time() + max(0.0, wait_seconds)
+    token = None
+    while True:
+        token = acquire_redis_lock_token(
+            "paper_store_mutation", ttl_seconds=max(60, int(ttl_seconds)),
+            fail_closed_on_error=True,
+        )
+        if token is not None or time.time() >= deadline:
+            break
+        time.sleep(0.25)
+    if token is None:
+        yield False
+        return
+    _MUTATION_LOCAL.depth = 1
+    try:
+        yield True
+    finally:
+        _MUTATION_LOCAL.depth = 0
+        release_redis_lock_token("paper_store_mutation", token)
+
+
+def _locked(failure, ttl_seconds: int = 60, wait_seconds: float = 10.0):
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            with _store_mutation_lock(ttl_seconds, wait_seconds) as ok:
+                if not ok:
+                    return failure() if callable(failure) else failure
+                return fn(*args, **kwargs)
+        return wrapper
+    return deco
+
+
+_SAVE_FAILED_MSG = "❌ Could not save your paper account just now — nothing was changed. Please try again in a moment."
 
 
 def _safe_float(val: object, default: float = 0.0) -> float:
@@ -92,6 +185,8 @@ class PaperPosition:
     status: str = "OPEN"
     user_id: str = "default"
     confidence: int | None = None
+    liquidation_price: float = 0.0
+    created_ts: float = 0.0  # order placement time (pending-limit expiry)
 
 
 @dataclass
@@ -114,6 +209,8 @@ class PaperTradeHistory:
     leverage: float = 1.0
     user_id: str = "default"
     confidence: int | None = None
+    fees_usd: float = 0.0
+    funding_usd: float = 0.0
 
 
 @dataclass
@@ -234,6 +331,8 @@ class PaperStore:
                             status=str(pos_dict.get("status", "OPEN")),
                             user_id=str(pos_dict.get("user_id", norm_uid)),
                             confidence=int(conf_raw) if conf_raw is not None else None,
+                            liquidation_price=_safe_float(pos_dict.get("liquidation_price"), 0.0),
+                            created_ts=_safe_float(pos_dict.get("created_ts"), 0.0),
                         )
                     except (TypeError, ValueError):
                         continue
@@ -264,6 +363,8 @@ class PaperStore:
                                 leverage=_safe_float(h_dict.get("leverage"), 1.0),
                                 user_id=str(h_dict.get("user_id", norm_uid)),
                                 confidence=int(conf_raw) if conf_raw is not None else None,
+                                fees_usd=_safe_float(h_dict.get("fees_usd"), 0.0),
+                                funding_usd=_safe_float(h_dict.get("funding_usd"), 0.0),
                             )
                         )
                     except (TypeError, ValueError):
@@ -375,6 +476,11 @@ def _load_from_cloud() -> PaperStore | None:
                     data = json.loads(val)
                     _HAS_CLOUD_STATE = True
                     return PaperStore.from_dict(data)
+                if _HAS_CLOUD_STATE:
+                    # Cloud previously held data and now reads empty: treat as
+                    # a fault, never fall back to stale local/memory and then
+                    # overwrite the cloud with it.
+                    _CLOUD_LOAD_FAILED = True
                 return None
         except Exception as exc:
             if attempt == 1:
@@ -411,12 +517,29 @@ def _save_to_cloud(store: PaperStore) -> bool:
     return False
 
 
+def _cloud_configured() -> bool:
+    url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip()
+    token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+    if not url or not token:
+        return False
+    # In tests without a mocked HTTP layer the cloud is not really reachable;
+    # local/memory is authoritative there.
+    if os.getenv("PYTEST_CURRENT_TEST") and not hasattr(requests.post, "mock_calls"):
+        return False
+    return True
+
+
 def _load_paper_store() -> PaperStore:
     global _MEMORY_STORE
     # 1. Try Upstash Redis
     cloud_store = _load_from_cloud()
     if cloud_store is not None:
         _MEMORY_STORE = cloud_store
+        return _MEMORY_STORE
+    if _cloud_configured() and (_CLOUD_LOAD_FAILED or _HAS_CLOUD_STATE):
+        # Cloud is the source of truth and it is faulting/empty-after-data:
+        # keep serving the last known state, do NOT resurrect a stale local
+        # file (which a later save would push over the cloud).
         return _MEMORY_STORE
 
     # 2. Try Local File
@@ -433,25 +556,34 @@ def _load_paper_store() -> PaperStore:
     return _MEMORY_STORE
 
 
-def _save_paper_store(store: PaperStore) -> None:
+def _save_paper_store(store: PaperStore) -> bool:
+    """Persist the store. Returns False if the authoritative copy failed.
+
+    Callers must not report success on False.  When cloud is configured it is
+    authoritative (local /tmp is ephemeral on serverless); otherwise the
+    local file is.
+    """
     global _MEMORY_STORE
     _MEMORY_STORE = store
-
-    # 1. Save to cloud (skip overwrite if cloud was configured, failed initial load, and no state loaded yet)
-    if _CLOUD_LOAD_FAILED:
-        print("[PaperCloud] Skipping cloud save because initial cloud load failed (protecting cloud state).")
-    else:
-        _save_to_cloud(store)
-
-    # 2. Save locally
+    cloud_ok = True
+    if _cloud_configured():
+        if _CLOUD_LOAD_FAILED:
+            print("[PaperCloud] Skipping cloud save because initial cloud load failed (protecting cloud state).")
+            cloud_ok = False
+        else:
+            cloud_ok = _save_to_cloud(store)
+    local_ok = True
     try:
         path = _get_local_store_path()
         with open(path, "w", encoding="utf-8") as f:
             json.dump(store.to_dict(), f, indent=2)
     except Exception as exc:
         print(f"[PaperStore] Local save error: {exc}")
+        local_ok = False
+    return cloud_ok if _cloud_configured() else local_ok
 
 
+@_locked((False, _SAVE_FAILED_MSG))
 def set_virtual_balance(new_balance: float, user_id: str | int | None = None) -> tuple[bool, str]:
     if not math.isfinite(new_balance) or new_balance <= 0:
         return False, "❌ Virtual balance must be greater than $0."
@@ -459,10 +591,12 @@ def set_virtual_balance(new_balance: float, user_id: str | int | None = None) ->
     store = _load_paper_store()
     ustate = store.get_user_state(user_id)
     ustate.settings.virtual_balance = round(new_balance, 2)
-    _save_paper_store(store)
+    if not _save_paper_store(store):
+        return False, _SAVE_FAILED_MSG
     return True, f"✅ <b>Virtual Balance Updated:</b> <code>${ustate.settings.virtual_balance:,.2f}</code>"
 
 
+@_locked((False, _SAVE_FAILED_MSG))
 def set_trade_size(new_size: float, user_id: str | int | None = None) -> tuple[bool, str]:
     if not math.isfinite(new_size) or new_size <= 0:
         return False, "❌ Trade size must be greater than $0."
@@ -470,10 +604,12 @@ def set_trade_size(new_size: float, user_id: str | int | None = None) -> tuple[b
     store = _load_paper_store()
     ustate = store.get_user_state(user_id)
     ustate.settings.trade_size_usd = round(new_size, 2)
-    _save_paper_store(store)
+    if not _save_paper_store(store):
+        return False, _SAVE_FAILED_MSG
     return True, f"✅ <b>Default Trade Size Updated:</b> <code>${ustate.settings.trade_size_usd:,.2f}</code> per trade"
 
 
+@_locked((False, _SAVE_FAILED_MSG))
 def set_leverage(new_leverage: float, user_id: str | int | None = None) -> tuple[bool, str]:
     if not math.isfinite(new_leverage) or new_leverage < 1.0 or new_leverage > 125.0:
         return False, "❌ Leverage must be between 1x and 125x (e.g. <code>/setleverage 10x</code>)."
@@ -481,7 +617,8 @@ def set_leverage(new_leverage: float, user_id: str | int | None = None) -> tuple
     store = _load_paper_store()
     ustate = store.get_user_state(user_id)
     ustate.settings.leverage = round(new_leverage, 1)
-    _save_paper_store(store)
+    if not _save_paper_store(store):
+        return False, _SAVE_FAILED_MSG
     lev_str = f"{ustate.settings.leverage:g}x"
     buying_power = ustate.settings.trade_size_usd * ustate.settings.leverage
     return True, (
@@ -499,6 +636,7 @@ def get_paper_settings(user_id: str | int | None = None) -> dict:
     return asdict(ustate.settings)
 
 
+@_locked((False, _SAVE_FAILED_MSG))
 def reset_trade_history(user_id: str | int | None = None) -> tuple[bool, str]:
     """
     Clears all closed trade history and resets all-time/daily PnL statistics for the user.
@@ -508,7 +646,8 @@ def reset_trade_history(user_id: str | int | None = None) -> tuple[bool, str]:
     ustate = store.get_user_state(user_id)
     closed_count = len(ustate.history)
     ustate.history = []
-    _save_paper_store(store)
+    if not _save_paper_store(store):
+        return False, _SAVE_FAILED_MSG
     return True, (
         f"🧹 <b>Trade History &amp; PnL Reset!</b>\n\n"
         f"• Cleared <b>{closed_count}</b> closed trade record(s).\n"
@@ -518,6 +657,7 @@ def reset_trade_history(user_id: str | int | None = None) -> tuple[bool, str]:
     )
 
 
+@_locked((False, _SAVE_FAILED_MSG))
 def reset_paper_account(starting_balance: float = 10000.0, user_id: str | int | None = None) -> tuple[bool, str]:
     """
     Performs a complete factory reset of the paper trading account for the user:
@@ -540,7 +680,8 @@ def reset_paper_account(starting_balance: float = 10000.0, user_id: str | int | 
         trade_size_usd=1000.0,
         leverage=1.0,
     )
-    _save_paper_store(store)
+    if not _save_paper_store(store):
+        return False, _SAVE_FAILED_MSG
 
     return True, (
         f"🔄 <b>Paper Trading Account Fully Reset!</b>\n\n"
@@ -554,6 +695,7 @@ def reset_paper_account(starting_balance: float = 10000.0, user_id: str | int | 
     )
 
 
+@_locked((False, _SAVE_FAILED_MSG, None))
 def open_paper_trade(
     symbol: str,
     action: str,
@@ -568,8 +710,13 @@ def open_paper_trade(
     confidence: int | None = None,
 ) -> tuple[bool, str, dict | None]:
     """
-    Opens a simulated paper trade with exact TP1 and SL limits and leverage for the given user.
-    Supports both instant MARKET orders and PENDING_LIMIT orders waiting for pullback.
+    Opens a simulated paper trade for the given user.
+
+    Honest-fill rules: a MARKET order fills at ``current_price`` when the
+    caller provides a live price (never at a stale signal price); SL/TP
+    geometry is validated against the actual fill; leverage is capped so a
+    stop-loss hit loses at most ~50% of margin; fees/funding are charged at
+    close (see close_paper_trade).
     """
     symbol = normalize_symbol(symbol)
     store = _load_paper_store()
@@ -587,7 +734,7 @@ def open_paper_trade(
     if not all(math.isfinite(x) for x in (entry_price, sl, tp1)) or entry_price <= 0 or sl <= 0 or tp1 <= 0:
         return False, "❌ Invalid price levels (Entry, SL, and TP1 must be finite and &gt; 0).", None
 
-    # Check for existing open trade on the same symbol for THIS user
+    # One position per symbol per user (either direction).
     for pos in ustate.positions.values():
         if pos.symbol == symbol:
             status_desc = "Active position" if pos.status == "OPEN" else "Pending limit order"
@@ -598,18 +745,74 @@ def open_paper_trade(
                 None,
             )
 
-    rounded_entry = _round_price(entry_price)
+    if len(ustate.positions) >= MAX_OPEN_POSITIONS:
+        return False, (
+            f"❌ <b>Position limit reached:</b> you already have <code>{len(ustate.positions)}</code> "
+            f"open/pending paper positions (max {MAX_OPEN_POSITIONS}). Close one before opening another."
+        ), None
+
+    locked_margin = sum(float(p.size_usd) for p in ustate.positions.values())
+    today_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    realized_today = sum(h.pnl_usd for h in ustate.history if _get_crypto_trade_date(h) == today_str)
+    equity = ustate.settings.virtual_balance + locked_margin
+    if equity > 0 and realized_today <= -DAILY_LOSS_HALT_PCT * equity:
+        return False, (
+            f"🛑 <b>Daily loss limit hit:</b> today's realized paper PnL is "
+            f"<code>{_fmt_signed_usd(realized_today)}</code> (limit −{DAILY_LOSS_HALT_PCT * 100:.0f}% of equity). "
+            f"No new paper trades until tomorrow (UTC). Open positions can still be closed."
+        ), None
+
+    is_limit = str(order_type or "MARKET").upper() == "LIMIT"
+    live_px = float(current_price) if (current_price is not None and math.isfinite(current_price) and current_price > 0) else None
+
+    # Determine fill price + status.
+    is_pending = False
+    if is_limit:
+        fill_price = float(entry_price)
+        if live_px is not None and ((clean_action == "BUY" and live_px <= entry_price) or (clean_action == "SELL" and live_px >= entry_price)):
+            fill_price = live_px  # market already through the limit: fill at market
+            pos_status = "OPEN"
+        else:
+            pos_status = "PENDING_LIMIT"
+            is_pending = True
+    else:
+        # MARKET: fill at the live price when provided, not the stale signal.
+        fill_price = live_px if live_px is not None else float(entry_price)
+        pos_status = "OPEN"
+
+    rounded_entry = _round_price(fill_price)
     rounded_tp1 = _round_price(tp1)
     rounded_sl = _round_price(sl)
-
-    trade_size = float(size_usd if size_usd is not None else ustate.settings.trade_size_usd)
-    trade_lev = float(leverage if leverage is not None else ustate.settings.leverage)
-    if not math.isfinite(trade_size) or trade_size <= 0 or not math.isfinite(trade_lev) or trade_lev < 1.0 or trade_lev > 125.0:
-        return False, "❌ Invalid margin size or leverage.", None
     if rounded_entry <= 0:
         return False, "❌ Entry price rounded to zero.", None
 
-    locked_margin = sum(float(p.size_usd) for p in ustate.positions.values())
+    # Geometry validation against the actual fill/limit price.
+    min_dist = rounded_entry * MIN_LEVEL_DIST_PCT
+    if clean_action == "BUY":
+        geometry_ok = rounded_sl < rounded_entry < rounded_tp1
+    else:
+        geometry_ok = rounded_tp1 < rounded_entry < rounded_sl
+    if not geometry_ok:
+        return False, (
+            f"❌ <b>Invalid trade levels for a {clean_action}:</b> entry <code>{_fmt_price(rounded_entry)}</code>, "
+            f"SL <code>{_fmt_price(rounded_sl)}</code>, TP1 <code>{_fmt_price(rounded_tp1)}</code>. "
+            + ("A BUY needs SL below entry and TP1 above it — price may have already moved past a level."
+               if clean_action == "BUY" else
+               "A SELL needs TP1 below entry and SL above it — price may have already moved past a level.")
+        ), None
+    if abs(rounded_entry - rounded_sl) < min_dist or abs(rounded_tp1 - rounded_entry) < min_dist:
+        return False, "❌ SL/TP1 are too close to the entry price to be a real trade (inside fees/spread).", None
+
+    trade_size = float(size_usd if size_usd is not None else ustate.settings.trade_size_usd)
+    requested_lev = float(leverage if leverage is not None else ustate.settings.leverage)
+    if not math.isfinite(trade_size) or trade_size <= 0 or not math.isfinite(requested_lev) or requested_lev < 1.0 or requested_lev > 125.0:
+        return False, "❌ Invalid margin size or leverage.", None
+
+    # Leverage cap: a stop hit should lose at most ~50% of margin (pre-fees).
+    lev_cap = max_leverage_for_sl(rounded_entry, rounded_sl, max_margin_loss_pct=0.5)
+    trade_lev = min(requested_lev, float(lev_cap))
+    lev_capped = trade_lev < requested_lev
+
     free_bal = ustate.settings.virtual_balance - locked_margin
     if free_bal < trade_size - 1e-9:
         return (
@@ -622,24 +825,12 @@ def open_paper_trade(
     notional_size = trade_size * trade_lev
     units = notional_size / rounded_entry
     display_sym = DISPLAY_NAMES.get(symbol, symbol.replace("_", "/"))
+    liq_price = _round_price(_liq_price(rounded_entry, trade_lev, clean_action))
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     now_ts = now_utc.timestamp()
     time_str = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
     pos_id = f"pos_{uid}_{int(now_ts * 1000)}_{symbol.lower()}"
-
-    # Determine order status: if LIMIT and not yet filled, mark PENDING_LIMIT
-    is_pending = False
-    if order_type.upper() == "LIMIT":
-        if clean_action == "BUY" and current_price is not None and current_price <= entry_price:
-            pos_status = "OPEN"
-        elif clean_action == "SELL" and current_price is not None and current_price >= entry_price:
-            pos_status = "OPEN"
-        else:
-            pos_status = "PENDING_LIMIT"
-            is_pending = True
-    else:
-        pos_status = "OPEN"
 
     conf_val = int(confidence) if confidence is not None else None
     position = PaperPosition(
@@ -658,14 +849,27 @@ def open_paper_trade(
         status=pos_status,
         user_id=uid,
         confidence=conf_val,
+        liquidation_price=liq_price,
+        created_ts=now_ts,
     )
 
     ustate.positions[pos_id] = position
-    _save_paper_store(store)
+    if not _save_paper_store(store):
+        ustate.positions.pop(pos_id, None)
+        return False, _SAVE_FAILED_MSG, None
 
     dir_emoji = "🟢 LONG" if clean_action == "BUY" else "🔴 SHORT"
     lev_text = f"{trade_lev:g}x"
-    conf_line = f"• <b>Signal Confidence:</b> <code>{conf_val}%</code>\n" if conf_val is not None else ""
+    conf_line = f"• <b>Setup score:</b> <code>{conf_val}/100</code>\n" if conf_val is not None else ""
+    cap_line = (
+        f"• <b>Leverage capped:</b> <code>{requested_lev:g}x → {lev_text}</code> "
+        f"(so a stop-loss hit loses at most ~50% of margin)\n" if lev_capped else ""
+    )
+    liq_line = (
+        f"• <b>Liquidation price (est.):</b> <code>{_fmt_price(liq_price)}</code>\n"
+        if trade_lev > 1.0 and liq_price > 0 else ""
+    )
+    cost_note = "<i>Paper estimate after fees: taker fees + funding are deducted at close.</i>"
 
     if is_pending:
         msg = (
@@ -673,13 +877,15 @@ def open_paper_trade(
             f"• <b>Asset:</b> <code>{display_sym}</code> ({dir_emoji} LIMIT)\n"
             f"{conf_line}"
             f"• <b>Leverage:</b> <code>{lev_text}</code>\n"
-            f"• <b>Limit Entry:</b> <code>{_fmt_price(entry_price)}</code>\n"
-            f"• <b>Current Market:</b> <code>{_fmt_price(current_price or entry_price)}</code>\n"
+            f"{cap_line}"
+            f"• <b>Limit Entry:</b> <code>{_fmt_price(rounded_entry)}</code>\n"
+            f"• <b>Current Market:</b> <code>{_fmt_price(live_px or rounded_entry)}</code>\n"
             f"• <b>Position Margin:</b> <code>${trade_size:,.2f}</code> (Notional: <code>${notional_size:,.2f}</code>)\n"
-            f"• <b>Take Profit (TP1):</b> <code>{_fmt_price(tp1)}</code>\n"
-            f"• <b>Stop Loss (SL):</b> <code>{_fmt_price(sl)}</code>\n"
-            f"• <b>Status:</b> ⏳ Waiting for market pullback to trigger fill...\n\n"
-            f"<i>Order will auto-fill on retest, or auto-cancel if TP1 is hit first.</i>"
+            f"• <b>Take Profit (TP1):</b> <code>{_fmt_price(rounded_tp1)}</code>\n"
+            f"• <b>Stop Loss (SL):</b> <code>{_fmt_price(rounded_sl)}</code>\n"
+            f"{liq_line}"
+            f"• <b>Status:</b> ⏳ Waiting for price to trade through the limit...\n\n"
+            f"<i>Auto-fills on a trade-through, auto-cancels if TP1 is hit first, and expires after 24h.</i>\n{cost_note}"
         )
     else:
         msg = (
@@ -687,17 +893,20 @@ def open_paper_trade(
             f"• <b>Asset:</b> <code>{display_sym}</code> ({dir_emoji})\n"
             f"{conf_line}"
             f"• <b>Leverage:</b> <code>{lev_text}</code>\n"
-            f"• <b>Entry Price:</b> <code>{_fmt_price(entry_price)}</code>\n"
+            f"{cap_line}"
+            f"• <b>Entry Price:</b> <code>{_fmt_price(rounded_entry)}</code>\n"
             f"• <b>Position Margin:</b> <code>${trade_size:,.2f}</code> (Notional: <code>${notional_size:,.2f}</code>)\n"
-            f"• <b>Take Profit (TP1):</b> <code>{_fmt_price(tp1)}</code>\n"
-            f"• <b>Stop Loss (SL):</b> <code>{_fmt_price(sl)}</code>\n"
-            f"• <b>Rule:</b> Pure 1:1 TP1/SL execution (Zero Break-Even adjustment)\n\n"
+            f"• <b>Take Profit (TP1):</b> <code>{_fmt_price(rounded_tp1)}</code>\n"
+            f"• <b>Stop Loss (SL):</b> <code>{_fmt_price(rounded_sl)}</code>\n"
+            f"{liq_line}\n"
+            f"{cost_note}\n"
             f"<i>Track live status anytime with <code>/status</code></i>"
         )
 
     return True, msg, asdict(position)
 
 
+@_locked((False, _SAVE_FAILED_MSG, None))
 def close_paper_trade(
     pos_id: str,
     exit_price: float,
@@ -705,8 +914,11 @@ def close_paper_trade(
     user_id: str | int | None = None,
 ) -> tuple[bool, str, dict | None]:
     """
-    Closes an open paper position, calculates realized PnL with leverage, updates virtual balance,
-    and archives the trade into history for the owning user.
+    Closes an open paper position and archives it to the owner's history.
+
+    PnL is net of estimated taker fees (entry + exit notional) and funding
+    (per 8h held, pro-rated).  A liquidation loses the full margin (fees
+    included in the wipe-out, never more than the margin).
     """
     store = _load_paper_store()
 
@@ -714,44 +926,33 @@ def close_paper_trade(
     target_uid = None
     position = None
 
+    def _match(ustate):
+        p = ustate.positions.get(pos_id)
+        if p:
+            return p.id, p
+        norm_sym = normalize_symbol(pos_id)
+        for pid, cand in ustate.positions.items():
+            if (
+                cand.symbol.lower() == str(pos_id).lower()
+                or cand.symbol.lower() == norm_sym.lower()
+                or cand.display_symbol.lower().replace("/", "_") == str(pos_id).lower().replace("/", "_")
+            ):
+                return pid, cand
+        return None, None
+
     if user_id is not None:
         target_uid = store._norm_user_id(user_id)
         target_ustate = store.get_user_state(target_uid)
-        position = target_ustate.positions.get(pos_id)
-        if not position:
-            norm_sym = normalize_symbol(pos_id)
-            for pid, p in target_ustate.positions.items():
-                if (
-                    p.symbol.lower() == pos_id.lower()
-                    or p.symbol.lower() == norm_sym.lower()
-                    or p.display_symbol.lower().replace("/", "_") == pos_id.lower().replace("/", "_")
-                ):
-                    position = p
-                    pos_id = pid
-                    break
+        found_id, position = _match(target_ustate)
+        if position:
+            pos_id = found_id
     else:
-        # Search across all users
         for uid, ustate in store.users.items():
-            p = ustate.positions.get(pos_id)
-            if p:
-                position = p
-                pos_id = p.id
+            found_id, position = _match(ustate)
+            if position:
+                pos_id = found_id
                 target_ustate = ustate
                 target_uid = uid
-                break
-            norm_sym = normalize_symbol(pos_id)
-            for pid, p2 in ustate.positions.items():
-                if (
-                    p2.symbol.lower() == pos_id.lower()
-                    or p2.symbol.lower() == norm_sym.lower()
-                    or p2.display_symbol.lower().replace("/", "_") == pos_id.lower().replace("/", "_")
-                ):
-                    position = p2
-                    pos_id = pid
-                    target_ustate = ustate
-                    target_uid = uid
-                    break
-            if position:
                 break
 
     if not position or not target_ustate:
@@ -760,43 +961,47 @@ def close_paper_trade(
     if not math.isfinite(exit_price) or exit_price <= 0:
         return False, "❌ Invalid exit price.", None
 
-    lock_key = f"paper_close:{position.id}"
-    if not acquire_redis_lock(lock_key, ttl_seconds=25, fail_closed_on_error=True):
-        return False, "⏳ Position close is already being processed.", None
+    # Snapshot for rollback if persistence fails.
+    snapshot = copy.deepcopy(target_ustate)
 
     if getattr(position, "status", "OPEN") == "PENDING_LIMIT":
         del target_ustate.positions[pos_id]
-        _save_paper_store(store)
+        if not _save_paper_store(store):
+            store.users[target_uid] = snapshot
+            return False, _SAVE_FAILED_MSG, None
         return True, f"✅ Cancelled pending limit order for <b>{position.display_symbol}</b>.", None
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     exit_ts = now_utc.timestamp()
     exit_time_str = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
     date_str = now_utc.strftime("%Y-%m-%d")
-
     duration = max(1.0, exit_ts - position.entry_ts)
-
     rounded_exit = _round_price(exit_price)
 
-    # Calculate PnL with leverage using exact stored precision
     if position.action == "BUY":
-        pnl_usd = position.units * (rounded_exit - position.entry_price)
-    else:  # SELL
-        pnl_usd = position.units * (position.entry_price - rounded_exit)
+        gross_pnl = position.units * (rounded_exit - position.entry_price)
+    else:
+        gross_pnl = position.units * (position.entry_price - rounded_exit)
 
+    entry_notional = abs(position.units * position.entry_price)
+    exit_notional = abs(position.units * rounded_exit)
+    fees_usd = TAKER_FEE_PCT * (entry_notional + exit_notional)
+    funding_usd = FUNDING_PCT_PER_8H * entry_notional * (duration / (8 * 3600.0))
+    pnl_usd = gross_pnl - fees_usd - funding_usd
+
+    if reason == "LIQUIDATION" or (position.leverage > 1.0 and position.size_usd > 0 and pnl_usd < -position.size_usd):
+        # Margin is the max loss; fees/funding are inside the wipe-out.
+        pnl_usd = -float(position.size_usd)
     pnl_pct = (pnl_usd / position.size_usd) * 100.0 if position.size_usd > 0 else 0.0
-
     pnl_usd = round(pnl_usd, 2)
     pnl_pct = round(pnl_pct, 2)
+    fees_usd = round(fees_usd, 4)
+    funding_usd = round(funding_usd, 4)
 
-    if position.leverage > 1.0 and position.size_usd > 0 and pnl_usd < -position.size_usd:
-        pnl_usd = -round(position.size_usd, 2)
-        pnl_pct = -100.0
+    target_ustate.settings.virtual_balance = max(
+        0.0, round(target_ustate.settings.virtual_balance + pnl_usd, 2)
+    )
 
-    # Update balance for owning user (never drop below $0 on leveraged liquidation)
-    target_ustate.settings.virtual_balance = max(0.0, round(target_ustate.settings.virtual_balance + pnl_usd, 2))
-
-    # Archive to user history
     trade_hist = PaperTradeHistory(
         id=position.id,
         symbol=position.symbol,
@@ -816,24 +1021,28 @@ def close_paper_trade(
         leverage=position.leverage,
         user_id=target_uid or "default",
         confidence=getattr(position, "confidence", None),
+        fees_usd=fees_usd,
+        funding_usd=funding_usd,
     )
 
     del target_ustate.positions[pos_id]
     target_ustate.history.append(trade_hist)
-    _save_paper_store(store)
+    if not _save_paper_store(store):
+        store.users[target_uid] = snapshot
+        return False, _SAVE_FAILED_MSG, None
 
     pnl_emoji = "🟢" if pnl_usd >= 0 else "🔴"
     pnl_sign = "+" if pnl_usd >= 0 else ""
     lev_str = f" ({position.leverage:g}x)" if position.leverage > 1.0 else ""
-
     reason_labels = {
         "TP1_HIT": "🎯 Take Profit 1 Reached",
         "SL_HIT": "🛑 Stop Loss Hit",
+        "LIQUIDATION": "💥 Liquidated — margin wiped out",
         "MANUAL_CLOSE": "✋ Manually Closed",
     }
     reason_text = reason_labels.get(reason, reason)
     pos_conf = getattr(position, "confidence", None)
-    conf_line = f"• <b>Signal Confidence:</b> <code>{pos_conf}%</code>\n" if pos_conf is not None else ""
+    conf_line = f"• <b>Setup score:</b> <code>{pos_conf}/100</code>\n" if pos_conf is not None else ""
 
     msg = (
         f"{pnl_emoji} <b>Paper Trade Closed ({reason_text})</b>\n\n"
@@ -842,6 +1051,7 @@ def close_paper_trade(
         f"• <b>Entry Price:</b> <code>{_fmt_price(position.entry_price)}</code>\n"
         f"• <b>Exit Price:</b> <code>{_fmt_price(exit_price)}</code>\n"
         f"• <b>Realized ROE / PnL:</b> <b>{pnl_sign}${pnl_usd:,.2f}</b> ({pnl_sign}{pnl_pct:.2f}%)\n"
+        f"• <b>Fees + funding (est.):</b> <code>-${fees_usd + funding_usd:,.2f}</code> — paper estimate after fees\n"
         f"• <b>New Balance:</b> <code>${target_ustate.settings.virtual_balance:,.2f}</code>\n"
         f"• <b>Duration:</b> <code>{int(duration // 60)}m {int(duration % 60)}s</code>"
     )
@@ -872,221 +1082,223 @@ import pandas as pd
 _LATEST_PRICE_CACHE: dict[str, tuple[float, float]] = {}
 
 
+@_locked(lambda: [], ttl_seconds=120, wait_seconds=0)
 def check_open_trades(user_id: str | int | None = None) -> list[str]:
     """
-    Checks real-time market prices and all historical candles since trade entry against active open trades.
-    If a trade reached TP1 or SL at any point (even while the user was offline), immediately closes the trade,
-    updates the owner's account, and delivers an alert directly to the owning user.
+    Watcher: scan candles since entry for liquidation / SL / TP1, pending
+    limit fills (trade-through only), TP-before-fill cancels and 24h pending
+    expiry.  Order inside a candle is conservative: liquidation first, then
+    SL, then TP.  A candle that gaps open beyond the SL exits at the open
+    (worse), never at the exact SL.  TP is not credited on the fill candle.
     """
-    # Skip live network calls in automated test suite unless mocked
     if os.getenv("PYTEST_CURRENT_TEST") and not hasattr(fetch_live_candles, "mock_calls"):
         return []
 
-    cron_locked = False
-    if user_id is None:
-        if not acquire_redis_lock("paper_cron_check", ttl_seconds=12, fail_closed_on_error=True):
-            return []
-        cron_locked = True
+    store = _load_paper_store()
+    if user_id is not None:
+        positions_to_check = list(store.get_user_state(user_id).positions.values())
+    else:
+        positions_to_check = [p for u in store.users.values() for p in u.positions.values()]
+    if not positions_to_check:
+        return []
 
-    try:
-        store = _load_paper_store()
-        positions_to_check: list[PaperPosition] = []
+    alerts: list[str] = []
+    is_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
+    now_ts = time.time()
 
-        if user_id is not None:
-            uid = store._norm_user_id(user_id)
-            ustate = store.get_user_state(uid)
-            positions_to_check = list(ustate.positions.values())
+    def _notify(msg: str, pos: PaperPosition, keyboard: dict | None = None) -> None:
+        alerts.append(msg)
+        if is_pytest:
+            return
+        try:
+            from bot.telegram import send_telegram_message
+            target_chat = pos.user_id if (pos.user_id and pos.user_id != "default") else None
+            kwargs = {"chat_id": target_chat}
+            if keyboard:
+                kwargs["reply_markup"] = keyboard
+            send_telegram_message(msg, **kwargs)
+        except Exception as exc:
+            print(f"[PaperCheck] Error notifying {pos.user_id}: {exc}")
+
+    # Pending-limit expiry does not need market data.
+    live_positions: list[PaperPosition] = []
+    for pos in positions_to_check:
+        created = float(getattr(pos, "created_ts", 0.0) or pos.entry_ts or 0.0)
+        if pos.status == "PENDING_LIMIT" and created > 0 and (now_ts - created) > PENDING_LIMIT_EXPIRY_SECONDS:
+            fresh = _load_paper_store()
+            ustate = fresh.get_user_state(pos.user_id)
+            if pos.id in ustate.positions:
+                removed = ustate.positions.pop(pos.id)
+                if _save_paper_store(fresh):
+                    _notify(
+                        f"⌛ <b>PENDING LIMIT EXPIRED</b>\n\n"
+                        f"• <b>Asset:</b> <code>{removed.display_symbol}</code> ({removed.action} LIMIT)\n"
+                        f"• <b>Reason:</b> Limit at <code>{_fmt_price(removed.entry_price)}</code> was not filled within 24h.\n"
+                        f"• <b>Action:</b> Order removed and margin freed.",
+                        pos,
+                    )
+                else:
+                    ustate.positions[pos.id] = removed
+            continue
+        live_positions.append(pos)
+    if not live_positions:
+        return alerts
+
+    unique_symbols = list(dict.fromkeys(pos.symbol for pos in live_positions))
+    sym_dfs: dict[str, pd.DataFrame] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(unique_symbols))) as executor:
+        future_to_sym = {
+            executor.submit(fetch_live_candles, sym, outputsize=1000): sym
+            for sym in unique_symbols
+        }
+        for future in concurrent.futures.as_completed(future_to_sym):
+            sym = future_to_sym[future]
+            try:
+                res_df = future.result()
+                if res_df is not None and not res_df.empty:
+                    sym_dfs[sym] = res_df
+                    _LATEST_PRICE_CACHE[sym] = (time.time(), float(res_df.iloc[-1]["close"]))
+            except Exception as exc:
+                print(f"[PaperCheck] Error checking {sym}: {exc}")
+
+    for pos in live_positions:
+        df = sym_dfs.get(pos.symbol)
+        if df is None or df.empty:
+            continue
+
+        has_time_col = "time" in df.columns and pos.entry_ts > 0
+        entry_dt = None
+        if has_time_col:
+            try:
+                entry_dt = pd.to_datetime(pos.entry_ts, unit="s", utc=True)
+                entry_floor = entry_dt.floor("15min")
+                time_utc = pd.to_datetime(df["time"], utc=True, errors="coerce")
+                relevant_df = df[time_utc >= entry_floor]
+                if relevant_df.empty:
+                    relevant_df = df.iloc[-1:]
+            except Exception:
+                relevant_df = df.iloc[-1:]
+                has_time_col = False
         else:
-            for ustate in store.users.values():
-                positions_to_check.extend(list(ustate.positions.values()))
+            relevant_df = df.iloc[-1:]
 
-        if not positions_to_check:
-            return []
+        target_reason = None
+        target_exit = None
+        settled = False  # cancelled pending order
 
-        alerts: list[str] = []
+        for _, row in relevant_df.iterrows():
+            curr_close = float(row["close"])
+            open_price = float(row.get("open", curr_close))
+            high_price = float(row.get("high", curr_close))
+            low_price = float(row.get("low", curr_close))
 
-        # Fetch live candles concurrently by unique symbol to prevent duplicate network load
-        unique_symbols = list(dict.fromkeys(pos.symbol for pos in positions_to_check))
-        sym_dfs: dict[str, pd.DataFrame] = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(unique_symbols))) as executor:
-            future_to_sym = {
-                executor.submit(fetch_live_candles, sym, outputsize=1000): sym
-                for sym in unique_symbols
-            }
-            for future in concurrent.futures.as_completed(future_to_sym):
-                sym = future_to_sym[future]
-                try:
-                    res_df = future.result()
-                    if res_df is not None and not res_df.empty:
-                        sym_dfs[sym] = res_df
-                        _LATEST_PRICE_CACHE[sym] = (time.time(), float(res_df.iloc[-1]["close"]))
-                except Exception as exc:
-                    print(f"[PaperCheck] Error checking {sym}: {exc}")
-
-        now_ts = time.time()
-        is_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
-
-        for pos in positions_to_check:
-            df = sym_dfs.get(pos.symbol)
-            if df is None or df.empty:
-                continue
-
-            # Slice all candles from the moment the trade was entered up to now so offline TP/SL hits are never missed
-            has_time_col = "time" in df.columns and pos.entry_ts > 0
+            row_dt = None
             if has_time_col:
                 try:
-                    entry_dt = pd.to_datetime(pos.entry_ts, unit="s", utc=True)
-                    entry_floor = entry_dt.floor("15min")
-                    time_utc = pd.to_datetime(df["time"], utc=True, errors="coerce")
-                    relevant_df = df[time_utc >= entry_floor]
-                    if relevant_df.empty:
-                        relevant_df = df.iloc[-1:]
+                    row_dt = pd.to_datetime(row["time"], utc=True)
+                    if pd.notna(row_dt) and entry_dt is not None and row_dt < entry_dt:
+                        # Pre-entry wick protection on the opening candle.
+                        high_price = low_price = open_price = curr_close
                 except Exception:
-                    relevant_df = df.iloc[-1:]
-                    has_time_col = False
-            else:
-                relevant_df = df.iloc[-1:]
+                    row_dt = None
+            eff_high = max(high_price, curr_close)
+            eff_low = min(low_price, curr_close)
 
-            target_reason = None
-            target_exit = None
-            order_cancelled = False
-
-            for _, row in relevant_df.iterrows():
-                curr_close = float(row["close"])
-                high_price = float(row.get("high", curr_close))
-                low_price = float(row.get("low", curr_close))
-
-                # Protect trades from pre-entry wicks on the opening candle (where candle start time < trade entry time)
-                row_dt = None
-                if has_time_col:
-                    try:
-                        row_dt = pd.to_datetime(row["time"], utc=True)
-                        if pd.notna(row_dt) and row_dt < entry_dt:
-                            high_price = curr_close
-                            low_price = curr_close
-                    except Exception:
-                        row_dt = None
-
-                if getattr(pos, "status", "OPEN") == "PENDING_LIMIT":
-                    # 1. Check if price touched the limit entry (FILLED)
-                    is_filled = False
-                    if pos.action == "BUY" and (low_price <= pos.entry_price or curr_close <= pos.entry_price):
-                        is_filled = True
-                    elif pos.action == "SELL" and (high_price >= pos.entry_price or curr_close >= pos.entry_price):
-                        is_filled = True
-
-                    if is_filled:
-                        fill_ts = float(row_dt.timestamp()) if (row_dt is not None and pd.notna(row_dt) and row_dt.timestamp() > pos.entry_ts) else now_ts
-                        store = _load_paper_store()
-                        uid = store._norm_user_id(pos.user_id)
-                        ustate = store.get_user_state(uid)
-                        if pos.id in ustate.positions:
-                            ustate.positions[pos.id].status = "OPEN"
-                            ustate.positions[pos.id].entry_ts = fill_ts
-                        pos.status = "OPEN"
-                        pos.entry_ts = fill_ts
-                        _save_paper_store(store)
-                        dir_emoji = "🟢 LONG" if pos.action == "BUY" else "🔴 SHORT"
-                        fill_msg = (
-                            f"🔔 <b>LIMIT ORDER FILLED!</b>\n\n"
-                            f"• <b>Asset:</b> <code>{pos.display_symbol}</code> ({dir_emoji})\n"
-                            f"• <b>Filled Price:</b> <code>{_fmt_price(pos.entry_price)}</code>\n"
-                            f"• <b>Take Profit (TP1):</b> <code>{_fmt_price(pos.tp1)}</code>\n"
-                            f"• <b>Stop Loss (SL):</b> <code>{_fmt_price(pos.sl)}</code>\n"
-                            f"• <b>Status:</b> ⚡ Position is now LIVE and tracking!"
-                        )
-                        alerts.append(fill_msg)
-                        if not is_pytest:
-                            try:
-                                from bot.telegram import send_telegram_message
-                                target_chat = pos.user_id if (pos.user_id and pos.user_id != "default") else None
-                                send_telegram_message(fill_msg, chat_id=target_chat)
-                            except Exception as exc:
-                                print(f"[PaperCheck] Error notifying fill for {pos.user_id}: {exc}")
-                        continue
-
-                    # 2. Check if price touched TP1 before filling (CANCELLED / MISSED)
-                    is_cancelled = False
-                    if pos.action == "BUY" and (high_price >= pos.tp1 or curr_close >= pos.tp1):
-                        is_cancelled = True
-                    elif pos.action == "SELL" and (low_price <= pos.tp1 or curr_close <= pos.tp1):
-                        is_cancelled = True
-
-                    if is_cancelled:
-                        store = _load_paper_store()
-                        uid = store._norm_user_id(pos.user_id)
-                        ustate = store.get_user_state(uid)
-                        if pos.id not in ustate.positions:
-                            order_cancelled = True
-                            break
-                        ustate.positions.pop(pos.id, None)
-                        _save_paper_store(store)
-                        cancel_msg = (
-                            f"🚫 <b>PENDING LIMIT CANCELLED</b>\n\n"
-                            f"• <b>Asset:</b> <code>{pos.display_symbol}</code> ({pos.action} LIMIT)\n"
-                            f"• <b>Reason:</b> Price reached Take Profit (<code>{_fmt_price(pos.tp1)}</code>) before filling limit entry (<code>{_fmt_price(pos.entry_price)}</code>).\n"
-                            f"• <b>Action:</b> Stale order safely cleared to protect capital."
-                        )
-                        alerts.append(cancel_msg)
-                        if not is_pytest:
-                            try:
-                                from bot.telegram import send_telegram_message
-                                target_chat = pos.user_id if (pos.user_id and pos.user_id != "default") else None
-                                send_telegram_message(cancel_msg, chat_id=target_chat)
-                            except Exception as exc:
-                                print(f"[PaperCheck] Error notifying cancellation for {pos.user_id}: {exc}")
-                        order_cancelled = True
+            just_filled = False
+            if pos.status == "PENDING_LIMIT":
+                traded_through = (
+                    (pos.action == "BUY" and eff_low < pos.entry_price)
+                    or (pos.action == "SELL" and eff_high > pos.entry_price)
+                )
+                if traded_through:
+                    fill_ts = float(row_dt.timestamp()) if (row_dt is not None and pd.notna(row_dt) and row_dt.timestamp() > pos.entry_ts) else now_ts
+                    fresh = _load_paper_store()
+                    ustate = fresh.get_user_state(pos.user_id)
+                    if pos.id not in ustate.positions:
+                        settled = True
                         break
-
-                    # Still waiting for fill on this candle
+                    ustate.positions[pos.id].status = "OPEN"
+                    ustate.positions[pos.id].entry_ts = fill_ts
+                    if not _save_paper_store(fresh):
+                        break
+                    pos.status = "OPEN"
+                    pos.entry_ts = fill_ts
+                    just_filled = True
+                    dir_emoji = "🟢 LONG" if pos.action == "BUY" else "🔴 SHORT"
+                    _notify(
+                        f"🔔 <b>LIMIT ORDER FILLED!</b>\n\n"
+                        f"• <b>Asset:</b> <code>{pos.display_symbol}</code> ({dir_emoji})\n"
+                        f"• <b>Filled Price:</b> <code>{_fmt_price(pos.entry_price)}</code>\n"
+                        f"• <b>Take Profit (TP1):</b> <code>{_fmt_price(pos.tp1)}</code>\n"
+                        f"• <b>Stop Loss (SL):</b> <code>{_fmt_price(pos.sl)}</code>\n"
+                        f"• <b>Status:</b> ⚡ Position is now LIVE and tracking!",
+                        pos,
+                    )
+                    # Fall through: same-candle liquidation/SL is honoured,
+                    # same-candle TP is NOT credited (allow_tp=False below).
+                else:
+                    tp_touched = (
+                        (pos.action == "BUY" and eff_high >= pos.tp1)
+                        or (pos.action == "SELL" and eff_low <= pos.tp1)
+                    )
+                    if tp_touched:
+                        fresh = _load_paper_store()
+                        ustate = fresh.get_user_state(pos.user_id)
+                        if pos.id in ustate.positions:
+                            removed = ustate.positions.pop(pos.id)
+                            if _save_paper_store(fresh):
+                                _notify(
+                                    f"🚫 <b>PENDING LIMIT CANCELLED</b>\n\n"
+                                    f"• <b>Asset:</b> <code>{removed.display_symbol}</code> ({removed.action} LIMIT)\n"
+                                    f"• <b>Reason:</b> Price reached Take Profit (<code>{_fmt_price(removed.tp1)}</code>) before trading through the limit entry (<code>{_fmt_price(removed.entry_price)}</code>).\n"
+                                    f"• <b>Action:</b> Stale order safely cleared to protect capital.",
+                                    pos,
+                                )
+                            else:
+                                ustate.positions[pos.id] = removed
+                        settled = True
+                        break
                     continue
 
-                # Conservative SL-first check when both SL & TP1 fall in the same candle range
-                if pos.action == "BUY":
-                    if low_price <= pos.sl or curr_close <= pos.sl:
-                        target_reason = "SL_HIT"
-                        target_exit = pos.sl
-                        break
-                    elif high_price >= pos.tp1 or curr_close >= pos.tp1:
-                        target_reason = "TP1_HIT"
-                        target_exit = pos.tp1
-                        break
+            allow_tp = not just_filled
+            liq = float(getattr(pos, "liquidation_price", 0.0) or 0.0)
+            if pos.leverage > 1.0 and liq <= 0:
+                liq = _liq_price(pos.entry_price, pos.leverage, pos.action)
 
-                elif pos.action == "SELL":
-                    if high_price >= pos.sl or curr_close >= pos.sl:
-                        target_reason = "SL_HIT"
-                        target_exit = pos.sl
-                        break
-                    elif low_price <= pos.tp1 or curr_close <= pos.tp1:
-                        target_reason = "TP1_HIT"
-                        target_exit = pos.tp1
-                        break
+            if pos.action == "BUY":
+                if pos.leverage > 1.0 and liq > 0 and eff_low <= liq:
+                    target_reason, target_exit = "LIQUIDATION", min(open_price, liq) if open_price < liq else liq
+                    break
+                if eff_low <= pos.sl:
+                    target_reason = "SL_HIT"
+                    target_exit = open_price if open_price < pos.sl else pos.sl  # gap-through: exit at open
+                    break
+                if allow_tp and eff_high >= pos.tp1:
+                    target_reason, target_exit = "TP1_HIT", pos.tp1
+                    break
+            else:  # SELL
+                if pos.leverage > 1.0 and liq > 0 and eff_high >= liq:
+                    target_reason, target_exit = "LIQUIDATION", max(open_price, liq) if open_price > liq else liq
+                    break
+                if eff_high >= pos.sl:
+                    target_reason = "SL_HIT"
+                    target_exit = open_price if open_price > pos.sl else pos.sl
+                    break
+                if allow_tp and eff_low <= pos.tp1:
+                    target_reason, target_exit = "TP1_HIT", pos.tp1
+                    break
 
-            if order_cancelled:
-                continue
+        if settled:
+            continue
+        if target_reason and target_exit:
+            ok, alert_msg, closed_data = close_paper_trade(
+                pos.id, target_exit, reason=target_reason, user_id=pos.user_id
+            )
+            if ok and alert_msg:
+                closed_id = (closed_data or {}).get("id", pos.id) if isinstance(closed_data, dict) else pos.id
+                _notify(alert_msg, pos, keyboard=build_crypto_flex_keyboard(closed_id))
 
-            if target_reason and target_exit:
-                ok, alert_msg, closed_data = close_paper_trade(pos.id, target_exit, reason=target_reason, user_id=pos.user_id)
-                if ok and alert_msg:
-                    alerts.append(alert_msg)
-                    # Dispatch alert to owning user with manual Flex PnL button (no auto-image spam)
-                    if not is_pytest:
-                        try:
-                            from bot.telegram import send_telegram_message
-                            target_chat = pos.user_id if (pos.user_id and pos.user_id != "default") else None
-                            closed_id = (closed_data or {}).get("id", pos.id) if isinstance(closed_data, dict) else pos.id
-                            send_telegram_message(
-                                alert_msg,
-                                chat_id=target_chat,
-                                reply_markup=build_crypto_flex_keyboard(closed_id),
-                            )
-                        except Exception as exc:
-                            print(f"[PaperCheck] Error notifying {pos.user_id}: {exc}")
-
-        return alerts
-    finally:
-        if cron_locked:
-            release_redis_lock("paper_cron_check")
+    return alerts
 
 
 def get_status_report(user_id: str | int | None = None) -> tuple[str, dict | None]:
@@ -1117,16 +1329,21 @@ def get_status_report(user_id: str | int | None = None) -> tuple[str, dict | Non
         if getattr(pos, "status", "OPEN") == "OPEN":
             hit_reason = None
             hit_exit = None
+            liq = float(getattr(pos, "liquidation_price", 0.0) or 0.0)
             if pos.action == "BUY":
-                if curr_price >= pos.tp1:
-                    hit_reason, hit_exit = "TP1_HIT", pos.tp1
+                if pos.leverage > 1.0 and liq > 0 and curr_price <= liq:
+                    hit_reason, hit_exit = "LIQUIDATION", curr_price
                 elif curr_price <= pos.sl:
-                    hit_reason, hit_exit = "SL_HIT", pos.sl
-            elif pos.action == "SELL":
-                if curr_price <= pos.tp1:
+                    hit_reason, hit_exit = "SL_HIT", curr_price  # gap: real price, not exact SL
+                elif curr_price >= pos.tp1:
                     hit_reason, hit_exit = "TP1_HIT", pos.tp1
+            elif pos.action == "SELL":
+                if pos.leverage > 1.0 and liq > 0 and curr_price >= liq:
+                    hit_reason, hit_exit = "LIQUIDATION", curr_price
                 elif curr_price >= pos.sl:
-                    hit_reason, hit_exit = "SL_HIT", pos.sl
+                    hit_reason, hit_exit = "SL_HIT", curr_price
+                elif curr_price <= pos.tp1:
+                    hit_reason, hit_exit = "TP1_HIT", pos.tp1
             if hit_reason and hit_exit:
                 ok, alert_msg, _ = close_paper_trade(pid, hit_exit, reason=hit_reason, user_id=pos.user_id)
                 if ok and alert_msg and not os.getenv("PYTEST_CURRENT_TEST"):
@@ -1171,7 +1388,7 @@ def get_status_report(user_id: str | int | None = None) -> tuple[str, dict | Non
 
             lev_tag = f" ({pos.leverage:g}x)" if pos.leverage > 1.0 else ""
             pos_conf = getattr(pos, "confidence", None)
-            conf_tag = f" | <b>Conf:</b> <code>{pos_conf}%</code>" if pos_conf is not None else ""
+            conf_tag = _score_tag(pos_conf)
             if getattr(pos, "status", "OPEN") == "PENDING_LIMIT":
                 side_str = f"⏳ PENDING {pos.action} LIMIT{lev_tag}"
                 lines.append(f"<b>{idx}. {pos.display_symbol}</b> ({side_str}){conf_tag}")
@@ -1188,6 +1405,8 @@ def get_status_report(user_id: str | int | None = None) -> tuple[str, dict | Non
                     pnl_usd = pos.units * (curr_price - pos.entry_price)
                 else:
                     pnl_usd = pos.units * (pos.entry_price - curr_price)
+                if pos.leverage > 1.0:
+                    pnl_usd = max(pnl_usd, -float(pos.size_usd))  # liquidation caps loss at margin
 
                 pnl_pct = (pnl_usd / pos.size_usd) * 100.0 if pos.size_usd > 0 else 0.0
                 side_str = f"🟢 LONG{lev_tag}" if pos.action == "BUY" else f"🔴 SHORT{lev_tag}"
@@ -1216,9 +1435,10 @@ def get_status_report(user_id: str | int | None = None) -> tuple[str, dict | Non
     history = ustate.history
     if history:
         total_closed = len(history)
-        wins = [h for h in history if h.pnl_usd > 0]
-        losses = [h for h in history if h.pnl_usd <= 0]
-        win_rate = (len(wins) / total_closed) * 100.0 if total_closed > 0 else 0.0
+        wins = [h for h in history if _is_win(h.pnl_usd)]
+        losses = [h for h in history if _is_loss(h.pnl_usd)]
+        decided = len(wins) + len(losses)
+        win_rate = (len(wins) / decided) * 100.0 if decided > 0 else 0.0
         total_pnl = sum(h.pnl_usd for h in history)
         tot_hist_sign = "+" if total_pnl >= 0 else ""
 
@@ -1357,8 +1577,8 @@ def _format_crypto_monthly_breakdown(
             lines.append(f"   • <code>W{w_idx} ({lbl})</code>: ⚪ <i>No closed trades</i> (Vol: <code>$0.00</code>)")
             continue
         w_pnl = sum(t.pnl_usd for t in w_trades)
-        w_wins = sum(1 for t in w_trades if t.pnl_usd > 0)
-        w_losses = len(w_trades) - w_wins
+        w_wins = sum(1 for t in w_trades if _is_win(t.pnl_usd))
+        w_losses = sum(1 for t in w_trades if _is_loss(t.pnl_usd))
         w_turnover = sum(_compute_crypto_trade_volumes(t)[2] for t in w_trades)
         w_icon = "🟢" if w_pnl >= 0 else "🔴"
         lines.append(
@@ -1375,8 +1595,8 @@ def _format_crypto_monthly_breakdown(
             d_label = d_obj.strftime("%b %d (%a)") + (" · Today" if d_key == today_str else "")
             d_trades = by_day[d_key]
             d_pnl = sum(t.pnl_usd for t in d_trades)
-            d_wins = sum(1 for t in d_trades if t.pnl_usd > 0)
-            d_losses = len(d_trades) - d_wins
+            d_wins = sum(1 for t in d_trades if _is_win(t.pnl_usd))
+            d_losses = sum(1 for t in d_trades if _is_loss(t.pnl_usd))
             d_turn = sum(_compute_crypto_trade_volumes(t)[2] for t in d_trades)
             d_icon = "🟢" if d_pnl >= 0 else "🔴"
             lines.append(
@@ -1409,8 +1629,8 @@ def _format_crypto_day_breakdown(
             lines.append(f"   • <code>{d_label}</code>: ⚪ <i>No closed trades</i>")
             continue
         d_pnl = sum(t.pnl_usd for t in d_trades)
-        d_wins = sum(1 for t in d_trades if t.pnl_usd > 0)
-        d_losses = len(d_trades) - d_wins
+        d_wins = sum(1 for t in d_trades if _is_win(t.pnl_usd))
+        d_losses = sum(1 for t in d_trades if _is_loss(t.pnl_usd))
         d_icon = "🟢" if d_pnl >= 0 else "🔴"
         lines.append(
             f"   • <code>{d_label}</code>: {d_icon} <b>{_fmt_signed_usd(d_pnl)}</b> "
@@ -1440,12 +1660,12 @@ def _format_crypto_closed_lines(
         t_taken = _fmt_time_taken(t.entry_time, time_ref_date)
         lev_tag = f" {t.leverage:g}x" if getattr(t, "leverage", 1.0) > 1.0 else ""
         t_conf = getattr(t, "confidence", None)
-        conf_tag = f" | 🎯 Conf: <code>{t_conf}%</code>" if t_conf is not None else ""
+        conf_tag = f" | 🎯 Setup score: <code>{t_conf}/100</code>" if t_conf is not None else ""
         t_sign = "+" if t.pnl_usd >= 0 else ""
-        if t.pnl_usd > 0:
+        if _is_win(t.pnl_usd):
             res_badge = f"✅ WIN ({t.exit_reason})"
             p_icon = "🟢"
-        elif t.pnl_usd < 0:
+        elif _is_loss(t.pnl_usd):
             res_badge = f"🛑 LOSS ({t.exit_reason})"
             p_icon = "🔴"
         else:
@@ -1470,7 +1690,7 @@ def _format_crypto_ongoing_lines(open_positions: list[PaperPosition], time_ref_d
         t_taken = _fmt_time_taken(pos.entry_time, time_ref_date)
         lev_tag = f" {pos.leverage:g}x" if getattr(pos, "leverage", 1.0) > 1.0 else ""
         pos_conf = getattr(pos, "confidence", None)
-        conf_tag = f" | 🎯 Conf: <code>{pos_conf}%</code>" if pos_conf is not None else ""
+        conf_tag = f" | 🎯 Setup score: <code>{pos_conf}/100</code>" if pos_conf is not None else ""
         curr_price = _resolve_live_price_for_pos(pos)
         if getattr(pos, "status", "OPEN") == "PENDING_LIMIT":
             lines.append(
@@ -1483,6 +1703,8 @@ def _format_crypto_ongoing_lines(open_positions: list[PaperPosition], time_ref_d
             fl_usd = pos.units * (curr_price - pos.entry_price)
         else:
             fl_usd = pos.units * (pos.entry_price - curr_price)
+        if getattr(pos, "leverage", 1.0) > 1.0:
+            fl_usd = max(fl_usd, -float(pos.size_usd))
         fl_pct = (fl_usd / pos.size_usd) * 100.0 if pos.size_usd > 0 else 0.0
         total_floating_usd += fl_usd
         fl_sign = "+" if fl_usd >= 0 else ""
@@ -1507,8 +1729,8 @@ def _format_crypto_pair_rankings(period_trades: list[PaperTradeHistory], period_
         pair_pnl[t.display_symbol] = pair_pnl.get(t.display_symbol, 0.0) + t.pnl_usd
 
     sorted_pairs = sorted(pair_pnl.items(), key=lambda x: x[1], reverse=True)
-    best_pairs = [p for p in sorted_pairs if p[1] > 0]
-    worst_pairs = sorted((p for p in sorted_pairs if p[1] < 0), key=lambda x: x[1])
+    best_pairs = [p for p in sorted_pairs if _is_win(p[1])]
+    worst_pairs = sorted((p for p in sorted_pairs if _is_loss(p[1])), key=lambda x: x[1])
 
     lines = ["🌟 <b>Top Performing Pairs:</b>"]
     if best_pairs:
@@ -1537,8 +1759,8 @@ def _format_crypto_side_split(trades: list[PaperTradeHistory]) -> str:
         if not side_trades:
             continue
         pnl = sum(t.pnl_usd for t in side_trades)
-        wins = sum(1 for t in side_trades if t.pnl_usd > 0)
-        losses = len(side_trades) - wins
+        wins = sum(1 for t in side_trades if _is_win(t.pnl_usd))
+        losses = sum(1 for t in side_trades if _is_loss(t.pnl_usd))
         icon = "🟢" if pnl >= 0 else "🔴"
         parts.append(f"<code>{label}</code> {icon} <b>{_fmt_signed_usd(pnl)}</b> (<code>{wins}W-{losses}L</code>)")
     return f"⚖️ <b>Long vs Short:</b> {' | '.join(parts)}" if parts else ""
@@ -1620,9 +1842,10 @@ def _build_period_summary_report(
         return "\n".join(lines)
 
     total_closed = len(period_trades)
-    wins = [t for t in period_trades if t.pnl_usd > 0]
-    losses = [t for t in period_trades if t.pnl_usd < 0]
-    win_rate = (len(wins) / total_closed) * 100.0 if total_closed > 0 else 0.0
+    wins = [t for t in period_trades if _is_win(t.pnl_usd)]
+    losses = [t for t in period_trades if _is_loss(t.pnl_usd)]
+    decided = len(wins) + len(losses)
+    win_rate = (len(wins) / decided) * 100.0 if decided > 0 else 0.0
 
     gross_profit_usd = sum(t.pnl_usd for t in wins)
     gross_loss_usd = abs(sum(t.pnl_usd for t in losses))
@@ -1634,14 +1857,12 @@ def _build_period_summary_report(
     closed_notional_usd = sum(v[1] for v in closed_vols)
     closed_turnover_usd = sum(v[2] for v in closed_vols)
 
-    active_filled = [p for p in open_positions if getattr(p, "status", "OPEN") != "PENDING_LIMIT"]
-    open_margin_usd = sum(max(0.0, float(p.size_usd)) for p in active_filled)
-    open_notional_usd = sum(
-        max(0.0, float(p.size_usd)) * max(1.0, float(getattr(p, "leverage", 1.0) or 1.0))
-        for p in active_filled
-    )
-    total_position_vol_usd = closed_notional_usd + open_notional_usd
-    total_tx_volume_usd = closed_turnover_usd + open_notional_usd
+    # Volume counts only trades closed in the period.  Open positions are not
+    # period volume (they were counted again every period before).
+    open_margin_usd = sum(max(0.0, float(p.size_usd)) for p in open_positions)
+    total_position_vol_usd = closed_notional_usd
+    total_tx_volume_usd = closed_turnover_usd
+    equity_usd = ustate.settings.virtual_balance + open_margin_usd
 
     lines.append(f"💰 <b>{pnl_label}</b> {pnl_icon} <b>{_fmt_signed_usd(period_pnl_usd)}</b>")
     if is_monthly or total_closed > 0:
@@ -1652,7 +1873,9 @@ def _build_period_summary_report(
     lines.append(f"💼 <b>Crypto Account Balance:</b> <code>${ustate.settings.virtual_balance:,.2f}</code>")
     lines.append(f"🎯 <b>Win Rate:</b> <code>{win_rate:.1f}%</code> (<b>{len(wins)}</b> Wins / <b>{len(losses)}</b> Losses)")
     if is_monthly:
-        roi_margin_pct = (period_pnl_usd / closed_margin_usd * 100.0) if closed_margin_usd > 0 else 0.0
+        # ROI on account equity (balance + locked margin), not on recycled
+        # closed margin, which inflated returns.
+        roi_margin_pct = (period_pnl_usd / equity_usd * 100.0) if equity_usd > 0 else 0.0
         roi_sign = "+" if roi_margin_pct >= 0 else ""
         lines.append("")
         lines.append("📦 <b>Crypto Monthly Volume Breakdown:</b>")
@@ -1664,13 +1887,13 @@ def _build_period_summary_report(
         )
         open_m_note = f" + <code>${open_margin_usd:,.2f}</code> active" if open_margin_usd > 0 else ""
         lines.append(
-            f"   • <b>Margin Deployed:</b> <code>${closed_margin_usd:,.2f}</code> settled{open_m_note} (<b>ROI: {roi_sign}{roi_margin_pct:.1f}%</b>)"
+            f"   • <b>Margin Deployed:</b> <code>${closed_margin_usd:,.2f}</code> settled{open_m_note} (<b>ROI on equity: {roi_sign}{roi_margin_pct:.1f}%</b>)"
         )
         if cal_month_label is None:
             mtd_prefix = today_utc_str[:7]
             mtd_trades = [h for h in ustate.history if _get_crypto_trade_date(h).startswith(mtd_prefix)]
             mtd_pnl = sum(t.pnl_usd for t in mtd_trades)
-            mtd_vol = sum(_compute_crypto_trade_volumes(t)[2] for t in mtd_trades) + open_notional_usd
+            mtd_vol = sum(_compute_crypto_trade_volumes(t)[2] for t in mtd_trades)
             mtd_lbl = datetime.datetime.now(datetime.timezone.utc).strftime("%b %Y")
             lines.append(
                 f"   • <b>{mtd_lbl} Calendar MTD:</b> PnL <b>{_fmt_signed_usd(mtd_pnl)}</b> | Vol <code>${mtd_vol:,.2f}</code> (<code>{len(mtd_trades)}</code> closed)"
@@ -1742,7 +1965,7 @@ def get_trade_history_report(limit: int = 10, user_id: str | int | None = None) 
         pnl_icon = "🟢" if h.pnl_usd >= 0 else "🔴"
         pnl_sign = "+" if h.pnl_usd >= 0 else ""
         h_conf = getattr(h, "confidence", None)
-        conf_str = f" | Conf: <code>{h_conf}%</code>" if h_conf is not None else ""
+        conf_str = f" | Setup score: <code>{h_conf}/100</code>" if h_conf is not None else ""
         lines.append(
             f"{pnl_icon} <b>{h.display_symbol}</b> ({h.action}) — {h.exit_reason}{conf_str}\n"
             f"   • Entry: <code>{_fmt_price(h.entry_price)}</code> → Exit: <code>{_fmt_price(h.exit_price)}</code>\n"
@@ -1754,6 +1977,7 @@ def get_trade_history_report(limit: int = 10, user_id: str | int | None = None) 
     return "\n".join(lines).strip()
 
 
+@_locked((0, _SAVE_FAILED_MSG))
 def close_all_open_trades(user_id: str | int | None = None) -> tuple[int, str]:
     """Closes active open positions for the given user (or all users if user_id is None)."""
     store = _load_paper_store()

@@ -15,12 +15,18 @@ from bot.polymarket_engine import (
     evaluate_kalshi_market,
     scan_polymarket_signals,
     scan_kalshi_signals,
+    scan_kalshi_signals_with_report,
     get_cached_signal,
     get_live_share_price,
+    fetch_kalshi_quote,
+    _detect_category,
+    _factor_key,
     _MARKET_CACHE,
     _CANDLE_MOM_CACHE,
     _RECENT_SIGNALS_BY_USER,
+    _RECENT_SIGNALS_TS_BY_USER,
     _SIGNALS_BY_MARKET_ID,
+    _SIGNALS_TS_BY_MARKET_ID,
     _SERIES_TITLE_CACHE,
 )
 from bot.poly_paper_engine import (
@@ -57,7 +63,9 @@ def clean_test_state(monkeypatch):
     _CANDLE_MOM_CACHE.clear()
     _SERIES_TITLE_CACHE.clear()
     _RECENT_SIGNALS_BY_USER.clear()
+    _RECENT_SIGNALS_TS_BY_USER.clear()
     _SIGNALS_BY_MARKET_ID.clear()
+    _SIGNALS_TS_BY_MARKET_ID.clear()
     from bot.polymarket_engine import _CRYPTO_SPOT_CACHE
     _CRYPTO_SPOT_CACHE.clear()
 
@@ -85,13 +93,25 @@ SAMPLE_MARKET_RAW = {
 }
 
 
+def _iso_hours_from_now(hours):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
+
+
 class TestKalshiSignalEngine:
     def test_evaluate_market_includes_confidence_pct_and_targets(self):
         sig = evaluate_kalshi_market(SAMPLE_MARKET_RAW, check_crypto_live=False)
         assert sig is not None
         assert 70 <= sig.confidence <= 95
-        assert sig.action in ("BUY YES", "BUY NO")
-        assert 0.38 <= sig.entry_price <= 0.82
+        assert sig.action == "BUY YES"
+        # Entry is the YES ASK (0.385), not the midpoint (0.380)
+        assert sig.entry_price == pytest.approx(0.385)
+        assert sig.ask_price == pytest.approx(0.385)
+        assert sig.bid_price == pytest.approx(0.375)
+        assert sig.spread == pytest.approx(0.01)
+        # No invented fair value / edge
+        assert sig.fair_price == sig.entry_price
+        assert sig.edge_pct == 0.0
         assert sig.tp1 > sig.entry_price
         assert sig.tp2 > sig.tp1
         assert sig.sl < sig.entry_price
@@ -100,7 +120,12 @@ class TestKalshiSignalEngine:
         assert sig.url == "https://kalshi.com/markets/kxbtcd/bitcoin-price-on-dec-10-2026-100-000-or-above/kxbtcd-26dec1017"
 
         msg = sig.to_message(index=1, bet_size=10.0)
-        assert f"{sig.confidence}%</code> CONFIDENCE" in msg
+        assert f"Setup score <code>{sig.confidence}/100</code>" in msg
+        assert "not a win probability" in msg
+        assert "CONFIDENCE" not in msg
+        assert "Target Value" not in msg
+        assert "Setup Edge" not in msg
+        assert "Entry Price (ask):" in msg
         assert "KALSHI SIGNAL" in msg
         assert "TP 1 (Cash-Out):" in msg
         assert "Stop Loss:" in msg
@@ -109,10 +134,14 @@ class TestKalshiSignalEngine:
     @patch("bot.polymarket_engine.fetch_raw_kalshi_markets")
     def test_scan_returns_top_5_sorted_by_confidence(self, mock_fetch, mock_candles):
         markets = []
-        for i in range(8):
+        # Distinct correlation factors (factor cap is max 2 per underlying)
+        series_specs = ["KXBTCY", "KXETHY", "KXFED", "KXCPIYOY", "KXINXY",
+                        "KXGOLDDIRY", "KXNASDAQ100Y", "KXTRUMPADMINLEAVE"]
+        for i, ser in enumerate(series_specs):
             m = dict(SAMPLE_MARKET_RAW)
-            m["ticker"] = f"KXCPI-26DEC-{i}"
-            m["event_ticker"] = f"KXCPI-26DEC-{i}"
+            m["ticker"] = f"{ser}-26DEC-{i}"
+            m["event_ticker"] = f"{ser}-26DEC-{i}"
+            m["_series_ticker"] = ser
             m["title"] = f"Will Macro Event #{i} happen by Friday?"
             m["yes_sub_title"] = ""
             m["_event_category"] = "Economics"
@@ -122,7 +151,8 @@ class TestKalshiSignalEngine:
 
         msg, picks = scan_kalshi_signals(limit=5, min_confidence=65, user_id=777001, bet_size=10.0)
         assert len(picks) == 5
-        assert "TOP 5 HIGH-EDGE PICKS" in msg
+        assert "TOP 5 PICKS" in msg
+        assert "HIGH-EDGE" not in msg
         assert "KALSHI PREDICTION ENGINE" in msg
         # Check descending confidence order
         for idx in range(len(picks) - 1):
@@ -142,23 +172,32 @@ class TestKalshiSignalEngine:
     @patch("bot.polymarket_engine.fetch_raw_kalshi_markets")
     def test_football_alias_matches_soccer_without_literal_word(self, mock_fetch, mock_candles):
         mock_fetch.return_value = [{
-            "ticker": "KXEPLGAME-26DEC12ARSMCI-ARS",
-            "event_ticker": "KXEPLGAME-26DEC12ARSMCI",
+            "ticker": "KXPREMIERLEAGUE-26DEC12ARSMCI-ARS",
+            "event_ticker": "KXPREMIERLEAGUE-26DEC12ARSMCI",
+            "_series_ticker": "KXPREMIERLEAGUE",
             "_event_title": "Arsenal vs Manchester City",
             "_event_category": "Sports",
             "title": "Arsenal wins",
             "yes_sub_title": "Arsenal",
             "status": "active",
-            "yes_bid_dollars": "0.3850",
-            "yes_ask_dollars": "0.3950",
+            "expected_expiration_time": _iso_hours_from_now(12),
+            "close_time": _iso_hours_from_now(57),
+            "yes_bid_dollars": "0.4100",
+            "yes_ask_dollars": "0.4200",
+            "yes_bid_size_fp": "500.00",
+            "yes_ask_size_fp": "500.00",
             "volume_24h_fp": "120000.00",
             "open_interest_fp": "45000.00",
-            "oneDayPriceChange": -0.04,
-            "oneWeekPriceChange": -0.06,
+            # YES hype rising -> true fade buys NO (ask 0.59)
+            "oneHourPriceChange": 0.01,
+            "oneDayPriceChange": 0.04,
+            "oneWeekPriceChange": 0.06,
         }]
         msg, picks = scan_kalshi_signals(query="football", limit=5, min_confidence=65, user_id=777002)
         assert len(picks) == 1
-        assert picks[0].market_id == "KXEPLGAME-26DEC12ARSMCI-ARS"
+        assert picks[0].market_id == "KXPREMIERLEAGUE-26DEC12ARSMCI-ARS"
+        assert picks[0].side == "NO"
+        assert "Fade: buying NO into rising YES hype" in picks[0].reason
 
 
 class TestSeparatePolymarketPaperWallet:
@@ -178,7 +217,9 @@ class TestSeparatePolymarketPaperWallet:
         ok_open, open_msg, pos = open_poly_trade(sig, user_id=uid)
         assert ok_open is True
         assert pos is not None
-        assert pos.bet_size_usd == 20.0
+        # Whole contracts only: stake is floored to an integer contract count
+        assert pos.bet_size_usd == pytest.approx(19.64, abs=0.02)
+        assert pos.bet_size_usd <= 20.0
         assert "KALSHI PAPER BET OPENED" in open_msg
 
         # Close manually at TP1 price -> verify profit added to $100 wallet
@@ -212,19 +253,21 @@ class TestSeparatePolymarketPaperWallet:
         sum_text, sum_kb = get_poly_daily_summary_report(user_id=uid)
         assert "KALSHI END-OF-DAY SUMMARY" in sum_text
         assert "Daily Realized PnL:" in sum_text
-        assert f"Conf: <code>{sig.confidence}%</code>" in sum_text
+        assert f"Setup score: <code>{sig.confidence}/100</code>" in sum_text
         assert "Top Winning Predictions Today:" in sum_text
         assert "Bitcoin price on Dec 10, 2026" in sum_text
         assert sum_kb is not None
 
-        # Simulate a second trade hitting SL where live price gapped way down to 0.02 -> must exit at pos.sl!
+        # Simulate a second trade hitting SL where live price gapped way down to 0.02
+        # -> honest exit at the observed (gapped) price, NOT forgiven at pos.sl
         open_poly_trade(sig, user_id=uid)
         mock_live_price.return_value = (0.02, False, None)
         sl_alerts = check_open_poly_trades(user_id=uid)
         assert len(sl_alerts) == 1
         assert "STOP LOSS HIT" in sl_alerts[0]
         closed_sl = _load_poly_store().get_user_state(uid).closed_trades[-1]
-        assert closed_sl.exit_price == sig.sl
+        assert closed_sl.exit_price == pytest.approx(0.02)
+        assert closed_sl.exit_price < sig.sl
 
     @patch("bot.poly_paper_engine.send_telegram_message")
     @patch("bot.poly_paper_engine.get_live_share_price")
@@ -343,8 +386,8 @@ class TestThreeTierAccessControlAndMenus:
         assert ok is True
         ok_c, close_msg, _ = close_poly_trade("m_conf_1_YES", exit_price=0.72, reason="TP1_HIT", user_id=9090)
         assert ok_c is True
-        assert "Signal Confidence:" in close_msg
-        assert "84%" in close_msg
+        assert "Setup score:" in close_msg
+        assert "84/100" in close_msg
 
     def test_blocks_parlays_dead_books_long_dated_and_deduplicates_sports_and_btc(self):
         # 1. Dead/zero-liquidity book & multi-leg KXMVECROSS parlay must be rejected
@@ -373,8 +416,9 @@ class TestThreeTierAccessControlAndMenus:
         assert side_rng is None
 
         # 3. Correlated sports game props (same DALSEA game) & same-day BTC brackets deduplicate cleanly
-        nfl1 = dict(SAMPLE_MARKET_RAW, ticker="KXNFLTOTAL-26DEC07DALSEA-55", event_ticker="KXNFLTOTAL-26DEC07DALSEA", title="Over 54.5 points", yes_sub_title="Over 54.5", _event_category="Sports", strike_type="", yes_bid_dollars="0.41", yes_ask_dollars="0.42", oneHourPriceChange=-0.015, oneDayPriceChange=-0.06, oneWeekPriceChange=-0.11, volume_24h_fp="120000.0")
-        nfl2 = dict(SAMPLE_MARKET_RAW, ticker="KXNFLSPREAD-26DEC07DALSEA-SEA7", event_ticker="KXNFLSPREAD-26DEC07DALSEA", title="Seattle wins by over 6.5 points", yes_sub_title="Seattle by 6.5+", _event_category="Sports", strike_type="", yes_bid_dollars="0.43", yes_ask_dollars="0.44", oneHourPriceChange=-0.015, oneDayPriceChange=-0.06, oneWeekPriceChange=-0.11, volume_24h_fp="95000.0")
+        # Sports fades: YES hype rising, NO ask in band, known near maturity
+        nfl1 = dict(SAMPLE_MARKET_RAW, ticker="KXNFLTOTAL-26DEC07DALSEA-55", event_ticker="KXNFLTOTAL-26DEC07DALSEA", title="Over 54.5 points", yes_sub_title="Over 54.5", _event_category="Sports", strike_type="", expected_expiration_time=_iso_hours_from_now(12), close_time=_iso_hours_from_now(57), yes_bid_dollars="0.41", yes_ask_dollars="0.42", oneHourPriceChange=0.015, oneDayPriceChange=0.06, oneWeekPriceChange=0.11, volume_24h_fp="120000.0")
+        nfl2 = dict(SAMPLE_MARKET_RAW, ticker="KXNFLSPREAD-26DEC07DALSEA-SEA7", event_ticker="KXNFLSPREAD-26DEC07DALSEA", title="Seattle wins by over 6.5 points", yes_sub_title="Seattle by 6.5+", _event_category="Sports", strike_type="", expected_expiration_time=_iso_hours_from_now(12), close_time=_iso_hours_from_now(57), yes_bid_dollars="0.43", yes_ask_dollars="0.44", oneHourPriceChange=0.015, oneDayPriceChange=0.06, oneWeekPriceChange=0.11, volume_24h_fp="95000.0")
         btc1 = dict(SAMPLE_MARKET_RAW, ticker="KXBTCD-26DEC0717-T60000", event_ticker="KXBTCD-26DEC0717", title="Bitcoin price on Dec 7, 2026?", yes_sub_title="$60,000 or above", yes_bid_dollars="0.55", yes_ask_dollars="0.56", volume_24h_fp="160000.0")
         btc2 = dict(SAMPLE_MARKET_RAW, ticker="KXBTCD-26DEC0717-T62000", event_ticker="KXBTCD-26DEC0717", title="Bitcoin price on Dec 7, 2026?", yes_sub_title="$62,000 or above", yes_bid_dollars="0.56", yes_ask_dollars="0.57", volume_24h_fp="150000.0")
 
@@ -382,8 +426,8 @@ class TestThreeTierAccessControlAndMenus:
              patch("bot.polymarket_engine.fetch_raw_kalshi_markets", return_value=[nfl1, nfl2, btc1, btc2]):
             msg, picks = scan_kalshi_signals(limit=5, min_confidence=65, user_id=777009)
         assert len(picks) == 2
-        assert "Market Odds" in msg
-        assert "(Setup Score)" in msg
+        assert "implied odds" in msg
+        assert "not a win probability" in msg
 
     def test_kalshi_settlement_and_legacy_numeric_fallback(self):
         # Kalshi settled finalized market resolves accurately even when bid/ask resets to 0.00/1.00
@@ -532,7 +576,9 @@ class TestThreeTierAccessControlAndMenus:
             event_title="Long Event",
         )
         with patch("bot.poly_paper_engine.check_open_poly_trades"), \
-             patch("bot.telegram_commands.scan_polymarket_signals", return_value=("scan_msg", [long_sig])), \
+             patch("bot.polymarket_engine.scan_kalshi_signals_with_report",
+                   return_value=("scan_msg", [long_sig],
+                                 {"complete": True, "strict_count": 1, "returned_count": 1, "note": ""})), \
              patch("bot.telegram_commands.send_telegram_message") as mock_kalshi_send:
             handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/kalshi"})
             k_kb = mock_kalshi_send.call_args_list[-1][1]["reply_markup"]["inline_keyboard"]
@@ -568,26 +614,37 @@ class TestKalshiSignalTrapGuards:
         assert sig is not None and sig.side == "YES" and sig.confidence >= 70
 
     def test_blocks_sports_yes_retail_trap_allows_sports_no(self):
-        # Sports YES hype rejected automatically; Sports NO sharp fade accepted; explicit YES override allowed
+        # TRUE FADE: YES hype rising (0.58/0.59, +5c 24h) -> automated pick is
+        # BUY NO at ask 0.42, never BUY YES. Explicit YES override still allowed.
         sports_yes = {
             "ticker": "KXNFLGAME-26DEC14KCBUF-KC",
             "event_ticker": "KXNFLGAME-26DEC14KCBUF",
+            "_series_ticker": "KXNFLGAME",
             "_event_category": "Sports",
             "title": "Kansas City wins",
             "yes_sub_title": "Kansas City",
             "status": "active",
+            "expected_expiration_time": _iso_hours_from_now(12),
+            "close_time": _iso_hours_from_now(57),
             "yes_bid_dollars": "0.5800",
             "yes_ask_dollars": "0.5900",
+            "yes_bid_size_fp": "500.00",
+            "yes_ask_size_fp": "500.00",
             "volume_24h_fp": "120000.00",
             "open_interest_fp": "40000.00",
             "oneHourPriceChange": 0.015,
             "oneDayPriceChange": 0.05,
             "oneWeekPriceChange": 0.07,
         }
-        assert evaluate_kalshi_market(sports_yes, check_crypto_live=False) is None
-        assert evaluate_kalshi_market(sports_yes, check_crypto_live=False, preferred_side="YES") is not None
+        sig_fade = evaluate_kalshi_market(sports_yes, check_crypto_live=False)
+        assert sig_fade is not None and sig_fade.side == "NO"
+        assert sig_fade.entry_price == pytest.approx(0.42)  # NO ask = 1 - yes_bid
+        assert "Fade: buying NO into rising YES hype" in sig_fade.reason
+        sig_yes_pref = evaluate_kalshi_market(sports_yes, check_crypto_live=False, preferred_side="YES")
+        assert sig_yes_pref is not None and sig_yes_pref.side == "YES"
 
-        sports_no = dict(
+        # YES already collapsing (NO momentum chasing) is NOT a fade -> rejected
+        sports_collapsed = dict(
             sports_yes,
             yes_bid_dollars="0.4100",
             yes_ask_dollars="0.4200",
@@ -595,8 +652,21 @@ class TestKalshiSignalTrapGuards:
             oneDayPriceChange=-0.05,
             oneWeekPriceChange=-0.07,
         )
-        sig_no = evaluate_kalshi_market(sports_no, check_crypto_live=False)
-        assert sig_no is not None and sig_no.side == "NO"
+        assert evaluate_kalshi_market(sports_collapsed, check_crypto_live=False) is None
+
+        # No momentum data at all -> no guessing, no fade
+        sports_no_mom = {
+            k: v for k, v in sports_yes.items()
+            if k not in ("oneHourPriceChange", "oneDayPriceChange", "oneWeekPriceChange")
+        }
+        assert evaluate_kalshi_market(sports_no_mom, check_crypto_live=False) is None
+
+        # Unknown maturity -> sports pick rejected
+        sports_no_maturity = {
+            k: v for k, v in sports_yes.items()
+            if k not in ("expected_expiration_time", "close_time")
+        }
+        assert evaluate_kalshi_market(sports_no_maturity, check_crypto_live=False) is None
 
     def test_entertainment_novelty_excluded_by_default(self):
         rt_market = {
@@ -669,13 +739,17 @@ class TestKalshiSignalTrapGuards:
             "_event_title": "Atlanta vs Washington",
             "_event_category": "Sports",
             "status": "active",
-            "yes_bid_dollars": "0.3000",
-            "yes_ask_dollars": "0.3100",
+            "expected_expiration_time": _iso_hours_from_now(12),
+            "close_time": _iso_hours_from_now(57),
+            "yes_bid_dollars": "0.4100",
+            "yes_ask_dollars": "0.4200",
+            "yes_bid_size_fp": "500.00",
+            "yes_ask_size_fp": "500.00",
             "volume_24h_fp": "370628.00",
             "open_interest_fp": "374138.00",
-            "oneHourPriceChange": -0.01,
-            "oneDayPriceChange": -0.03,
-            "oneWeekPriceChange": -0.04,
+            "oneHourPriceChange": 0.01,
+            "oneDayPriceChange": 0.03,
+            "oneWeekPriceChange": 0.04,
         }
 
         # Without _series_title, uses event_title slug and lowercase event_ticker (never -ATL suffix)
@@ -762,43 +836,56 @@ class TestKalshiSignalTrapGuards:
             }
 
     def test_scan_10_slots_5_sports_plus_5_diversified(self):
-        # Build 7 distinct liquid Sports matchups + 7 diverse non-Sports across 5 categories
+        # 7 strict-quality sports fades across distinct leagues (factor cap 2/league)
+        # + 7 strict-quality non-Sports across categories. No relaxed filler:
+        # every fixture passes strict volume/OI/spread/momentum on its own.
         sports_markets = []
-        teams = [("BUF", "NE"), ("KC", "LV"), ("DAL", "PHI"), ("LAL", "BOS"), ("MIA", "NYK"), ("SF", "SEA"), ("DEN", "MIN")]
-        for idx, (t1, t2) in enumerate(teams):
+        league_specs = [
+            ("KXNFLGAME", "BUF", "NE"), ("KXNBAGAME", "LAL", "BOS"),
+            ("KXNHLGAME", "TOR", "WSH"), ("KXNCAAFGAME", "ALA", "UGA"),
+            ("KXEUROLEAGUEGAME", "RMA", "BAR"), ("KXNCAAMBGAME", "DUK", "UNC"),
+            ("KXNCAAWBGAME", "CON", "SCA"),
+        ]
+        for idx, (ser, t1, t2) in enumerate(league_specs):
             sports_markets.append({
                 **SAMPLE_MARKET_RAW,
-                "ticker": f"KXNFLGAME-26DEC2{idx}{t1}{t2}-{t1}",
-                "event_ticker": f"KXNFLGAME-26DEC2{idx}{t1}{t2}",
-                "_series_ticker": "KXNFLGAME",
+                "ticker": f"{ser}-26DEC2{idx}{t1}{t2}-{t1}",
+                "event_ticker": f"{ser}-26DEC2{idx}{t1}{t2}",
+                "_series_ticker": ser,
                 "_event_category": "Sports",
                 "_event_title": f"{t1} vs {t2}",
                 "title": f"{t1} wins",
                 "yes_sub_title": t1,
                 "strike_type": "",
-                "yes_bid_dollars": "0.3900",
-                "yes_ask_dollars": "0.4000",
+                "expected_expiration_time": _iso_hours_from_now(12),
+                "close_time": _iso_hours_from_now(57),
+                "yes_bid_dollars": "0.4100",
+                "yes_ask_dollars": "0.4200",
+                "yes_bid_size_fp": "500.0",
+                "yes_ask_size_fp": "500.0",
                 "volume_24h_fp": str(250000.0 - idx * 10000.0),
                 "open_interest_fp": "120000.0",
-                "oneHourPriceChange": -0.015,
-                "oneDayPriceChange": -0.05,
-                "oneWeekPriceChange": -0.08,
+                # YES hype rising -> fade BUY NO at ask 0.59
+                "oneHourPriceChange": 0.015,
+                "oneDayPriceChange": 0.05,
+                "oneWeekPriceChange": 0.08,
             })
 
         diverse_specs = [
             ("KXBTCY-27JAN01-T90000", "KXBTCY-27JAN01", "Bitcoin price at the end of 2026", "$90,000 or above", "Crypto", 180000.0),
-            ("KXETHD-26DEC20-T3500", "KXETHD-26DEC20", "ETH price on Dec 20, 2026?", "$3,500 or above", "Crypto", 160000.0),
-            ("KXFEDDECISION-27JAN-C25", "KXFEDDECISION-27JAN", "Fed decision in Jan 2027?", "Cut 25bps", "Economics", 900.0),
-            ("KXGDP-27JAN28-05", "KXGDP-27JAN28", "US real GDP growth in Q4 2026?", "Above 0.5%", "Economics", 750.0),
-            ("KXSENATE-26NOV-REP", "KXSENATE-26NOV", "Control of U.S. Senate?", "Republican Party", "Politics", 1200.0),
-            ("KXOSCAR-27MAR-PIC", "KXOSCAR-27MAR", "Best Picture Oscar winner?", "Hamnet", "Culture", 800.0),
-            ("KXAI-27JAN-GPT", "KXAI-27JAN", "Top AI model on Dec 31?", "OpenAI", "Science and Technology", 650.0),
+            ("KXETHY-27JAN01-T3500", "KXETHY-27JAN01", "Ethereum price at the end of 2026", "$3,500 or above", "Crypto", 160000.0),
+            ("KXFEDDECISION-27JAN-C25", "KXFEDDECISION-27JAN", "Fed decision in Jan 2027?", "Cut 25bps", "Economics", 90000.0),
+            ("KXGDP-27JAN28-05", "KXGDP-27JAN28", "US real GDP growth in Q4 2026?", "Above 0.5%", "Economics", 75000.0),
+            ("KXSENATE-26NOV-REP", "KXSENATE-26NOV", "Control of U.S. Senate?", "Republican Party", "Politics", 120000.0),
+            ("KXINXY-27JAN01-B7000", "KXINXY-27JAN01", "S&P 500 close price?", "Above 7000", "Financials", 80000.0),
+            ("KXLLM1-27JAN-GPT", "KXLLM1-27JAN", "Top AI model on Dec 31?", "OpenAI", "Science and Technology", 65000.0),
         ]
         diverse_markets = []
         for tick, ev, ev_t, sub, cat, vol in diverse_specs:
             diverse_markets.append({
                 "ticker": tick,
                 "event_ticker": ev,
+                "_series_ticker": tick.split("-", 1)[0],
                 "_event_title": ev_t,
                 "_event_category": cat,
                 "title": f"Will {sub} happen in {ev_t}?",
@@ -809,24 +896,30 @@ class TestKalshiSignalTrapGuards:
                 "yes_bid_size_fp": "100.0",
                 "yes_ask_size_fp": "100.0",
                 "volume_24h_fp": str(vol),
-                "open_interest_fp": "5000.0",
-                "oneHourPriceChange": 0.005,
-                "oneDayPriceChange": 0.018,
-                "oneWeekPriceChange": 0.03,
+                "open_interest_fp": "50000.0",
+                "oneHourPriceChange": 0.01,
+                "oneDayPriceChange": 0.03,
+                "oneWeekPriceChange": 0.05,
             })
 
-        # Mock /events enrichment & spot checks aren't needed since _event_title & candles are already present
         with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
              patch("bot.polymarket_engine.fetch_raw_kalshi_markets", return_value=sports_markets + diverse_markets):
-            msg, picks = scan_kalshi_signals(query="", limit=10, min_confidence=65, user_id=777088, bet_size=10.0)
+            msg, picks, report = scan_kalshi_signals_with_report(
+                query="", limit=10, min_confidence=65, user_id=777088, bet_size=10.0)
 
         assert len(picks) == 10
+        assert report["complete"] is True
+        assert report["returned_count"] == 10
+        assert report["strict_count"] >= 10
         assert sum(1 for p in picks if p.category == "Sports") == 5
-        assert all(p.category == "Sports" for p in picks[:5])
+        assert all(p.category == "Sports" and p.side == "NO" for p in picks[:5])
         non_sports = picks[5:]
         assert len(non_sports) == 5
         non_sports_cats = [p.category for p in non_sports]
         assert len(set(non_sports_cats)) >= 4
+        # Factor cap: no underlying appears more than twice
+        from collections import Counter
+        assert max(Counter(_factor_key(p) for p in picks).values()) <= 2
         assert "TOP 10 PICKS (5 Sports + 5 Diversified)" in msg
         assert "Search on Goat Funded:" in msg
 
@@ -865,10 +958,22 @@ class TestKalshiSignalTrapGuards:
             _, default_picks = scan_kalshi_signals(query="", limit=10, min_confidence=65, user_id=777089)
         assert [p.market_id for p in default_picks] == ["KXGDP-27JAN28-05"]
 
+        # Custom query does NOT bypass the Goat whitelist by default
         with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
              patch("bot.polymarket_engine.fetch_raw_kalshi_markets", return_value=[weather_hi]):
-            _, weather_picks = scan_kalshi_signals(query="weather", limit=10, min_confidence=65, user_id=777090)
-        assert [p.market_id for p in weather_picks] == ["KXHIGHNY-26DEC17-T45"]
+            weather_msg, weather_picks = scan_kalshi_signals(query="weather", limit=10, min_confidence=65, user_id=777090)
+        assert weather_picks == []
+
+        # Explicit unverified search returns it, labelled not Goat-verified
+        with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
+             patch("bot.polymarket_engine.fetch_raw_kalshi_markets", return_value=[weather_hi]):
+            unverified_msg, unverified_picks, unverified_report = scan_kalshi_signals_with_report(
+                query="weather", limit=10, min_confidence=65, user_id=777091, allow_unverified=True)
+        assert [p.market_id for p in unverified_picks] == ["KXHIGHNY-26DEC17-T45"]
+        assert unverified_picks[0].goat_verified is False
+        assert "NOT GOAT-VERIFIED" in unverified_msg
+        assert "Search on Goat Funded:" not in unverified_msg
+        assert unverified_report["goat_verified"] is False
 
     def test_poly_handler_requests_10_picks_and_pairs_buttons(self):
         from bot.access_control import ADMIN_CHAT_ID
@@ -878,7 +983,9 @@ class TestKalshiSignalTrapGuards:
             sig = evaluate_kalshi_market(dict(SAMPLE_MARKET_RAW, ticker=f"KXCPI-26DEC-{i}", event_ticker=f"KXCPI-26DEC-{i}"), check_crypto_live=False)
             fake_picks.append(sig)
         with patch("bot.telegram_commands.send_telegram_message") as mock_send, \
-             patch("bot.telegram_commands.scan_polymarket_signals", return_value=("🔮 Mock 10 Picks", fake_picks)) as mock_scan:
+             patch("bot.polymarket_engine.scan_kalshi_signals_with_report",
+                   return_value=("🔮 Mock 10 Picks", fake_picks,
+                                 {"complete": True, "strict_count": 10, "returned_count": 10, "note": ""})) as mock_scan:
             handle_message({"chat": {"id": ADMIN_CHAT_ID}, "from": {"id": ADMIN_CHAT_ID}, "text": "/poly"})
             assert mock_scan.call_args[1]["limit"] == 10
             kb = mock_send.call_args_list[-1][1]["reply_markup"]["inline_keyboard"]
@@ -942,7 +1049,10 @@ class TestKalshiSignalTrapGuards:
         returned_ids = {p.market_id for p in picks}
         assert "KXBTCD-26DEC2117-T45999.99" not in returned_ids
         assert "KXPERFORMSUPERBOWL-27-ALI" not in returned_ids
-        assert returned_ids == {"KXSB-27-SF", "KXBTCMINMON-BTC-26DEC31-4000000"}
+        # KXSB is whitelisted but a long-dated sports future: it cannot fill
+        # the 1-day sports quota, and YES is falling so it is not a fade either.
+        assert "KXSB-27-SF" not in returned_ids
+        assert returned_ids == {"KXBTCMINMON-BTC-26DEC31-4000000"}
 
     def test_prioritizes_1day_maturity_and_blocks_multiday_unsynced_or_stale_games(self):
         from datetime import datetime, timedelta, timezone
@@ -965,11 +1075,13 @@ class TestKalshiSignalTrapGuards:
             "close_time": iso(now_utc + timedelta(hours=54)),
             "yes_bid_dollars": "0.4100",
             "yes_ask_dollars": "0.4200",
+            "yes_bid_size_fp": "500.00",
+            "yes_ask_size_fp": "500.00",
             "volume_24h_fp": "120000.00",
             "open_interest_fp": "65000.00",
-            "oneHourPriceChange": -0.01,
-            "oneDayPriceChange": -0.03,
-            "oneWeekPriceChange": -0.04,
+            "oneHourPriceChange": 0.01,
+            "oneDayPriceChange": 0.03,
+            "oneWeekPriceChange": 0.04,
             "_live_kalshi_feed": True,
         }
 
@@ -1018,8 +1130,8 @@ class TestKalshiSignalTrapGuards:
             "expected_expiration_time": iso(now_utc + timedelta(days=25)),
             "close_time": iso(now_utc + timedelta(days=40)),
             "volume_24h_fp": "450000.00",
-            "oneDayPriceChange": -0.07,
-            "oneWeekPriceChange": -0.10,
+            "oneDayPriceChange": 0.07,
+            "oneWeekPriceChange": 0.10,
         }
 
         # 5. Short-term (10d) vs 1-year (375d) S&P 500 Non-Sports: 10d MUST rank ahead of 375d
@@ -1049,9 +1161,9 @@ class TestKalshiSignalTrapGuards:
             "_event_title": "S&P 2027 year end price range",
             "expected_expiration_time": iso(now_utc + timedelta(days=375)),
             "close_time": iso(now_utc + timedelta(days=375)),
-            "volume_24h_fp": "190000.00",
-            "oneDayPriceChange": 0.06,
-            "oneWeekPriceChange": 0.09,
+            "volume_24h_fp": "45000.00",
+            "oneDayPriceChange": 0.02,
+            "oneWeekPriceChange": 0.03,
         }
 
         # 6. Cheap 25c NO longshot trap (yes=0.75, Sports only allows NO=0.25 < 38c floor) -> REJECTED even in relaxed scan
@@ -1077,10 +1189,12 @@ class TestKalshiSignalTrapGuards:
         assert "KXSWISSLEAGUEGAME-26DEC19FCBFCZ-FCB" not in pick_ids
         assert "KXNHLGAME-26DEC21WSHTOR-TOR" not in pick_ids
         assert "KXPREMIERLEAGUE-26-ARS" not in pick_ids
-        # 1-day NBA game must rank #1 ahead of 25-day division future
+        # 1-day NBA fade is the sports pick; 25-day division future is excluded
+        # entirely (sports futures cannot fill the 1-day sports quota)
         assert pick_ids[0] == "KXNBAGAME-26DEC21NYKCLE-NYK"
-        assert pick_ids.index("KXNBAGAME-26DEC21NYKCLE-NYK") < pick_ids.index("KXNFLAFCWEST-26-DEN")
-        # 10-day S&P 500 must rank ahead of 375-day S&P 500
+        assert "KXNFLAFCWEST-26-DEN" not in pick_ids
+        # Higher-quality 10-day S&P 500 ranks ahead of weaker 375-day S&P 500
+        # (setup score primary; maturity is only a tiebreak)
         assert pick_ids.index("KXINXY-26DEC31H1600-B6900") < pick_ids.index("KXINXY-27DEC31H1600-B7500")
         assert "1-Day Fast Pick" in msg
         assert "🏀 NBA · Mon, Dec 21" in msg
@@ -1142,7 +1256,7 @@ class TestKalshiSignalTrapGuards:
         assert "-$10.00" in text
         assert "$172.00" in text
         assert "$75.00" in text
-        assert "140.0</code> contracts" in text
+        assert "140</code> contracts" in text
         assert "Prediction Week-by-Week Volume &amp; PnL:" in text
 
         # 2. Calendar month 2026-12 excludes Nov 26 bet -> Net PnL = +$10.00, Tx Vol = $120.00, Contracts = 100.0
@@ -1150,7 +1264,7 @@ class TestKalshiSignalTrapGuards:
         assert "DECEMBER 2026" in dec_text
         assert "+$10.00" in dec_text
         assert "$120.00" in dec_text
-        assert "100.0</code> contracts" in dec_text
+        assert "100</code> contracts" in dec_text
 
         poly_menu_cbs = [btn["callback_data"] for row in get_poly_menu_keyboard()["inline_keyboard"] for btn in row]
         assert "/pmonthly" in poly_menu_cbs
@@ -1180,3 +1294,235 @@ class TestKalshiSignalTrapGuards:
 
 
 
+
+
+class TestHonestKalshiAuditFixes:
+    """Audit 2026-12-24: honest pricing, strict-only scans, true fades, fresh cache."""
+
+    def _strict_market(self, ticker, series, title="Will it happen?", category="Economics", **over):
+        m = {
+            "ticker": ticker,
+            "event_ticker": ticker.rsplit("-", 1)[0],
+            "_series_ticker": series,
+            "_event_title": title,
+            "_event_category": category,
+            "title": title,
+            "yes_sub_title": "",
+            "status": "active",
+            "yes_bid_dollars": "0.5500",
+            "yes_ask_dollars": "0.5600",
+            "yes_bid_size_fp": "500.0",
+            "yes_ask_size_fp": "500.0",
+            "volume_24h_fp": "90000.00",
+            "open_interest_fp": "50000.00",
+            "oneHourPriceChange": 0.01,
+            "oneDayPriceChange": 0.03,
+            "oneWeekPriceChange": 0.05,
+        }
+        m.update(over)
+        return m
+
+    def test_ask_side_depth_volume_and_quote_age_guards(self):
+        base = self._strict_market("KXFED-27JAN-C25", "KXFED", title="Fed cut?")
+        assert evaluate_kalshi_market(base, check_crypto_live=False) is not None
+
+        # Ask-side depth under 10 contracts on the tradeable side -> rejected
+        thin_ask = dict(base, yes_ask_size_fp="3.0", yes_bid_size_fp="900.0")
+        sig = evaluate_kalshi_market(thin_ask, check_crypto_live=False)
+        assert sig is None or sig.side != "YES"
+
+        # volume_24h == 0 must not fall through to lifetime volume
+        zero_24h = dict(base, volume_24h_fp="0", volume_fp="9999999")
+        assert evaluate_kalshi_market(zero_24h, check_crypto_live=False) is None
+        lifetime_only = {k: v for k, v in base.items() if k != "volume_24h_fp"}
+        lifetime_only["volume_fp"] = "9999999"
+        assert evaluate_kalshi_market(lifetime_only, check_crypto_live=False) is None
+
+        # Stale quote timestamp -> rejected; fresh quote -> accepted
+        stale = dict(base, quote_time=_iso_hours_from_now(-1))
+        assert evaluate_kalshi_market(stale, check_crypto_live=False) is None
+        fresh = dict(base, quote_time=_iso_hours_from_now(0))
+        assert evaluate_kalshi_market(fresh, check_crypto_live=False) is not None
+
+        # allow_relaxed is ignored: wide spread / low volume stay rejected
+        wide = dict(base, yes_bid_dollars="0.5200", yes_ask_dollars="0.5750")
+        assert evaluate_kalshi_market(wide, check_crypto_live=False, allow_relaxed=True) is None
+        low_vol = dict(base, volume_24h_fp="500")
+        assert evaluate_kalshi_market(low_vol, check_crypto_live=False, allow_relaxed=True) is None
+
+        # preferred_side does not bypass spread or expiry checks
+        assert evaluate_kalshi_market(wide, check_crypto_live=False, preferred_side="YES") is None
+        expiring = dict(base, expected_expiration_time=_iso_hours_from_now(0.25),
+                        close_time=_iso_hours_from_now(0.25))
+        assert evaluate_kalshi_market(expiring, check_crypto_live=False, preferred_side="YES") is None
+
+    def test_strict_only_scan_returns_fewer_picks_with_report(self):
+        strict1 = self._strict_market("KXFED-27JAN-C25", "KXFED", title="Fed cut?")
+        strict2 = self._strict_market("KXCPIYOY-27JAN-T3", "KXCPIYOY", title="CPI above 3%?")
+        relaxed_only = self._strict_market(
+            "KXGDP-27JAN-05", "KXGDP", title="GDP growth?",
+            volume_24h_fp="400", open_interest_fp="400")
+        novelty = self._strict_market(
+            "KXOSCARPIC-27MAR-HAM", "KXOSCARPIC", title="Best Picture Oscar winner?",
+            category="Entertainment")
+        with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
+             patch("bot.polymarket_engine.fetch_raw_kalshi_markets",
+                   return_value=[strict1, strict2, relaxed_only, novelty]):
+            msg, picks, report = scan_kalshi_signals_with_report(
+                query="", limit=10, min_confidence=65, user_id=777201)
+        assert len(picks) == 2  # fewer than 10 is fine; no silent relaxation
+        assert report["strict_count"] == 2
+        assert report["returned_count"] == 2
+        assert report["complete"] is True
+        assert "not relaxed" in report["note"]
+        assert "not relaxed" in msg
+
+    def test_partial_scan_report_surfaces_failed_series(self):
+        strict1 = self._strict_market("KXFED-27JAN-C25", "KXFED", title="Fed cut?")
+
+        def fake_fetch(limit=100, query="", allow_unverified=False, report=None):
+            if report is not None:
+                report["failed_series"] = ["KXNBAGAME"]
+                report["complete"] = False
+            return [strict1]
+
+        with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
+             patch("bot.polymarket_engine.fetch_raw_kalshi_markets", side_effect=fake_fetch):
+            msg, picks, report = scan_kalshi_signals_with_report(
+                query="", limit=10, min_confidence=65, user_id=777202)
+        assert len(picks) == 1
+        assert report["complete"] is False
+        assert report["failed_series"] == ["KXNBAGAME"]
+        assert "KXNBAGAME" in report["failed"]
+        assert "Partial scan" in report["note"]
+        assert "Partial scan" in msg
+
+    def test_fetch_failure_recorded_and_cursor_pagination(self):
+        from bot.polymarket_engine import _fetch_kalshi_series_events
+
+        fail_resp = MagicMock(status_code=500)
+        fail_resp.json.return_value = {}
+        report = {"complete": True, "failed_series": [], "failed_categories": []}
+        with patch("bot.polymarket_engine.requests.get", return_value=fail_resp):
+            out = _fetch_kalshi_series_events("KXNBAGAME", limit=50, report=report)
+        assert out == []
+        assert report["complete"] is False
+        assert report["failed_series"] == ["KXNBAGAME"]
+
+        def page(ticker, cursor):
+            resp = MagicMock(status_code=200)
+            resp.json.return_value = {
+                "cursor": cursor,
+                "events": [{
+                    "title": "Game", "category": "Sports", "series_ticker": "KXNBAGAME",
+                    "markets": [{"ticker": ticker, "event_ticker": "KXNBAGAME-1"}],
+                }],
+            }
+            return resp
+
+        report2 = {"complete": True, "failed_series": [], "failed_categories": []}
+        with patch("bot.polymarket_engine.requests.get",
+                   side_effect=[page("KXNBAGAME-1-A", "cur2"), page("KXNBAGAME-1-B", "")]) as mock_get:
+            out = _fetch_kalshi_series_events("KXNBAGAME", limit=50, report=report2)
+        assert [m["ticker"] for m in out] == ["KXNBAGAME-1-A", "KXNBAGAME-1-B"]
+        assert mock_get.call_count == 2
+        assert mock_get.call_args_list[1][1]["params"]["cursor"] == "cur2"
+        assert report2["complete"] is True
+
+    def test_stale_cache_rejected_and_no_global_fallback_for_named_user(self):
+        import time as _time
+        sig = evaluate_kalshi_market(SAMPLE_MARKET_RAW, check_crypto_live=False)
+        assert sig is not None and sig.signal_ts > 0
+
+        # Fresh global list serves user_id=None, but NEVER a named user
+        _RECENT_SIGNALS_BY_USER["global"] = [sig]
+        assert get_cached_signal(None, "1").market_id == sig.market_id
+        assert get_cached_signal(424242, "1") is None
+
+        # Named user's own fresh list works; after 15 min it is stale
+        _RECENT_SIGNALS_BY_USER["424242"] = [sig]
+        assert get_cached_signal(424242, "1").market_id == sig.market_id
+        from dataclasses import replace as _replace
+        stale_sig = _replace(sig, signal_ts=_time.time() - 901)
+        _RECENT_SIGNALS_BY_USER["424242"] = [stale_sig]
+        _SIGNALS_TS_BY_MARKET_ID[sig.market_id] = _time.time() - 901
+        assert get_cached_signal(424242, "1") is None
+
+        # Missing timestamp is treated as stale
+        legacy_sig = _replace(sig, signal_ts=0.0)
+        _RECENT_SIGNALS_BY_USER["424242"] = [legacy_sig]
+        _SIGNALS_TS_BY_MARKET_ID.pop(sig.market_id, None)
+        assert get_cached_signal(424242, "1") is None
+
+    def test_factor_cap_limits_same_underlying(self):
+        markets = [
+            self._strict_market(f"KXBTCY-27JAN-T{i}", "KXBTCY",
+                                title=f"Bitcoin above ${90 + i}k?", category="Crypto",
+                                event_ticker=f"KXBTCY-27JAN{i}")
+            for i in range(5)
+        ]
+        with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
+             patch("bot.polymarket_engine.fetch_raw_kalshi_markets", return_value=markets):
+            _msg, picks, report = scan_kalshi_signals_with_report(
+                query="", limit=10, min_confidence=65, user_id=777203)
+        assert report["strict_count"] == 5
+        assert len(picks) == 2  # max 2 per correlation factor (CRYPTO:BTC)
+        assert {_factor_key(p) for p in picks} == {"CRYPTO:BTC"}
+
+    def test_category_word_boundaries(self):
+        assert _detect_category("Whether the solution works?", {}) != "Crypto"
+        assert _detect_category("Will ETH rise this week?", {}) == "Crypto"
+        assert _detect_category("Will SOL flip resistance?", {}) == "Crypto"
+        assert _detect_category("A solvent bank wins approval", {}) != "Crypto"
+
+    def test_fetch_kalshi_quote_and_live_price_is_bid(self):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"market": {
+            "ticker": "KXFED-27JAN-C25", "status": "active", "result": "",
+            "yes_bid_dollars": "0.4000", "yes_ask_dollars": "0.4400",
+            "no_bid_dollars": "0.5500", "no_ask_dollars": "0.5900",
+            "yes_bid_size_fp": "100", "yes_ask_size_fp": "80",
+        }}
+        with patch("bot.polymarket_engine.requests.get", return_value=resp):
+            quote = fetch_kalshi_quote("KXFED-27JAN-C25")
+            assert quote is not None
+            assert quote["yes_bid"] == pytest.approx(0.40)
+            assert quote["yes_ask"] == pytest.approx(0.44)
+            assert quote["no_bid"] == pytest.approx(0.55)
+            assert quote["no_ask"] == pytest.approx(0.59)
+            assert quote["spread"] == pytest.approx(0.04)
+            assert quote["ticker"] == "KXFED-27JAN-C25"
+            # Held-side exit price is the BID, not the midpoint (0.42 / 0.57)
+            assert get_live_share_price("KXFED-27JAN-C25", "YES")[0] == pytest.approx(0.40)
+            assert get_live_share_price("KXFED-27JAN-C25", "NO")[0] == pytest.approx(0.55)
+
+    def test_ranking_quality_before_maturity(self):
+        # Long-dated but much stronger setup outranks short-dated weaker one
+        strong_long = self._strict_market(
+            "KXFED-27DEC-C25", "KXFED", title="Fed cut by Dec?",
+            expected_expiration_time=_iso_hours_from_now(24 * 300),
+            close_time=_iso_hours_from_now(24 * 300),
+            volume_24h_fp="400000", oneDayPriceChange=0.06, oneWeekPriceChange=0.09)
+        weak_short = self._strict_market(
+            "KXCPIYOY-27JAN-T3", "KXCPIYOY", title="CPI above 3%?",
+            expected_expiration_time=_iso_hours_from_now(24),
+            close_time=_iso_hours_from_now(24),
+            volume_24h_fp="20000", oneDayPriceChange=0.016, oneWeekPriceChange=0.026)
+        with patch("bot.polymarket_engine._enrich_candidates_with_candles"), \
+             patch("bot.polymarket_engine.fetch_raw_kalshi_markets",
+                   return_value=[weak_short, strong_long]):
+            _msg, picks = scan_kalshi_signals(limit=5, min_confidence=65, user_id=777204)
+        assert [p.market_id for p in picks] == ["KXFED-27DEC-C25", "KXCPIYOY-27JAN-T3"]
+        assert picks[0].confidence > picks[1].confidence
+
+    def test_fade_rejected_when_no_ask_already_expensive(self):
+        # YES already at 0.70 after rising: NO ask 0.30 is below the 38c floor
+        sports = self._strict_market(
+            "KXNFLGAME-26DEC14KCBUF-KC", "KXNFLGAME", title="Kansas City wins",
+            category="Sports",
+            expected_expiration_time=_iso_hours_from_now(12),
+            close_time=_iso_hours_from_now(57),
+            yes_bid_dollars="0.7000", yes_ask_dollars="0.7100",
+            oneDayPriceChange=0.08, oneWeekPriceChange=0.10)
+        sports["yes_sub_title"] = "Kansas City"
+        assert evaluate_kalshi_market(sports, check_crypto_live=False) is None

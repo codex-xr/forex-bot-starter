@@ -101,6 +101,12 @@ _GOAT_FUNDED_1DAY_GAME_SERIES: frozenset[str] = frozenset({
     "KXNCAAFGAME", "KXEUROLEAGUEGAME", "KXEUROCUPGAME", "KXLMPGAME", "KXT20MATCH",
 })
 
+# Verified single-game/match series (1-day set plus other verified game series).
+# Sports futures are NOT in here: they may not fill the 1-day sports quota.
+_GOAT_FUNDED_VERIFIED_GAME_SERIES: frozenset[str] = _GOAT_FUNDED_1DAY_GAME_SERIES | frozenset({
+    "KXKLSGAME", "KXSWISSLEAGUEGAME", "KXROMLNBMGAME",
+})
+
 # High-liquidity Goat Funded series scanned on default `/poly` & `/kalshi`
 # (23 focused series: 1-day Goat Funded Sports matchups FIRST + shortest-maturity verified Non-Sports)
 _DEFAULT_GOAT_FUNDED_SCAN_SERIES: tuple[str, ...] = (
@@ -330,22 +336,31 @@ def _signal_maturity_tier(sig: "PolymarketSignal", now_ts: float | None = None) 
     return _days_to_maturity_tier(days_left)
 
 
-def _is_goat_funded_series_allowed(raw: dict, query: str = "") -> bool:
+def _is_goat_funded_series_allowed(
+    raw: dict,
+    query: str = "",
+    allow_unverified: bool = False,
+    enforce_whitelist: bool = False,
+) -> bool:
     """
     Strictly enforce Goat Funded Predictions catalog compatibility:
     - Live 1-day matchup series (`_GOAT_FUNDED_1DAY_GAME_SERIES`) are allowed strictly when
-      maturing within 0.75h..36.0h (~1 day), blocking 3-7d ahead unsynced games and stale games.
-    - All other live Kalshi API rows (`_live_kalshi_feed=True`) must belong to `_GOAT_FUNDED_VERIFIED_SERIES`
-      (and verified sub-events for partial series) unless the user explicitly searched a niche query.
-    - Always exclude parlays and non-Goat-Funded micro-series (`KXBTC15M`, `KXHIGH*`, `KXRT`, etc.).
+      maturing within 3.25h..36.0h (~1 day), blocking multi-day unsynced games and stale games.
+    - All other live Kalshi API rows (`_live_kalshi_feed=True`) must belong to
+      `_GOAT_FUNDED_VERIFIED_SERIES` (and verified sub-events for partial series).
+    - A custom query NEVER bypasses the whitelist. Non-whitelisted markets are only
+      allowed when the caller explicitly passes `allow_unverified=True`, and such
+      signals must be labelled not Goat-verified.
+    - `enforce_whitelist=True` applies the verified-series check even to rows without
+      the live-feed flag (used for custom-query scans).
+    - Always exclude parlays; exclude non-Goat micro-series unless allow_unverified.
     """
     tick_u = str(raw.get("ticker") or raw.get("id") or "").upper()
     ev_u = str(raw.get("event_ticker") or "").upper()
     ser_u = _extract_series_prefix(raw)
     if tick_u.startswith("KXMVECROSS") or raw.get("mve_collection_ticker"):
         return False
-    q_low = query.strip().lower()
-    if any(k in q_low for k in ("weather", "temperature", "rain", "snow", "climate", "rotten", "mention", "15m")):
+    if allow_unverified:
         return True
     if (
         tick_u.startswith(_NON_GOAT_FUNDED_PREFIXES)
@@ -353,7 +368,7 @@ def _is_goat_funded_series_allowed(raw: dict, query: str = "") -> bool:
         or ser_u.startswith(_NON_GOAT_FUNDED_PREFIXES)
     ):
         return False
-    if raw.get("_live_kalshi_feed"):
+    if raw.get("_live_kalshi_feed") or enforce_whitelist:
         if ser_u in _GOAT_FUNDED_1DAY_GAME_SERIES:
             mat_ts = _extract_true_maturity_ts(raw)
             if mat_ts is None:
@@ -415,9 +430,11 @@ def _resolve_section_key(query: str) -> str | None:
 
 # Cache recent signals and short-lived Kalshi feeds
 _RECENT_SIGNALS_BY_USER: dict[str, list["PolymarketSignal"]] = {}
+_RECENT_SIGNALS_TS_BY_USER: dict[str, float] = {}
+_CACHED_SIGNAL_MAX_AGE_SEC = 900.0  # 15 minutes
 _SIGNALS_BY_MARKET_ID: dict[str, "PolymarketSignal"] = {}
 _SIGNALS_TS_BY_MARKET_ID: dict[str, float] = {}
-_MARKET_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_MARKET_CACHE: dict[str, tuple] = {}  # key -> (ts, markets, fetch_report)
 _CANDLE_MOM_CACHE: dict[str, tuple[float, tuple[float, float, float]]] = {}
 _CRYPTO_SPOT_CACHE: dict[str, tuple[float, tuple[str, float, float, float] | None]] = {}
 
@@ -617,10 +634,10 @@ class PolymarketSignal:
     category: str
     action: str          # "BUY YES" or "BUY NO"
     side: str            # "YES" or "NO"
-    confidence: int      # 65 - 94 (%)
-    entry_price: float   # 0.01 - 0.99 ($)
-    fair_price: float    # 0.01 - 0.99 ($)
-    edge_pct: float      # Fair probability minus implied probability (%)
+    confidence: int      # Setup score 65-94 (field name kept for compatibility; NOT a win probability)
+    entry_price: float   # Ask price for the chosen side, 0.01 - 0.99 ($)
+    fair_price: float    # Kept for compatibility; always == entry_price (no modelled fair value)
+    edge_pct: float      # Kept for compatibility; always 0.0 (no invented edge)
     tp1: float           # Target 1 share price ($)
     tp2: float           # Target 2 share price ($)
     sl: float            # Stop loss share price ($)
@@ -638,6 +655,11 @@ class PolymarketSignal:
     series_ticker: str = ""
     series_title: str = ""
     option_label: str = ""
+    bid_price: float = 0.0    # Bid for the chosen side at signal time
+    ask_price: float = 0.0    # Ask for the chosen side at signal time (== entry_price)
+    spread: float = 0.0       # YES book spread at signal time
+    goat_verified: bool = True
+    signal_ts: float = 0.0    # Unix time the signal was generated (0 = unknown/legacy = stale)
 
     @property
     def url(self) -> str:
@@ -683,7 +705,6 @@ class PolymarketSignal:
         safe_ticker = html.escape(self.market_id)
 
         entry_cents = self.entry_price * 100.0
-        fair_cents = self.fair_price * 100.0
         tp1_cents = self.tp1 * 100.0
         tp2_cents = self.tp2 * 100.0
         sl_cents = self.sl * 100.0
@@ -698,15 +719,19 @@ class PolymarketSignal:
         side_emoji = "🟢" if self.side == "YES" else "🔴"
 
         safe_url = html.escape(self.url, quote=True)
+        search_label = (
+            "Search on Goat Funded:" if self.goat_verified
+            else "Search on Kalshi (NOT Goat-verified):"
+        )
         if safe_opt and raw_opt.lower() != display_event.lower():
             location_lines = (
-                f"🔍 <b>Search on Goat Funded:</b> <a href=\"{safe_url}\">{safe_event} ↗</a>\n"
+                f"🔍 <b>{search_label}</b> <a href=\"{safe_url}\">{safe_event} ↗</a>\n"
                 f"📌 <b>Option:</b> <code>{safe_opt}</code>\n"
             )
             action_line = f"🎯 <b>Action:</b> {side_emoji} <b>{html.escape(self.action)}</b> on <code>{safe_opt}</code>\n"
         else:
             location_lines = (
-                f"🔍 <b>Search on Goat Funded:</b> <a href=\"{safe_url}\">{safe_event} ↗</a>\n"
+                f"🔍 <b>{search_label}</b> <a href=\"{safe_url}\">{safe_event} ↗</a>\n"
             )
             action_line = f"🎯 <b>Action:</b> {side_emoji} <b>{html.escape(self.action)}</b>\n"
 
@@ -728,15 +753,14 @@ class PolymarketSignal:
                 maturity_line = f"⏳ <b>Matures In:</b> <code>~{int(round(hrs_left / 24.0))}d</code> <i>(Swing / Cash Out at TP1)</i>\n"
 
         return (
-            f"🔮 <b>KALSHI SIGNAL {idx_prefix}— <code>{self.confidence}%</code> CONFIDENCE</b> <i>(Setup Score)</i>\n"
+            f"🔮 <b>KALSHI SIGNAL {idx_prefix}— Setup score <code>{self.confidence}/100</code></b> <i>— not a win probability</i>\n"
             f"{location_lines}"
             f"{league_line}"
             f"🏷️ Category: <b>{safe_cat}</b> | 🎫 Ticker: <code>{safe_ticker}</code>\n"
             f"💧 24h Contracts: <code>{self.volume_24h:,.0f}</code> | 📊 Open Interest: <code>{self.liquidity:,.0f}</code>\n"
             f"{maturity_line}"
             f"{action_line}"
-            f"💵 <b>Entry Price:</b> <code>{entry_cents:.1f}¢</code> (~<b>{entry_cents:.0f}% Market Odds</b> | <code>${self.entry_price:.3f}</code>)\n"
-            f"🎯 <b>Target Value:</b> <code>{fair_cents:.1f}¢</code> (<b>+{self.edge_pct:.1f}% Setup Edge</b>)\n"
+            f"💵 <b>Entry Price (ask):</b> <code>{entry_cents:.1f}¢</code> (~<b>{entry_cents:.0f}% implied odds</b> | <code>${self.entry_price:.3f}</code>)\n"
             f"📈 <b>TP 1 (Cash-Out):</b> <code>{tp1_cents:.1f}¢</code> (<b>+{self.tp1_roi_pct:.1f}%</b> | <code>+${tp1_profit:.2f}</code> on ${bet_size:g})\n"
             f"🚀 <b>TP 2 (Runner):</b> <code>{tp2_cents:.1f}¢</code> (<b>+{self.tp2_roi_pct:.1f}%</b> | <code>+${tp2_profit:.2f}</code> on ${bet_size:g})\n"
             f"🏆 <b>Hold to Finish ($1.00):</b> <b>+{win_roi_pct:.0f}%</b> (<code>+${win_profit:.2f}</code> profit)\n"
@@ -748,13 +772,26 @@ class PolymarketSignal:
 KalshiSignal = PolymarketSignal
 
 
+def _contains_keyword(text: str, keywords) -> bool:
+    """Word-boundary keyword match: 'eth' must not match 'whether', 'sol' not 'solution'."""
+    low = str(text or "").lower()
+    for kw in keywords:
+        k = str(kw).strip().lower()
+        if not k:
+            continue
+        if re.search(r"(?<![a-z0-9])" + re.escape(k) + r"(?![a-z0-9])", low):
+            return True
+    return False
+
+
 def _detect_category(question: str, raw_market: dict) -> str:
     ev_title = str(raw_market.get("_event_title") or "").strip()
     ticker = str(raw_market.get("ticker") or raw_market.get("id") or "").upper()
-    q_combined = f"{question} {ev_title} {ticker}".lower()
+    # Word keywords match on prose only (word boundaries); ticker signals use prefixes.
+    q_text = f"{question} {ev_title}".lower()
 
-    if ticker.startswith(("KXRT", "KXOSCAR", "KXEMMY", "KXGRAMMY", "KXBOX", "KXMENTION")) or any(
-        k in q_combined for k in ("rotten tomatoes", "box office", "best picture", "grammy", "emmy", "oscar winner")
+    if ticker.startswith(("KXRT", "KXOSCAR", "KXEMMY", "KXGRAMMY", "KXBOX", "KXMENTION")) or _contains_keyword(
+        q_text, ("rotten tomatoes", "box office", "best picture", "grammy", "emmy", "oscar winner")
     ):
         return "Entertainment"
 
@@ -772,17 +809,29 @@ def _detect_category(question: str, raw_market: dict) -> str:
             return "Science & Tech"
         return cat_field
 
-    if any(k in q_combined for k in ("bitcoin", "btc", "ethereum", "eth", "solana", "sol", "crypto", "xrp", "doge", "satoshi", "kxbtc", "kxeth", "kxsol")):
+    if ticker.startswith(("KXBTC", "KXETH", "KXSOL", "KXXRP", "KXDOGE")) or _contains_keyword(
+        q_text, ("bitcoin", "btc", "ethereum", "eth", "solana", "sol", "crypto", "xrp", "doge", "satoshi")
+    ):
         return "Crypto"
-    if any(k in q_combined for k in ("vs", "nba", "nfl", "ncaa", "premier league", "ufc", "champions league", "touchdown", "rebounds", "heisman", "kxnfl", "kxnba", "kxncaa", "kxepl", "kxnhl", "kxmlb")):
+    if ticker.startswith(("KXNFL", "KXNBA", "KXNCAA", "KXEPL", "KXNHL", "KXMLB", "KXUFC", "KXT20", "KXLMP", "KXEUROLEAGUE", "KXPREMIERLEAGUE", "KXLALIGA", "KXSERIEA", "KXUCL", "KXSB")) or _contains_keyword(
+        q_text, ("vs", "nba", "nfl", "ncaa", "premier league", "ufc", "champions league", "touchdown", "rebounds", "heisman")
+    ):
         return "Sports"
-    if any(k in q_combined for k in ("trump", "election", "president", "senate", "congress", "governor", "prime minister", "tariffs", "executive order", "kxeo", "kxpres")):
+    if ticker.startswith(("KXEO", "KXPRES", "KXTRUMP", "KXSENATE", "RSENATE")) or _contains_keyword(
+        q_text, ("trump", "election", "president", "senate", "congress", "governor", "prime minister", "tariff", "tariffs", "executive order")
+    ):
         return "Politics"
-    if any(k in q_combined for k in ("fed", "interest rate", "inflation", "cpi", "recession", "gdp", "s&p", "nasdaq", "kxcpi", "kxfed", "kxinx", "kxgdp")):
+    if ticker.startswith(("KXCPI", "KXFED", "KXINX", "KXGDP", "KXRATECUT", "KXNASDAQ", "KXGOLD", "KXWTI")) or _contains_keyword(
+        q_text, ("fed", "federal reserve", "interest rate", "rate cut", "inflation", "cpi", "recession", "gdp", "s&p", "nasdaq", "gold", "oil")
+    ):
         return "Economics & Macro"
-    if any(k in q_combined for k in ("temperature", "rain", "snow", "kxhigh", "kxlow", "weather")):
+    if ticker.startswith(("KXHIGH", "KXLOW", "KXRAIN", "KXSNOW")) or _contains_keyword(
+        q_text, ("temperature", "rain", "snow", "weather")
+    ):
         return "Weather & Climate"
-    if any(k in q_combined for k in ("anthropic", "openai", "openrouter", "chatgpt", "claude", "spacex", "kxanthshare", "kxopenshare")):
+    if ticker.startswith(("KXANTHSHARE", "KXOPENSHARE", "KXLLM", "KXTOPAI", "KXAI")) or _contains_keyword(
+        q_text, ("anthropic", "openai", "openrouter", "chatgpt", "claude", "spacex")
+    ):
         return "Science & Tech"
     return "Trending Events"
 
@@ -971,62 +1020,113 @@ def _get_crypto_spot_bias(
     return None, ""
 
 
-def _fetch_kalshi_markets_window(min_ts: int, max_ts: int, limit: int = 1000) -> list[dict]:
-    """Fetch single-event Kalshi markets within a close window (excludes multi-leg parlays)."""
-    try:
-        resp = requests.get(
-            KALSHI_MARKETS_URL,
-            params={
-                "status": "open",
-                "mve_filter": "exclude",
-                "min_close_ts": min_ts,
-                "max_close_ts": max_ts,
-                "limit": limit,
-            },
-            headers=_REQ_HEADERS,
-            timeout=6.0,
-        )
-        if resp.status_code == 200:
-            return resp.json().get("markets", []) or []
-    except Exception as exc:
-        print(f"[KalshiEngine] Window fetch error: {exc}")
-    return []
+def _record_fetch_failure(report: dict | None, label: str) -> None:
+    """Record a failed series/category fetch into a scan report (never silent)."""
+    if report is None:
+        return
+    key = "failed_series" if label and label != "all" else "failed_categories"
+    bucket = report.setdefault(key, [])
+    if label not in bucket:
+        bucket.append(label)
+    report["complete"] = False
 
 
-def _fetch_kalshi_series_markets(series_ticker: str, limit: int = 100) -> list[dict]:
-    """Fetch open markets for a specific Kalshi series ticker."""
-    try:
-        resp = requests.get(
-            KALSHI_MARKETS_URL,
-            params={"status": "open", "series_ticker": series_ticker, "limit": limit},
-            headers=_REQ_HEADERS,
-            timeout=5.0,
-        )
-        if resp.status_code == 200:
-            rows = resp.json().get("markets", []) or []
-            for row in rows:
-                row.setdefault("_series_ticker", series_ticker)
-            return rows
-    except Exception as exc:
-        print(f"[KalshiEngine] Series fetch error ({series_ticker}): {exc}")
-    return []
+def _fetch_kalshi_markets_window(
+    min_ts: int, max_ts: int, limit: int = 1000, report: dict | None = None
+) -> list[dict]:
+    """Fetch single-event Kalshi markets within a close window (excludes multi-leg parlays).
 
-
-def _fetch_kalshi_events_with_markets(limit: int = 200, series_ticker: str = "") -> list[dict]:
-    """Fetch open Kalshi events carrying category/title metadata plus nested markets."""
+    Follows the API cursor for up to 4 pages when one is provided.
+    """
     out: list[dict] = []
-    params: dict[str, object] = {"status": "open", "with_nested_markets": "true", "limit": limit}
-    if series_ticker:
-        params["series_ticker"] = series_ticker
-    try:
-        resp = _kalshi_http_get(
-            KALSHI_EVENTS_URL,
-            params=params,
-            headers=_REQ_HEADERS,
-            timeout=4.0,
-        )
-        if resp.status_code == 200:
-            for ev in resp.json().get("events", []) or []:
+    cursor = ""
+    for _page in range(4):
+        params: dict[str, object] = {
+            "status": "open",
+            "mve_filter": "exclude",
+            "min_close_ts": min_ts,
+            "max_close_ts": max_ts,
+            "limit": limit,
+        }
+        if cursor:
+            params["cursor"] = cursor
+        try:
+            resp = _kalshi_http_get(KALSHI_MARKETS_URL, params=params, headers=_REQ_HEADERS, timeout=6.0)
+            if resp.status_code != 200:
+                _record_fetch_failure(report, "markets_window")
+                break
+            payload = resp.json()
+            out.extend(payload.get("markets", []) or [])
+            cursor = str(payload.get("cursor") or "")
+            if not cursor:
+                break
+        except Exception as exc:
+            print(f"[KalshiEngine] Window fetch error: {exc}")
+            _record_fetch_failure(report, "markets_window")
+            break
+    return out
+
+
+def _fetch_kalshi_series_markets(
+    series_ticker: str, limit: int = 200, report: dict | None = None
+) -> list[dict]:
+    """Fetch open markets for a specific Kalshi series ticker (cursor-paginated, max 4 pages)."""
+    out: list[dict] = []
+    cursor = ""
+    for _page in range(4):
+        params: dict[str, object] = {"status": "open", "series_ticker": series_ticker, "limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        try:
+            resp = _kalshi_http_get(KALSHI_MARKETS_URL, params=params, headers=_REQ_HEADERS, timeout=5.0)
+            if resp.status_code != 200:
+                _record_fetch_failure(report, series_ticker)
+                break
+            payload = resp.json()
+            rows = payload.get("markets", []) or []
+            for row in rows:
+                if isinstance(row, dict):
+                    row.setdefault("_series_ticker", series_ticker)
+                    out.append(row)
+            cursor = str(payload.get("cursor") or "")
+            if not cursor:
+                break
+        except Exception as exc:
+            print(f"[KalshiEngine] Series fetch error ({series_ticker}): {exc}")
+            _record_fetch_failure(report, series_ticker)
+            break
+    return out
+
+
+def _fetch_kalshi_events_with_markets(
+    limit: int = 200, series_ticker: str = "", report: dict | None = None
+) -> list[dict]:
+    """Fetch open Kalshi events carrying category/title metadata plus nested markets.
+
+    Follows the API cursor for up to 4 pages when one is provided. Non-200
+    responses and exceptions are recorded into `report` instead of silently
+    looking like an empty series.
+    """
+    out: list[dict] = []
+    cursor = ""
+    for _page in range(4):
+        params: dict[str, object] = {"status": "open", "with_nested_markets": "true", "limit": limit}
+        if series_ticker:
+            params["series_ticker"] = series_ticker
+        if cursor:
+            params["cursor"] = cursor
+        try:
+            resp = _kalshi_http_get(
+                KALSHI_EVENTS_URL,
+                params=params,
+                headers=_REQ_HEADERS,
+                timeout=4.0,
+            )
+            if resp.status_code != 200:
+                _record_fetch_failure(report, series_ticker or "all")
+                break
+            payload = resp.json()
+            for ev in payload.get("events", []) or []:
                 if not isinstance(ev, dict):
                     continue
                 ev_title = _strip_market_md(str(ev.get("title") or "").strip())
@@ -1042,51 +1142,73 @@ def _fetch_kalshi_events_with_markets(limit: int = 200, series_ticker: str = "")
                     if ev_series:
                         m_copy["_series_ticker"] = ev_series
                     out.append(m_copy)
-    except Exception as exc:
-        label = series_ticker or "all"
-        print(f"[KalshiEngine] Events fetch error ({label}): {exc}")
+            cursor = str(payload.get("cursor") or "")
+            if not cursor:
+                break
+        except Exception as exc:
+            label = series_ticker or "all"
+            print(f"[KalshiEngine] Events fetch error ({label}): {exc}")
+            _record_fetch_failure(report, label)
+            break
     return out
 
 
-def _fetch_kalshi_series_events(series_ticker: str, limit: int = 25) -> list[dict]:
+def _fetch_kalshi_series_events(
+    series_ticker: str, limit: int = 50, report: dict | None = None
+) -> list[dict]:
     """Fetch open events + nested markets for a series so event titles match Goat Funded."""
-    return _fetch_kalshi_events_with_markets(limit=limit, series_ticker=series_ticker)
+    return _fetch_kalshi_events_with_markets(limit=limit, series_ticker=series_ticker, report=report)
 
 
-def fetch_raw_kalshi_markets(limit: int = 100, query: str = "") -> list[dict]:
+def fetch_raw_kalshi_markets(
+    limit: int = 100,
+    query: str = "",
+    allow_unverified: bool = False,
+    report: dict | None = None,
+) -> list[dict]:
     """
-    Concurrently fetches live, open Kalshi markets strictly from Goat Funded's verified
-    108-series catalog (using pooled TLS connections) so 100% of returned signals exist in Goat Funded.
+    Concurrently fetches live, open Kalshi markets from Goat Funded's verified
+    series catalog (using pooled TLS connections). Fetch failures per
+    series/category are recorded into `report` (complete=False) rather than
+    silently producing a partial universe. `allow_unverified` only widens the
+    fetch sweep; whitelist enforcement happens in the scan layer.
     """
     clean_q = query.strip().lower()
-    cache_key = f"kalshi:{limit}:{clean_q}"
+    cache_key = f"kalshi:{limit}:{clean_q}:{int(bool(allow_unverified))}"
     now = time.time()
     if cache_key in _MARKET_CACHE:
-        ts, cached_list = _MARKET_CACHE[cache_key]
+        cached_entry = _MARKET_CACHE[cache_key]
+        ts, cached_list = cached_entry[0], cached_entry[1]
         if now - ts < 20.0 and cached_list:
+            if report is not None and len(cached_entry) > 2 and isinstance(cached_entry[2], dict):
+                for k in ("complete", "failed_series", "failed_categories"):
+                    if k in cached_entry[2]:
+                        report[k] = list(cached_entry[2][k]) if isinstance(cached_entry[2][k], list) else cached_entry[2][k]
             return cached_list
 
     section_key = _resolve_section_key(clean_q)
     if not section_key and clean_q:
         for sec_k, (_, _, kw_list) in _SECTION_TAG_MAP.items():
-            if any(clean_q in kw or kw in clean_q for kw in kw_list):
+            if _contains_keyword(clean_q, kw_list) or clean_q in kw_list:
                 section_key = sec_k
                 break
 
     tasks: list[tuple] = []
     if section_key and section_key in _SECTION_TAG_MAP:
         for series_ticker in _SECTION_TAG_MAP[section_key][0]:
-            tasks.append((_fetch_kalshi_series_events, series_ticker, 18))
+            tasks.append((_fetch_kalshi_series_events, series_ticker, 50, report))
         if section_key == "weather":
-            tasks.append((_fetch_kalshi_events_with_markets, 120))
+            tasks.append((_fetch_kalshi_events_with_markets, 200, "", report))
     elif clean_q:
-        # Custom keyword search (e.g. '/poly buffalo', '/poly oscar'): sweep curated series + open events
+        # Custom keyword search (e.g. '/poly buffalo'): sweep curated verified
+        # series plus open events for coverage; the scan layer enforces the
+        # Goat whitelist on everything returned unless allow_unverified.
         for flagship_series in _DEFAULT_GOAT_FUNDED_SCAN_SERIES:
-            tasks.append((_fetch_kalshi_series_events, flagship_series, 15))
-        tasks.append((_fetch_kalshi_events_with_markets, 150))
+            tasks.append((_fetch_kalshi_series_events, flagship_series, 50, report))
+        tasks.append((_fetch_kalshi_events_with_markets, 200, "", report))
     else:
         for flagship_series in _DEFAULT_GOAT_FUNDED_SCAN_SERIES:
-            tasks.append((_fetch_kalshi_series_events, flagship_series, 15))
+            tasks.append((_fetch_kalshi_series_events, flagship_series, 50, report))
 
     raw_batches: list[list[dict]] = []
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(tasks)))) as pool:
@@ -1137,7 +1259,15 @@ def fetch_raw_kalshi_markets(limit: int = 100, query: str = "") -> list[dict]:
 
     collected = list(by_ticker.values())
     if collected:
-        _MARKET_CACHE[cache_key] = (now, collected)
+        _MARKET_CACHE[cache_key] = (
+            now,
+            collected,
+            {
+                "complete": bool(report.get("complete", True)) if report else True,
+                "failed_series": list(report.get("failed_series", [])) if report else [],
+                "failed_categories": list(report.get("failed_categories", [])) if report else [],
+            },
+        )
     return collected
 
 
@@ -1356,7 +1486,14 @@ def _extract_prices_vol_and_horizon(
     allow_relaxed: bool,
     preferred_side: str | None,
 ) -> dict | None:
-    """Normalize and validate Kalshi price, spread, volume, OI, and close horizon."""
+    """Normalize and validate Kalshi price, spread, volume, OI, and close horizon.
+
+    Strict thresholds always apply. `allow_relaxed` is accepted for backward
+    compatibility but ignored: standards are never silently lowered to fill a
+    quota. `preferred_side` does not bypass expiry/price/spread checks.
+    Entry prices are ASK prices (YES ask = ya, NO ask = 1 - yb), never midpoints.
+    """
+    allow_relaxed = False  # strict-only; parameter kept for caller compatibility
     status = str(raw.get("status") or "").strip().lower()
     if status in {"closed", "settled", "finalized", "determined", "inactive"}:
         return None
@@ -1371,71 +1508,117 @@ def _extract_prices_vol_and_horizon(
     days_to_end: float | None = None
     close_ts = 0.0
     now_ts = time.time()
-    min_secs_left = 600 if allow_relaxed else 1800
+    min_secs_left = 1800
     exp_ts = _parse_iso_ts(raw.get("expected_expiration_time") or raw.get("expiration_time"))
     cls_ts = _parse_iso_ts(raw.get("close_time") or raw.get("endDate"))
-    if not preferred_side:
-        if exp_ts is not None and exp_ts < (now_ts + min_secs_left):
+    # Expiry checks apply even when a side is explicitly preferred.
+    if exp_ts is not None and exp_ts < (now_ts + min_secs_left):
+        return None
+    if cls_ts is not None and cls_ts < (now_ts + min_secs_left):
+        return None
+
+    # Quote-age check: if the payload carries a quote/update timestamp and it
+    # is stale (>10 min) or implausibly future-dated, do not signal on it.
+    for _qkey in ("quote_time", "quote_timestamp", "last_quote_time", "quote_ts"):
+        _qval = raw.get(_qkey)
+        if _qval is None or _qval == "":
+            continue
+        _qts = _parse_iso_ts(_qval)
+        if _qts is None:
+            _qnum = _safe_float(_qval, -1.0)
+            if _qnum > 1e12:  # epoch milliseconds
+                _qnum /= 1000.0
+            _qts = _qnum if _qnum > 0 else None
+        if _qts is not None and ((now_ts - _qts) > 600.0 or (_qts - now_ts) > 600.0):
             return None
-        if cls_ts is not None and cls_ts < (now_ts + min_secs_left):
-            return None
+        break
     chosen_ts = _extract_true_maturity_ts(raw)
     if chosen_ts is not None:
         close_ts = float(chosen_ts)
         days_to_end = (close_ts - now_ts) / 86400.0
 
-    # Extract YES/NO price & spread from Kalshi bid/ask dollars (or test fallback)
+    # Extract YES/NO bid/ask from Kalshi dollars (or legacy outcomePrices fallback).
+    # Entry price for a side is its ASK: YES ask = ya, NO ask = 1 - yb.
+    # Bids (exit side): YES bid = yb, NO bid = 1 - ya.
     yb = _safe_float(raw.get("yes_bid_dollars"), -1.0)
     ya = _safe_float(raw.get("yes_ask_dollars"), -1.0)
+    yes_ask_sz = -1.0
+    no_ask_sz = -1.0
     if yb >= 0 and ya >= 0:
         if yb <= 0.02 or ya >= 0.98 or ya < yb:
             return None
-        yes_price = round((yb + ya) / 2.0, 4)
-        no_price = round(1.0 - yes_price, 4)
+        yes_bid, yes_ask = round(yb, 4), round(ya, 4)
+        no_bid, no_ask = round(1.0 - ya, 4), round(1.0 - yb, 4)
         spread = round(ya - yb, 4)
-        bid_sz = _safe_float(raw.get("yes_bid_size_fp"), -1.0)
-        ask_sz = _safe_float(raw.get("yes_ask_size_fp"), -1.0)
-        if bid_sz >= 0 and ask_sz >= 0 and max(bid_sz, ask_sz) < 5.0:
+        # Depth on the ASK side of each tradeable side. Buying NO consumes YES
+        # bids, so NO ask size falls back to yes_bid_size when not reported.
+        yes_ask_sz = _safe_float(raw.get("yes_ask_size_fp"), -1.0)
+        no_ask_sz = _safe_float(raw.get("no_ask_size_fp"), -1.0)
+        if no_ask_sz < 0:
+            no_ask_sz = _safe_float(raw.get("yes_bid_size_fp"), -1.0)
+        # If both sides' ask depth is known and neither can fill >=10 contracts, reject.
+        if yes_ask_sz >= 0 and no_ask_sz >= 0 and yes_ask_sz < 10.0 and no_ask_sz < 10.0:
             return None
     else:
         prices = _parse_json_list(raw.get("outcomePrices"))
         if len(prices) < 2:
             return None
-        yes_price = _safe_float(prices[0], -1.0)
-        no_price = _safe_float(prices[1], -1.0)
-        if not (0.01 < yes_price < 0.99 and 0.01 < no_price < 0.99):
+        yes_mid = _safe_float(prices[0], -1.0)
+        no_mid = _safe_float(prices[1], -1.0)
+        if not (0.01 < yes_mid < 0.99 and 0.01 < no_mid < 0.99):
             return None
-        best_bid = _safe_float(raw.get("bestBid"), yes_price)
-        best_ask = _safe_float(raw.get("bestAsk"), yes_price)
-        spread = abs(best_ask - best_bid)
+        best_bid = _safe_float(raw.get("bestBid"), yes_mid)
+        best_ask = _safe_float(raw.get("bestAsk"), yes_mid)
+        if best_ask < best_bid:
+            return None
+        yes_bid, yes_ask = round(best_bid, 4), round(best_ask, 4)
+        no_bid, no_ask = round(1.0 - best_ask, 4), round(1.0 - best_bid, 4)
+        spread = round(best_ask - best_bid, 4)
 
-    # Keep all signals in the high-expectancy 38c-76c sweet spot (blocks <38c cheap longshot traps)
+    yes_price = yes_ask   # entry (ask) price for YES
+    no_price = no_ask     # entry (ask) price for NO
+    yes_mid = round((yes_bid + yes_ask) / 2.0, 4)  # momentum comparisons only
+
+    # Keep all signals in the 38c-74c ask-price band (blocks <38c cheap longshot traps)
     min_p = 0.38
-    max_p = 0.76 if allow_relaxed else 0.74
+    max_p = 0.74
     if not ((min_p <= yes_price <= max_p) or (min_p <= no_price <= max_p)):
         return None
 
-    max_spread = 0.05 if allow_relaxed else 0.04
-    if spread > max_spread:
+    if spread > 0.04:
         return None
 
-    vol_24h = _safe_float(raw.get("volume_24h_fp") or raw.get("volume_24h") or raw.get("volume24hr") or raw.get("volume_fp") or 0.0)
+    # 24h volume must be 24h volume: a reported 0 must not fall through to
+    # lifetime volume (volume_fp), and lifetime volume alone does not qualify.
+    vol_24h = 0.0
+    for _vkey in ("volume_24h_fp", "volume_24h", "volume24hr"):
+        if raw.get(_vkey) is not None and raw.get(_vkey) != "":
+            vol_24h = _safe_float(raw.get(_vkey), 0.0)
+            break
     liquidity = _safe_float(raw.get("open_interest_fp") or raw.get("liquidity_dollars") or raw.get("liquidityNum") or raw.get("liquidity") or 0.0)
-    min_vol24 = 250.0 if allow_relaxed else 1500.0
-    min_liq = 300.0 if allow_relaxed else 1000.0
-    if vol_24h < min_vol24 or liquidity < min_liq:
+    if vol_24h < 1500.0 or liquidity < 1000.0:
         return None
 
+    # Momentum is YES-side price change. Track whether any real momentum data
+    # exists: the sports fade gate must not guess when it does not.
+    momentum_available = False
     if "_kalshi_mom" in raw and isinstance(raw["_kalshi_mom"], tuple):
         hour_change, day_change, week_change = raw["_kalshi_mom"]
+        momentum_available = True
     elif market_id in _CANDLE_MOM_CACHE and (time.time() - _CANDLE_MOM_CACHE[market_id][0]) < 900.0:
         hour_change, day_change, week_change = _CANDLE_MOM_CACHE[market_id][1]
+        momentum_available = True
     else:
         prev_p = _safe_float(raw.get("previous_price_dollars"), -1.0)
-        default_day = round(yes_price - prev_p, 4) if 0.0 < prev_p < 1.0 else 0.0
+        default_day = round(yes_mid - prev_p, 4) if 0.0 < prev_p < 1.0 else 0.0
         hour_change = _safe_float(raw.get("oneHourPriceChange"), 0.0)
         day_change = _safe_float(raw.get("oneDayPriceChange"), default_day)
         week_change = _safe_float(raw.get("oneWeekPriceChange"), 0.0)
+        momentum_available = (
+            any(raw.get(k) is not None for k in
+                ("oneHourPriceChange", "oneDayPriceChange", "oneWeekPriceChange"))
+            or 0.0 < prev_p < 1.0
+        )
 
     # Prop-firm horizon limit: never trap funds in 2045/2099 contracts, while allowing
     # Kalshi's 1-3yr administrative contingency close_time on verified Goat Funded futures/awards.
@@ -1443,16 +1626,21 @@ def _extract_prices_vol_and_horizon(
     if ser_pref in _GOAT_FUNDED_VERIFIED_SERIES or ser_pref in _GOAT_FUNDED_1DAY_GAME_SERIES:
         max_days = 1150.0
     else:
-        cat_hint = _detect_category(str(raw.get("title") or raw.get("question") or ""), raw)
-        max_days = (180.0 if cat_hint != "Sports" else 90.0) if allow_relaxed else 45.0
-    if not preferred_side and days_to_end is not None and days_to_end > max_days:
-        if not (days_to_end <= 210.0 and abs(day_change) >= 0.05):
-            return None
+        max_days = 45.0
+    if days_to_end is not None and days_to_end > max_days:
+        return None
 
     return {
         "market_id": market_id,
         "yes_price": yes_price,
         "no_price": no_price,
+        "yes_bid": yes_bid,
+        "yes_ask": yes_ask,
+        "no_bid": no_bid,
+        "no_ask": no_ask,
+        "yes_ask_size": yes_ask_sz,
+        "no_ask_size": no_ask_sz,
+        "momentum_available": momentum_available,
         "spread": spread,
         "vol_24h": vol_24h,
         "liquidity": liquidity,
@@ -1474,9 +1662,14 @@ def evaluate_kalshi_market(
     allow_novelty: bool = False,
 ) -> PolymarketSignal | None:
     """
-    Scores a Kalshi market contract and returns a signal with Confidence %,
-    Entry price, Fair value, TP1, TP2, and Stop Loss tuned for prediction prop rules.
+    Scores a Kalshi market contract and returns a signal with a setup score
+    (stored in `confidence` for compatibility; not a win probability), ask
+    entry price, TP1, TP2, and Stop Loss. No fair value/edge is modelled:
+    fair_price == entry_price and edge_pct == 0. `allow_relaxed` is accepted
+    for compatibility but ignored (strict-only). Sports picks are true fades:
+    BUY NO only into rising YES hype, with known near-term maturity.
     """
+    allow_relaxed = False
     question, ev_title, group_item, option_label = _build_clean_kalshi_question(raw)
     if not question:
         return None
@@ -1499,9 +1692,20 @@ def evaluate_kalshi_market(
     max_p = norm["max_p"]
 
     category = _detect_category(question, raw)
-    if not allow_novelty and not preferred_side and category == "Entertainment":
+    if not allow_novelty and category == "Entertainment":
         return None
     strike_type = str(raw.get("strike_type") or "").strip().lower()
+
+    # Sports maturity gate: unknown maturity never passes, and long-dated
+    # sports futures cannot masquerade as 1-day picks. Verified single-game
+    # series get up to 7 days; everything else sports must mature within 2.
+    if category == "Sports":
+        if days_to_end is None or days_to_end <= 0:
+            return None
+        ser_pref = _extract_series_prefix(raw)
+        max_sports_days = 7.0 if ser_pref in _GOAT_FUNDED_VERIFIED_GAME_SERIES else 2.0
+        if days_to_end > max_sports_days:
+            return None
 
     vol_liq_ratio = vol_24h / max(liquidity, 1000.0)
     if vol_liq_ratio >= 1.5:
@@ -1539,93 +1743,96 @@ def evaluate_kalshi_market(
         return crypto_side, crypto_reason
 
     passing_candidates: list[dict] = []
-    for side_cand, p_cand, h_mom, d_mom, w_mom in (
-        ("YES", yes_price, hour_change, day_change, week_change),
-        ("NO", no_price, -hour_change, -day_change, -week_change),
+    for side_cand, p_cand, bid_cand, ask_sz_cand, h_mom, d_mom, w_mom in (
+        ("YES", yes_price, norm["yes_bid"], norm["yes_ask_size"], hour_change, day_change, week_change),
+        ("NO", no_price, norm["no_bid"], norm["no_ask_size"], -hour_change, -day_change, -week_change),
     ):
         if pref and side_cand != pref:
             continue
         if p_cand < min_p or p_cand > max_p:
             continue
-        # Historically, retail hype pushes Sports YES into heavy negative expectancy (3/25 wins);
-        # restrict automated Sports signals to sharp NO fades unless explicitly requested.
+        # Ask-side depth: if reported and under 10 contracts, this side cannot fill.
+        if ask_sz_cand is not None and ask_sz_cand >= 0 and ask_sz_cand < 10.0:
+            continue
+        # Automated sports signals are BUY NO fades only (explicit YES override allowed).
         if category == "Sports" and side_cand == "YES" and pref != "YES":
             continue
 
-        if not allow_relaxed:
+        cand_reasons: list[str] = [vol_reason]
+        score = 52.0 + vol_bonus
+        is_sports_fade = category == "Sports" and side_cand == "NO"
+
+        if is_sports_fade:
+            # TRUE FADE: buy NO while YES has recently risen (hype), while the
+            # NO ask is still in the 38-74c band (checked above) — i.e. before
+            # a YES collapse makes NO expensive. This deliberately does NOT
+            # require NO momentum to already be up. No momentum data = no fade.
+            if not norm["momentum_available"]:
+                continue
+            yes_risen = day_change >= 0.015 or hour_change >= 0.01 or week_change >= 0.025
+            if not yes_risen:
+                continue
+            if day_change <= -0.01 or hour_change <= -0.025:
+                continue  # YES already collapsing; the fade entry is gone
+            fade_strength = max(day_change, week_change / 2.0, hour_change)
+            score += 8.0 + min(9.0, fade_strength * 100.0)
+            if hour_change >= 0.01:
+                score += 2.5
+            cand_reasons.insert(
+                0,
+                f"Fade: buying NO into rising YES hype "
+                f"(YES {day_change * 100:+.1f}¢ 24h / {week_change * 100:+.1f}¢ 7d)",
+            )
+        else:
+            # Momentum path (non-sports, or explicit sports YES override).
             if h_mom <= -0.025:
                 continue
             if d_mom < -0.01 or w_mom < -0.02:
                 continue
             if group_item and side_cand == "NO" and d_mom < 0.025:
                 continue
-        else:
-            if h_mom <= -0.04 or d_mom < -0.025 or w_mom < -0.04:
-                continue
 
-        cand_reasons: list[str] = [vol_reason]
-        score = 52.0 + vol_bonus
-
-        if 0.52 <= p_cand <= max_p:
-            c_side, _ = _ensure_crypto_bias()
-            has_leader_mom = (d_mom >= 0.015 or w_mom >= 0.025)
-            has_relaxed_mom = (
-                d_mom >= 0.008
-                or w_mom >= 0.015
-                or vol_24h >= 15000
-                or (category != "Sports" and (d_mom >= 0.003 or w_mom >= 0.005 or vol_24h >= 1000))
-            )
-            has_crypto_edge = (c_side == side_cand)
-            if not allow_relaxed and not (has_leader_mom or has_crypto_edge):
-                continue
-            if allow_relaxed and not (has_relaxed_mom or has_crypto_edge):
-                continue
-            score += 8.0
-            cand_reasons.append(f"Momentum leader ({p_cand * 100:.0f}¢) with orderbook support")
-        else:
-            if d_mom >= 0.025 and w_mom >= 0.02:
-                score += 7.0
-                cand_reasons.append(f"Breakout contender surging +{d_mom * 100:.1f}¢ (24h)")
-            elif d_mom >= 0.015 and vol_24h >= 5000:
-                score += 6.5
-                cand_reasons.append(f"Breakout contender gaining +{d_mom * 100:.1f}¢ on strong volume")
-            elif allow_relaxed and vol_24h >= 1000 and (d_mom >= 0.003 or w_mom >= 0.005 or vol_24h >= 3000):
-                score += 4.5
-                cand_reasons.append(f"Active contender ({p_cand * 100:.0f}¢) on {vol_24h:,.0f} volume")
+            if 0.52 <= p_cand <= max_p:
+                c_side, _ = _ensure_crypto_bias()
+                has_leader_mom = (d_mom >= 0.015 or w_mom >= 0.025)
+                has_crypto_edge = (c_side == side_cand)
+                if not (has_leader_mom or has_crypto_edge):
+                    continue
+                score += 8.0
+                cand_reasons.append(f"Momentum leader ({p_cand * 100:.0f}¢ ask)")
             else:
-                continue
+                if d_mom >= 0.025 and w_mom >= 0.02:
+                    score += 7.0
+                    cand_reasons.append(f"Momentum breakout contender surging +{d_mom * 100:.1f}¢ (24h)")
+                elif d_mom >= 0.015 and vol_24h >= 5000:
+                    score += 6.5
+                    cand_reasons.append(f"Momentum breakout contender gaining +{d_mom * 100:.1f}¢ on strong volume")
+                else:
+                    continue
 
-        if d_mom >= 0.02:
-            score += min(9.0, d_mom * 100.0)
-            if f"+{d_mom * 100:.1f}¢" not in " ".join(cand_reasons):
-                cand_reasons.append(f"{side_cand} odds surging +{d_mom * 100:.1f}¢ (24h)")
-        elif d_mom >= 0.005:
-            score += 2.5
-
-        if h_mom >= 0.015:
-            score += 2.5
-
-        if w_mom >= 0.04:
-            score += min(6.0, w_mom * 50.0)
-            cand_reasons.append(f"7d trend +{w_mom * 100:.1f}¢")
-        elif w_mom >= 0.005:
-            score += 2.0
-
-        if days_to_end is not None:
-            if 0.0 < days_to_end <= 1.5:
-                hrs_left = max(1, int(round(days_to_end * 24.0)))
-                score += 6.5
-                cand_reasons.append(f"1-day fast maturity (~{hrs_left}h left)")
-            elif 1.5 < days_to_end <= 7.0:
-                score += 4.0
-                cand_reasons.append(f"Fast resolution ({max(1, int(round(days_to_end)))}d left)")
-            elif 7.0 < days_to_end <= 14.0:
+            if d_mom >= 0.02:
+                score += min(9.0, d_mom * 100.0)
+                if f"+{d_mom * 100:.1f}¢" not in " ".join(cand_reasons):
+                    cand_reasons.append(f"{side_cand} odds surging +{d_mom * 100:.1f}¢ (24h)")
+            elif d_mom >= 0.005:
                 score += 2.5
-                cand_reasons.append(f"Short-term maturity ({int(round(days_to_end))}d left)")
-            elif 14.0 < days_to_end <= 21.0:
-                score += 1.0
-            elif days_to_end > 45.0:
-                score -= 2.5
+
+            if h_mom >= 0.015:
+                score += 2.5
+
+            if w_mom >= 0.04:
+                score += min(6.0, w_mom * 50.0)
+                cand_reasons.append(f"7d trend +{w_mom * 100:.1f}¢")
+            elif w_mom >= 0.005:
+                score += 2.0
+
+        # Maturity is reported for context but adds NO score points: ranking
+        # uses it only as a tiebreak, so it is never double-counted.
+        if days_to_end is not None and 0.0 < days_to_end <= 1.5:
+            hrs_left = max(1, int(round(days_to_end * 24.0)))
+            cand_reasons.append(f"1-day fast maturity (~{hrs_left}h left)")
+        elif days_to_end is not None and 1.5 < days_to_end <= 14.0:
+            cand_reasons.append(f"Short-term maturity ({max(1, int(round(days_to_end)))}d left)")
 
         if spread <= 0.015 and liquidity >= 10000:
             score += 3.0
@@ -1633,7 +1840,9 @@ def evaluate_kalshi_market(
 
         passing_candidates.append({
             "side": side_cand,
-            "entry": round(p_cand, 3),
+            "entry": round(p_cand, 4),
+            "bid": round(bid_cand, 4),
+            "ask": round(p_cand, 4),
             "score": score,
             "reasons": cand_reasons,
         })
@@ -1666,6 +1875,8 @@ def evaluate_kalshi_market(
             best_candidate = {
                 "side": cand["side"],
                 "entry": cand["entry"],
+                "bid": cand["bid"],
+                "ask": cand["ask"],
                 "confidence": cand_conf,
                 "reasons": reasons_list,
             }
@@ -1679,9 +1890,9 @@ def evaluate_kalshi_market(
     confidence = best_candidate["confidence"]
     reasons = best_candidate["reasons"]
 
-    edge_cents = max(0.04, min(0.105, (confidence - 60) * 0.003))
-    fair_price = min(0.95, round(entry + edge_cents, 3))
-    edge_pct = round((fair_price - entry) * 100.0, 1)
+    # No probability model exists, so no fair value or edge is claimed.
+    fair_price = entry
+    edge_pct = 0.0
 
     risk_dist = max(0.08, min(0.15, round(entry * 0.24, 3)))
     sl = max(0.05, round(entry - risk_dist, 3))
@@ -1698,7 +1909,7 @@ def evaluate_kalshi_market(
     sl_roi = round(((sl - entry) / entry) * 100.0, 1)
 
     if not reasons:
-        reasons.append(f"Undervalued {side} odds at {entry * 100:.0f}¢ on liquid Kalshi book")
+        reasons.append(f"Liquid Kalshi book, {side} ask {entry * 100:.0f}¢")
 
     ev_ticker, ser_ticker = _infer_kalshi_event_and_series(
         market_id,
@@ -1739,6 +1950,10 @@ def evaluate_kalshi_market(
         series_ticker=ser_ticker,
         series_title=series_title,
         option_label=option_label,
+        bid_price=float(best_candidate["bid"]),
+        ask_price=float(best_candidate["ask"]),
+        spread=float(spread),
+        signal_ts=time.time(),
     )
     _SIGNALS_BY_MARKET_ID[market_id] = sig
     _SIGNALS_TS_BY_MARKET_ID[market_id] = time.time()
@@ -1746,6 +1961,46 @@ def evaluate_kalshi_market(
 
 
 evaluate_polymarket_market = evaluate_kalshi_market
+
+
+def _factor_key(sig: PolymarketSignal) -> str:
+    """Correlation factor for a pick: max 2 picks per factor in final selection.
+
+    Derived from the underlying (BTC/ETH/SOL, Fed, CPI, equity index, gold/oil,
+    politics series, sports league/series), not from the individual contract,
+    so e.g. three BTC strikes or three Fed contracts cannot stack as if
+    independent bets.
+    """
+    series = (sig.series_ticker or sig.market_id.split("-", 1)[0]).upper()
+    text = f"{sig.question} {sig.event_title}".lower()
+    if sig.category == "Sports":
+        return f"SPORT:{series}"
+    coin = _detect_crypto_coin(text)
+    if coin is None:
+        for prefix, sym in (("KXBTC", "BTC"), ("KXETH", "ETH"), ("KXSOL", "SOL"),
+                            ("KXXRP", "XRP"), ("KXDOGE", "DOGE")):
+            if series.startswith(prefix):
+                coin = sym
+                break
+    if coin is not None:
+        return f"CRYPTO:{coin}"
+    if series.startswith(("KXFED", "KXRATECUT")) or _contains_keyword(
+        text, ("fed", "federal reserve", "rate cut", "interest rate")
+    ):
+        return "MACRO:FED"
+    if series.startswith("KXCPI") or _contains_keyword(text, ("cpi", "inflation")):
+        return "MACRO:CPI"
+    if series.startswith("KXINX") or _contains_keyword(text, ("s&p", "spx")):
+        return "EQUITY:SPX"
+    if series.startswith("KXNASDAQ") or _contains_keyword(text, ("nasdaq",)):
+        return "EQUITY:NASDAQ"
+    if series.startswith("KXGOLD") or _contains_keyword(text, ("gold",)):
+        return "COMMODITY:GOLD"
+    if series.startswith(("KXWTI", "KXAAAGAS")) or _contains_keyword(text, ("oil", "gas prices")):
+        return "COMMODITY:OIL"
+    if sig.category == "Politics":
+        return f"POLITICS:{series}"
+    return f"{sig.category.upper()}:{series}"
 
 
 def _build_family_key(sig: PolymarketSignal, event_ticker_by_id: dict[str, str]) -> tuple[str, str]:
@@ -1773,13 +2028,20 @@ def _try_take_signal(
     sig: PolymarketSignal,
     seen_families: set[str],
     event_ticker_by_id: dict[str, str],
+    factor_counts: dict[str, int] | None = None,
+    max_per_factor: int = 2,
 ) -> bool:
-    """Register `sig` into `seen_families` if neither its event nor correlation family was taken."""
+    """Take `sig` if its event/family is new and its correlation factor is under cap."""
     ev_key, family_key = _build_family_key(sig, event_ticker_by_id)
     if ev_key in seen_families or family_key in seen_families:
         return False
+    factor = _factor_key(sig)
+    if factor_counts is not None and factor_counts.get(factor, 0) >= max_per_factor:
+        return False
     seen_families.add(ev_key)
     seen_families.add(family_key)
+    if factor_counts is not None:
+        factor_counts[factor] = factor_counts.get(factor, 0) + 1
     return True
 
 
@@ -1789,41 +2051,29 @@ def _pick_diversified_non_sports(
     seen_families: set[str],
     event_ticker_by_id: dict[str, str],
     now_ts: float | None = None,
+    factor_counts: dict[str, int] | None = None,
 ) -> list[PolymarketSignal]:
     """
-    Select up to `target_count` non-Sports picks prioritizing 1-day (`Tier 0`) and
-    short-term (`Tier 1`, <=14d) maturity first while balancing breadth across categories.
+    Select up to `target_count` non-Sports picks from a quality-ranked pool
+    (setup score primary; the caller sorts, maturity is only a tiebreak),
+    balancing breadth across categories and capping correlation factors.
+    Fewer than target_count is fine: standards are never relaxed to fill.
     """
-    ref_now = time.time() if now_ts is None else now_ts
     selected: list[PolymarketSignal] = []
     cat_counts: dict[str, int] = {}
+    non_sports = [s for s in pool if s.category != "Sports"]
 
-    for tier_group in ((0,), (1,), (2, 3)):
+    for cap_per_cat in (1, 2, 999):
         if len(selected) >= target_count:
             break
-        group_sigs = [s for s in pool if s.category != "Sports" and _signal_maturity_tier(s, ref_now) in tier_group]
-        if not group_sigs:
-            continue
-        for cap_per_cat in (1, 2):
+        for sig in non_sports:
             if len(selected) >= target_count:
                 break
-            for sig in group_sigs:
-                if len(selected) >= target_count:
-                    break
-                if cat_counts.get(sig.category, 0) >= cap_per_cat:
-                    continue
-                if not _try_take_signal(sig, seen_families, event_ticker_by_id):
-                    continue
-                cat_counts[sig.category] = cat_counts.get(sig.category, 0) + 1
-                selected.append(sig)
-
-    if len(selected) < target_count:
-        for sig in pool:
-            if len(selected) >= target_count:
-                break
-            if sig.category == "Sports":
+            if sig in selected:
                 continue
-            if not _try_take_signal(sig, seen_families, event_ticker_by_id):
+            if cat_counts.get(sig.category, 0) >= cap_per_cat:
+                continue
+            if not _try_take_signal(sig, seen_families, event_ticker_by_id, factor_counts):
                 continue
             cat_counts[sig.category] = cat_counts.get(sig.category, 0) + 1
             selected.append(sig)
@@ -1831,31 +2081,66 @@ def _pick_diversified_non_sports(
     return selected
 
 
-def scan_kalshi_signals(
+def _scan_kalshi_signals_impl(
     query: str = "",
     limit: int = 10,
     min_confidence: int = 70,
     user_id: int | str | None = None,
     bet_size: float = 10.0,
-) -> tuple[str, list[PolymarketSignal]]:
-    """
-    Scans live Kalshi prediction markets for Goat-Funded-compatible setups.
-    Default full scan (`limit >= 6`) prioritizes up to 5 Sports picks plus 5 diversified non-Sports picks.
-    Returns `(formatted_html_message, list_of_signals)`.
+    allow_unverified: bool = False,
+) -> tuple[str, list[PolymarketSignal], dict]:
+    """Strict-only Kalshi scan. Returns (message, signals, report).
+
+    Standards are never relaxed to fill a quota: fewer than `limit` picks is
+    a valid result. Novelty/entertainment stays banned. Custom queries still
+    enforce the Goat whitelist unless allow_unverified=True, in which case
+    picks are labelled not Goat-verified. Ranking is setup-score primary,
+    maturity only a tiebreak; max 2 picks per correlation factor.
     """
     clean_query = query.strip().lower()
-    raw_markets = fetch_raw_kalshi_markets(limit=250 if not clean_query else 120, query=query)
+    report: dict = {
+        "complete": True,
+        "failed_series": [],
+        "failed_categories": [],
+        "failed": [],
+        "strict_count": 0,
+        "returned_count": 0,
+        "note": "",
+        "allow_unverified": bool(allow_unverified),
+        "goat_verified": not allow_unverified,
+        "query": query,
+        "limit": limit,
+    }
+    raw_markets = fetch_raw_kalshi_markets(
+        limit=250 if not clean_query else 120,
+        query=query,
+        allow_unverified=allow_unverified,
+        report=report,
+    )
     if not raw_markets:
+        report["failed"] = list(report["failed_series"]) + list(report["failed_categories"])
+        report["complete"] = not report["failed"]
+        report["note"] = (
+            "Partial scan: some series/categories failed to load; no picks returned."
+            if not report["complete"] else
+            "No markets returned by the feed; no picks returned."
+        )
         return (
             "⚠️ <b>Kalshi live market feed is momentarily busy.</b> Please try <code>/poly</code> or <code>/kalshi</code> again in a few seconds.",
             [],
+            report,
         )
 
     section_key = _resolve_section_key(clean_query)
     filtered_markets: list[dict] = []
 
     for m in raw_markets:
-        if not _is_goat_funded_series_allowed(m, clean_query):
+        if not _is_goat_funded_series_allowed(
+            m,
+            clean_query,
+            allow_unverified=allow_unverified,
+            enforce_whitelist=bool(clean_query),
+        ):
             continue
         q_text = f"{m.get('title') or m.get('question') or ''} {m.get('yes_sub_title') or ''}".strip()
         ev_title = str(m.get("_event_title") or "")
@@ -1867,15 +2152,15 @@ def scan_kalshi_signals(
 
         if clean_query:
             if section_key == "trump":
-                if not any(k in f"{q_text} {ev_title} {ticker_text}".lower() for k in _SECTION_TAG_MAP["trump"][2]):
+                if not _contains_keyword(f"{q_text} {ev_title}", _SECTION_TAG_MAP["trump"][2]):
                     continue
             elif clean_query in ("football", "soccer"):
-                if not any(k in combined_text for k in _SOCCER_KEYWORDS):
+                if not _contains_keyword(combined_text, _SOCCER_KEYWORDS):
                     continue
             elif section_key and section_key in _SECTION_TAG_MAP:
                 _, sec_cat, sec_kws = _SECTION_TAG_MAP[section_key]
                 cat_match = sec_cat.lower() in det_cat.lower() or sec_cat.lower() in cat_text.lower()
-                if not cat_match and not any(k in combined_text for k in sec_kws):
+                if not cat_match and not _contains_keyword(combined_text, sec_kws):
                     continue
                 if clean_query not in _BROAD_SECTION_ALIASES and clean_query not in combined_text:
                     continue
@@ -1883,43 +2168,33 @@ def scan_kalshi_signals(
                 if clean_query not in combined_text:
                     continue
 
-        norm_ok = _extract_prices_vol_and_horizon(m, allow_relaxed=True, preferred_side=None)
+        norm_ok = _extract_prices_vol_and_horizon(m, allow_relaxed=False, preferred_side=None)
         if norm_ok:
             m["_pre_vol"] = norm_ok["vol_24h"]
-            m["_pre_tier"] = _days_to_maturity_tier(norm_ok["days_to_end"])
             filtered_markets.append(m)
 
-    filtered_markets.sort(
-        key=lambda m: (
-            int(m.get("_pre_tier", 3)),
-            -float(m.get("_pre_vol") or m.get("volume_24h_fp") or 0.0),
-        )
-    )
-    _enrich_candidates_with_candles(filtered_markets, max_enrich=14)
+    # Enrichment priority by liquidity only; final ranking is by setup score.
+    filtered_markets.sort(key=lambda m: -float(m.get("_pre_vol") or 0.0))
+    _enrich_candidates_with_candles(filtered_markets, max_enrich=40)
     _prewarm_crypto_spot_cache(filtered_markets)
 
-    allow_novelty_q = any(
-        k in clean_query for k in ("entertain", "culture", "movie", "film", "rotten", "oscar", "grammy", "emmy", "award", "mention")
-    )
-
-    def _score_markets(
-        markets_list: list[dict],
-        allow_relaxed: bool,
-        min_conf: int,
-        allow_novelty_override: bool | None = None,
-    ) -> list[PolymarketSignal]:
+    def _score_markets(markets_list: list[dict]) -> list[PolymarketSignal]:
         out: list[PolymarketSignal] = []
-        novelty_flag = allow_novelty_q if allow_novelty_override is None else allow_novelty_override
+        seen_ids: set[str] = set()
         for m in markets_list:
+            mid = str(m.get("ticker") or m.get("id") or "")
+            if mid in seen_ids:
+                continue
+            seen_ids.add(mid)
             q_text = f"{m.get('title') or m.get('question') or ''} {m.get('yes_sub_title') or ''}".lower()
             is_crypto_q = _detect_crypto_coin(q_text) is not None
             sig = evaluate_kalshi_market(
                 m,
                 check_crypto_live=is_crypto_q,
-                allow_relaxed=allow_relaxed,
-                allow_novelty=novelty_flag,
+                allow_relaxed=False,
+                allow_novelty=False,
             )
-            if sig and sig.confidence >= min_conf:
+            if sig and sig.confidence >= min_confidence:
                 out.append(sig)
         return out
 
@@ -1931,85 +2206,31 @@ def scan_kalshi_signals(
     now_scan_ts = time.time()
 
     def _rank_key(sig: PolymarketSignal) -> tuple[int, int, float, float]:
+        # Quality (setup score) primary; maturity tier/days only as tiebreak.
         tier = _signal_maturity_tier(sig, now_scan_ts)
         days_rem = ((sig.close_ts - now_scan_ts) / 86400.0) if sig.close_ts > now_scan_ts else 9999.0
-        return (tier, -sig.confidence, -sig.volume_24h, days_rem)
+        return (-sig.confidence, tier, days_rem, -sig.volume_24h)
 
-    relaxed_min_conf = max(65, min_confidence - 4)
-    strict_candidates = _score_markets(filtered_markets, allow_relaxed=False, min_conf=min_confidence)
+    strict_candidates = _score_markets(filtered_markets)
     strict_candidates.sort(key=_rank_key)
+    report["strict_count"] = len(strict_candidates)
 
-    used_relaxed = False
     top_picks: list[PolymarketSignal] = []
     seen_families: set[str] = set()
+    factor_counts: dict[str, int] = {}
 
     if not clean_query and limit >= 6:
         sports_quota = min(5, limit // 2)
         div_quota = limit - sports_quota
-
         sports_pool = [s for s in strict_candidates if s.category == "Sports"]
-        non_sports_strict = [s for s in strict_candidates if s.category != "Sports"]
-
-        distinct_1d_strict_sports = len({
-            s.event_ticker or s.market_id
-            for s in sports_pool
-            if _signal_maturity_tier(s, now_scan_ts) == 0
-        })
-        distinct_strict_sports = len({s.event_ticker or s.market_id for s in sports_pool})
-        if distinct_1d_strict_sports < sports_quota or distinct_strict_sports < sports_quota:
-            existing_sp_ids = {s.market_id for s in sports_pool}
-            sports_markets = [
-                m for m in filtered_markets
-                if str(m.get("ticker") or m.get("id") or "") not in existing_sp_ids
-                and _detect_category(f"{m.get('title') or ''} {m.get('yes_sub_title') or ''}", m) == "Sports"
-            ]
-            relaxed_sports = _score_markets(sports_markets, allow_relaxed=True, min_conf=relaxed_min_conf)
-            if relaxed_sports:
-                sports_pool.extend(relaxed_sports)
-                sports_pool.sort(key=_rank_key)
-                used_relaxed = True
+        non_sports_pool = [s for s in strict_candidates if s.category != "Sports"]
 
         sports_chosen: list[PolymarketSignal] = []
-        sports_ser_counts: dict[str, int] = {}
-        for tier_id in (0, 1, 2, 3):
+        for sig in sports_pool:
             if len(sports_chosen) >= sports_quota:
                 break
-            tier_sigs = [s for s in sports_pool if _signal_maturity_tier(s, now_scan_ts) == tier_id]
-            if not tier_sigs:
-                continue
-            for ser_cap in (2, 999):
-                if len(sports_chosen) >= sports_quota:
-                    break
-                for sig in tier_sigs:
-                    if len(sports_chosen) >= sports_quota:
-                        break
-                    ser_k = (sig.series_ticker or sig.market_id.split("-", 1)[0]).upper()
-                    if sports_ser_counts.get(ser_k, 0) >= ser_cap:
-                        continue
-                    if _try_take_signal(sig, seen_families, event_ticker_by_id):
-                        sports_ser_counts[ser_k] = sports_ser_counts.get(ser_k, 0) + 1
-                        sports_chosen.append(sig)
-
-        non_sports_pool = list(non_sports_strict)
-        strict_short_non_sports = [s for s in non_sports_strict if _signal_maturity_tier(s, now_scan_ts) <= 1]
-        strict_short_cats = {s.category for s in strict_short_non_sports}
-        if len(strict_short_non_sports) < div_quota or len(strict_short_cats) < 3:
-            existing_ns_ids = {s.market_id for s in non_sports_pool}
-            non_sports_markets = [
-                m for m in filtered_markets
-                if str(m.get("ticker") or m.get("id") or "") not in existing_ns_ids
-                and _detect_category(f"{m.get('title') or ''} {m.get('yes_sub_title') or ''}", m) != "Sports"
-            ]
-            relaxed_non_sports = _score_markets(
-                non_sports_markets,
-                allow_relaxed=True,
-                min_conf=relaxed_min_conf,
-                allow_novelty_override=True,
-            )
-            if relaxed_non_sports:
-                non_sports_pool.extend(relaxed_non_sports)
-                non_sports_pool.sort(key=_rank_key)
-                used_relaxed = True
+            if _try_take_signal(sig, seen_families, event_ticker_by_id, factor_counts):
+                sports_chosen.append(sig)
 
         div_chosen = _pick_diversified_non_sports(
             non_sports_pool,
@@ -2017,36 +2238,26 @@ def scan_kalshi_signals(
             seen_families,
             event_ticker_by_id,
             now_ts=now_scan_ts,
+            factor_counts=factor_counts,
         )
         top_picks = sports_chosen + div_chosen
 
-        # Backfill up to `limit` prioritizing 1-day & shortest-maturity picks first
+        # Backfill only from remaining STRICT picks (either pool). If strict
+        # supply runs out, return fewer picks rather than relaxing standards.
         if len(top_picks) < limit:
-            backfill_pool = sorted(sports_pool + non_sports_pool, key=_rank_key)
-            for sig in backfill_pool:
+            for sig in strict_candidates:
                 if len(top_picks) >= limit:
                     break
-                if _try_take_signal(sig, seen_families, event_ticker_by_id):
+                if sig in top_picks:
+                    continue
+                if _try_take_signal(sig, seen_families, event_ticker_by_id, factor_counts):
                     top_picks.append(sig)
     else:
-        candidates = list(strict_candidates)
-        strict_1d_count = sum(1 for s in candidates if _signal_maturity_tier(s, now_scan_ts) == 0)
-        if clean_query and (len(candidates) < min(3, limit) or strict_1d_count < min(3, limit)) and filtered_markets:
-            existing_c_ids = {s.market_id for s in candidates}
-            rem_markets = [
-                m for m in filtered_markets
-                if str(m.get("ticker") or m.get("id") or "") not in existing_c_ids
-            ]
-            relaxed_extra = _score_markets(rem_markets, allow_relaxed=True, min_conf=relaxed_min_conf)
-            if relaxed_extra:
-                used_relaxed = True
-                candidates.extend(relaxed_extra)
-                candidates.sort(key=_rank_key)
-        for sig in candidates:
-            if _try_take_signal(sig, seen_families, event_ticker_by_id):
-                top_picks.append(sig)
+        for sig in strict_candidates:
             if len(top_picks) >= limit:
                 break
+            if _try_take_signal(sig, seen_families, event_ticker_by_id, factor_counts):
+                top_picks.append(sig)
 
     # Enrich Goat Funded event titles and Kalshi series slugs concurrently for final picks
     missing_ev = [
@@ -2110,52 +2321,153 @@ def scan_kalshi_signals(
                 _SIGNALS_BY_MARKET_ID[updated.market_id] = updated
                 _SIGNALS_TS_BY_MARKET_ID[updated.market_id] = time.time()
 
+    if allow_unverified:
+        top_picks = [replace(s, goat_verified=False) for s in top_picks]
+        for s in top_picks:
+            _SIGNALS_BY_MARKET_ID[s.market_id] = s
+            _SIGNALS_TS_BY_MARKET_ID[s.market_id] = s.signal_ts or time.time()
+
+    scan_ts = time.time()
     if user_id is not None:
         uid_str = str(user_id)
         _RECENT_SIGNALS_BY_USER[uid_str] = top_picks
+        _RECENT_SIGNALS_TS_BY_USER[uid_str] = scan_ts
         _save_recent_signals_to_cloud(uid_str, top_picks)
     _RECENT_SIGNALS_BY_USER["global"] = top_picks
+    _RECENT_SIGNALS_TS_BY_USER["global"] = scan_ts
+
+    report["failed"] = list(report["failed_series"]) + list(report["failed_categories"])
+    report["complete"] = not report["failed"]
+    report["returned_count"] = len(top_picks)
+    notes: list[str] = []
+    if not report["complete"]:
+        notes.append(
+            "Partial scan: failed to load "
+            + ", ".join(str(f) for f in report["failed"][:8])
+            + "; picks may be missing."
+        )
+    if len(top_picks) < limit:
+        notes.append(
+            f"Only {len(top_picks)} strict-quality pick(s) right now; "
+            "standards were not relaxed to fill the list."
+        )
+    report["note"] = " ".join(notes)
 
     if not top_picks:
         topic_str = f" matching '<b>{html.escape(query)}</b>'" if clean_query else ""
+        header = (
+            "🔮 <b>Kalshi Prediction Scanner (Goat Funded Feed)</b>"
+            if not allow_unverified else
+            "🔮 <b>Kalshi Prediction Scanner (NOT Goat-verified)</b>"
+        )
+        partial_line = (
+            f"\n⚠️ <i>{html.escape(report['note'])}</i>" if not report["complete"] else ""
+        )
         return (
-            f"🔮 <b>Kalshi Prediction Scanner (Goat Funded Feed)</b>\n\n"
-            f"No high-edge setups found{topic_str} right now in the 38¢–74¢ sweet spot.\n"
+            f"{header}\n\n"
+            f"No strict-quality setups found{topic_str} right now in the 38¢–74¢ ask-price band. "
+            f"Standards were not relaxed to fill the list.{partial_line}\n"
             f"Try <code>/poly</code> / <code>/kalshi</code> for all categories, or <code>/poly sports</code>, <code>/poly macro</code>, <code>/poly crypto</code>.",
             [],
+            report,
         )
 
     if clean_query:
         title_topic = f" — Filter: {html.escape(query.upper())}"
     elif limit <= 5:
-        title_topic = " — TOP 5 HIGH-EDGE PICKS"
+        title_topic = f" — TOP {len(top_picks)} PICKS"
     else:
         n_sp = sum(1 for p in top_picks if p.category == "Sports")
         n_div = len(top_picks) - n_sp
         title_topic = f" — TOP {len(top_picks)} PICKS ({n_sp} Sports + {n_div} Diversified)"
 
-    mode_note = " | <i>Extended Category Scan</i>" if used_relaxed else ""
-    lines = [
-        f"🔮 <b>KALSHI PREDICTION ENGINE{title_topic}</b>",
-        f"<i>Live Kalshi Data (Goat Funded Naming) · Stake: <code>${bet_size:,.2f}</code> (/polybet &lt;amt&gt;){mode_note}</i>",
-        "",
-    ]
+    if allow_unverified:
+        header_line = f"🔮 <b>KALSHI PREDICTION ENGINE{title_topic} — NOT GOAT-VERIFIED</b>"
+        sub_line = (
+            f"<i>Live Kalshi Data (unverified markets, may not exist on Goat Funded) · "
+            f"Stake: <code>${bet_size:,.2f}</code> (/polybet &lt;amt&gt;)</i>"
+        )
+    else:
+        header_line = f"🔮 <b>KALSHI PREDICTION ENGINE{title_topic}</b>"
+        sub_line = (
+            f"<i>Live Kalshi Data (Goat Funded Naming) · Stake: <code>${bet_size:,.2f}</code> "
+            f"(/polybet &lt;amt&gt;)</i>"
+        )
+    lines = [header_line, sub_line]
+    if report["note"]:
+        lines.append(f"⚠️ <i>{html.escape(report['note'])}</i>")
+    lines.append("")
 
     for idx, sig in enumerate(top_picks, start=1):
         lines.append(sig.to_message(index=idx, bet_size=bet_size))
         lines.append("")
 
     lines.append("👇 <b>Tap a button below to track a Practice Bet (Watched 24/7 for TP1 & SL):</b>")
-    return "\n".join(lines).strip(), top_picks
+    return "\n".join(lines).strip(), top_picks, report
+
+
+def scan_kalshi_signals_with_report(
+    query: str = "",
+    limit: int = 10,
+    min_confidence: int = 70,
+    user_id: int | str | None = None,
+    bet_size: float = 10.0,
+    allow_unverified: bool = False,
+) -> tuple[str, list[PolymarketSignal], dict]:
+    """Scan and return (message, signals, report).
+
+    Report keys: complete (bool), failed_series, failed_categories, failed
+    (combined), strict_count, returned_count, note, allow_unverified,
+    goat_verified, query, limit.
+    """
+    return _scan_kalshi_signals_impl(
+        query=query,
+        limit=limit,
+        min_confidence=min_confidence,
+        user_id=user_id,
+        bet_size=bet_size,
+        allow_unverified=allow_unverified,
+    )
+
+
+def scan_kalshi_signals(
+    query: str = "",
+    limit: int = 10,
+    min_confidence: int = 70,
+    user_id: int | str | None = None,
+    bet_size: float = 10.0,
+    allow_unverified: bool = False,
+) -> tuple[str, list[PolymarketSignal]]:
+    """
+    Scans live Kalshi prediction markets for Goat-Funded-compatible setups.
+    Strict-quality picks only; fewer than `limit` is returned rather than
+    relaxing standards. Returns `(formatted_html_message, list_of_signals)`.
+    """
+    message, signals, _report = _scan_kalshi_signals_impl(
+        query=query,
+        limit=limit,
+        min_confidence=min_confidence,
+        user_id=user_id,
+        bet_size=bet_size,
+        allow_unverified=allow_unverified,
+    )
+    return message, signals
 
 
 scan_polymarket_signals = scan_kalshi_signals
+scan_polymarket_signals_with_report = scan_kalshi_signals_with_report
 
 
 def get_cached_signal(user_id: int | str | None, index_or_market_id: str) -> PolymarketSignal | None:
     """
-    Retrieves a signal from the user's last scan by 1-based index ('1'..'5')
+    Retrieves a signal from the user's last scan by 1-based index ('1'..'10')
     or by Kalshi ticker / legacy Polymarket ID.
+
+    Freshness: cached signals older than 15 minutes are rejected; a missing
+    timestamp is treated as stale. A named user NEVER falls back to the
+    global list (so "bet #3" cannot open another user's scan); the global
+    list is only used when user_id is None. An explicit ticker not in the
+    user's fresh list is re-fetched and re-evaluated live instead.
     """
     raw_ref = str(index_or_market_id).strip().lstrip("#")
     pref_side: str | None = None
@@ -2168,49 +2480,60 @@ def get_cached_signal(user_id: int | str | None, index_or_market_id: str) -> Pol
 
     now_ts = time.time()
 
-    def _is_valid_cached(sig: PolymarketSignal | None, max_age: float | None = None) -> bool:
+    def _is_fresh(sig: PolymarketSignal | None) -> bool:
         if sig is None:
             return False
         if pref_side is not None and sig.side != pref_side:
             return False
         if getattr(sig, "close_ts", 0.0) and now_ts >= float(sig.close_ts):
             return False
-        if max_age is not None:
-            ts_rec = _SIGNALS_TS_BY_MARKET_ID.get(sig.market_id)
-            if ts_rec is not None and (now_ts - ts_rec) > max_age:
-                return False
-        return True
+        ts_rec = float(getattr(sig, "signal_ts", 0.0) or 0.0)
+        if ts_rec <= 0:
+            ts_rec = float(_SIGNALS_TS_BY_MARKET_ID.get(sig.market_id) or 0.0)
+        if ts_rec <= 0:
+            return False  # missing timestamp = stale
+        return (now_ts - ts_rec) <= _CACHED_SIGNAL_MAX_AGE_SEC
 
-    uid_key = str(user_id) if user_id is not None else "global"
-    user_list = _RECENT_SIGNALS_BY_USER.get(uid_key)
-    if not user_list and user_id is not None:
-        user_list = _load_recent_signals_from_cloud(uid_key)
-        if user_list:
-            _RECENT_SIGNALS_BY_USER[uid_key] = user_list
-    if not user_list:
-        user_list = _RECENT_SIGNALS_BY_USER.get("global")
+    is_index = target.isdigit() and int(target) <= 20
 
-    if target.isdigit() and int(target) <= 20:
-        idx = int(target) - 1
-        if user_list and 0 <= idx < len(user_list) and _is_valid_cached(user_list[idx]):
-            return user_list[idx]
+    if user_id is not None:
+        uid_key = str(user_id)
+        user_list = _RECENT_SIGNALS_BY_USER.get(uid_key)
+        if not user_list:
+            user_list = _load_recent_signals_from_cloud(uid_key)
+            if user_list:
+                _RECENT_SIGNALS_BY_USER[uid_key] = user_list
+        # No global fallback for a named user, ever.
+        if is_index:
+            idx = int(target) - 1
+            if user_list and 0 <= idx < len(user_list) and _is_fresh(user_list[idx]):
+                return user_list[idx]
+            return None
+        if user_list and target:
+            for s in user_list:
+                if s.market_id == target and _is_fresh(s):
+                    return s
+    else:
+        global_list = _RECENT_SIGNALS_BY_USER.get("global")
+        if is_index:
+            idx = int(target) - 1
+            if global_list and 0 <= idx < len(global_list) and _is_fresh(global_list[idx]):
+                return global_list[idx]
+            return None
+        if global_list and target:
+            for s in global_list:
+                if s.market_id == target and _is_fresh(s):
+                    return s
+        cached = _SIGNALS_BY_MARKET_ID.get(target)
+        if _is_fresh(cached):
+            return cached
 
-    if user_list and target:
-        for s in user_list:
-            if s.market_id == target and _is_valid_cached(s):
-                return s
-
-    cached = _SIGNALS_BY_MARKET_ID.get(target)
-    if _is_valid_cached(cached, max_age=1800.0):
-        return cached
-
-    # Cold-start recovery by fetching Kalshi market ticker directly
-    if target and not (target.isdigit() and int(target) <= 20):
+    # Cold-start / stale recovery by fetching the Kalshi ticker directly and
+    # re-evaluating at live prices (strict only; no relaxed second attempt).
+    if target and not is_index:
         m = fetch_market_by_id(target)
         if m:
             sig = evaluate_kalshi_market(m, check_crypto_live=False, preferred_side=pref_side)
-            if not sig:
-                sig = evaluate_kalshi_market(m, check_crypto_live=False, allow_relaxed=True, preferred_side=pref_side)
             if sig and (not getattr(sig, "close_ts", 0.0) or now_ts < float(sig.close_ts)):
                 return sig
     return None
@@ -2259,11 +2582,53 @@ def fetch_market_by_id(market_id: str) -> dict | None:
     return None
 
 
+def fetch_kalshi_quote(ticker: str) -> dict | None:
+    """Fetch a live two-sided Kalshi quote for `ticker`.
+
+    Returns {"ticker", "yes_bid", "yes_ask", "no_bid", "no_ask", "spread",
+    "yes_bid_size", "yes_ask_size", "no_bid_size", "no_ask_size", "status",
+    "result"} with prices in dollars, or None if the market cannot be fetched
+    or has no valid book. NO prices are derived as complements when the API
+    does not report them directly. Entry fills should use the ask for the
+    side being bought; exits/marks should use the bid for the side held.
+    """
+    clean = str(ticker or "").strip()
+    if not clean or clean.isdigit():
+        return None
+    m = fetch_market_by_id(clean)
+    if not m:
+        return None
+    yb = _safe_float(m.get("yes_bid_dollars"), -1.0)
+    ya = _safe_float(m.get("yes_ask_dollars"), -1.0)
+    nb = _safe_float(m.get("no_bid_dollars"), -1.0)
+    na = _safe_float(m.get("no_ask_dollars"), -1.0)
+    if not (0.0 <= yb <= ya <= 1.0) or (yb == 0.0 and ya == 1.0):
+        return None
+    if not (0.0 <= nb <= na <= 1.0):
+        nb, na = round(1.0 - ya, 4), round(1.0 - yb, 4)
+    return {
+        "ticker": str(m.get("ticker") or clean),
+        "yes_bid": round(yb, 4),
+        "yes_ask": round(ya, 4),
+        "no_bid": round(nb, 4),
+        "no_ask": round(na, 4),
+        "spread": round(ya - yb, 4),
+        "yes_bid_size": _safe_float(m.get("yes_bid_size_fp"), -1.0),
+        "yes_ask_size": _safe_float(m.get("yes_ask_size_fp"), -1.0),
+        "no_bid_size": _safe_float(m.get("no_bid_size_fp"), -1.0),
+        "no_ask_size": _safe_float(m.get("no_ask_size_fp"), _safe_float(m.get("yes_bid_size_fp"), -1.0)),
+        "status": str(m.get("status") or ""),
+        "result": str(m.get("result") or ""),
+    }
+
+
 def get_live_share_price(market_id: str, side: str) -> tuple[float | None, bool, str | None]:
     """
-    Fetches the live share price for `side` ('YES' or 'NO') from Kalshi
-    (with numeric fallback for any legacy open Polymarket positions).
-    Returns (current_share_price, is_resolved, winning_side).
+    Fetches the live exit/mark price for a held `side` ('YES' or 'NO'):
+    the BID for that side (what a holder can actually sell at), never the
+    midpoint. Returns (bid_price, is_resolved, winning_side). A book wider
+    than 50c, or no valid bid, returns None rather than an untradeable mark.
+    Legacy numeric Polymarket positions return their outcome price (no book).
     """
     m = fetch_market_by_id(market_id)
     if not m:
@@ -2286,25 +2651,17 @@ def get_live_share_price(market_id: str, side: str) -> tuple[float | None, bool,
         ya = _safe_float(m.get("yes_ask_dollars"), -1.0)
         nb = _safe_float(m.get("no_bid_dollars"), -1.0)
         na = _safe_float(m.get("no_ask_dollars"), -1.0)
-        last_y = _safe_float(m.get("last_price_dollars"), -1.0)
 
         has_valid_yes_book = (0.0 <= yb <= ya <= 1.0) and (yb > 0.0 or ya < 1.0) and ((ya - yb) <= 0.50)
         has_valid_no_book = (0.0 <= nb <= na <= 1.0) and (nb > 0.0 or na < 1.0) and ((na - nb) <= 0.50)
 
         if clean_side == "YES":
-            if has_valid_yes_book:
-                curr_price = round((yb + ya) / 2.0, 4)
-            elif 0.0 < last_y < 1.0:
-                curr_price = last_y
-            else:
-                curr_price = None
+            curr_price = round(yb, 4) if has_valid_yes_book else None
         else:
             if has_valid_no_book:
-                curr_price = round((nb + na) / 2.0, 4)
-            elif has_valid_yes_book:
-                curr_price = round(1.0 - ((yb + ya) / 2.0), 4)
-            elif 0.0 < last_y < 1.0:
-                curr_price = round(1.0 - last_y, 4)
+                curr_price = round(nb, 4)
+            elif has_valid_yes_book and ya < 1.0:
+                curr_price = round(1.0 - ya, 4)
             else:
                 curr_price = None
 

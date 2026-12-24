@@ -20,6 +20,7 @@ from bot.paper_engine import (
     close_paper_trade,
     get_daily_summary_report,
     open_paper_trade,
+    reset_paper_account,
     set_leverage,
     set_trade_size,
     set_virtual_balance,
@@ -75,6 +76,7 @@ class TestAutoPilotAndPaperFixes:
 
     def test_paper_free_margin_liquidation_cap_and_sl_before_tp1(self):
         uid = "batch2_paper_user"
+        reset_paper_account(2000.0, user_id=uid)  # isolate from prior runs' history/daily halt
         set_virtual_balance(2000.0, user_id=uid)
         set_trade_size(1200.0, user_id=uid)
         set_leverage(10.0, user_id=uid)
@@ -94,7 +96,15 @@ class TestAutoPilotAndPaperFixes:
         store = _load_paper_store()
         assert store.get_user_state(uid).settings.virtual_balance == 800.0
 
+        # Daily loss halt: -$1200 on $2000 equity blocks new opens today.
+        blocked_ok, blocked_msg, _ = open_paper_trade("SOL_USD", "BUY", 100.0, 95.0, 110.0, user_id=uid)
+        assert blocked_ok is False
+        assert "Daily loss limit" in blocked_msg
+
         # Same-candle simultaneous TP1 + SL resolves conservatively to SL_HIT
+        uid = "batch2_paper_user2"
+        reset_paper_account(2000.0, user_id=uid)
+        set_virtual_balance(2000.0, user_id=uid)
         set_trade_size(500.0, user_id=uid)
         set_leverage(1.0, user_id=uid)
         ok3, _, pos3 = open_paper_trade("SOL_USD", "BUY", 100.0, 95.0, 110.0, user_id=uid)
@@ -178,8 +188,9 @@ class TestKalshiAndPolyFixes:
         with patch("bot.polymarket_engine.fetch_market_by_id", return_value=boundary_mkt):
             p_yes, res_y, _ = get_live_share_price("KXBTC-BOUND", "YES")
             p_no, res_n, _ = get_live_share_price("KXBTC-BOUND", "NO")
-        assert res_y is False and p_yes == 0.005
-        assert res_n is False and p_no == 0.995
+        # Live price is the held side's BID (what you could sell at), never midpoint.
+        assert res_y is False and p_yes == 0.0
+        assert res_n is False and p_no == 0.99
 
         # 2. Closed/amended without binary result returns None instead of auto-SL at 0
         awaiting_mkt = {"ticker": "KXWAIT", "status": "closed", "result": "", "last_price_dollars": "0.0000"}
@@ -242,7 +253,9 @@ class TestSignalNewsDataInfraFixes:
 
         assert normalize_symbol("$BTCUSDT") == "BTC_USD"
         assert normalize_symbol("SOL/USDT") == "SOL_USD"
-        assert _map_interval_to_binance("45m") != "5m"
+        # Unknown intervals raise instead of silently mapping to a wrong timeframe.
+        with pytest.raises(ValueError):
+            _map_interval_to_binance("45m")
 
         with pytest.raises(ValueError):
             Order("BTC_USD", "hold", 1, 100.0)
@@ -252,3 +265,101 @@ class TestSignalNewsDataInfraFixes:
         # requirements.txt must not start with UTF-8 BOM
         raw_req = Path("requirements.txt").read_bytes()
         assert not raw_req.startswith(b"\xef\xbb\xbf")
+
+
+def _kalshi_sig(market_id="KXTEST-1", side="YES", entry=0.52, tp1=0.70, sl=0.35):
+    return PolymarketSignal(
+        market_id=market_id, question="Will it happen?", category="Crypto",
+        action=f"BUY {side}", side=side, confidence=80, entry_price=entry,
+        fair_price=entry, edge_pct=0.0, tp1=tp1, tp2=0.85, sl=sl,
+        tp1_roi_pct=0.0, tp2_roi_pct=0.0, sl_roi_pct=0.0,
+        volume_24h=50000, liquidity=25000, reason="Test",
+    )
+
+
+class TestKalshiHonestFills:
+    def test_integer_contracts_ask_entry_fee_and_bid_exit(self):
+        uid = 880011
+        reset_poly_wallet(100.0, user_id=uid)
+        set_poly_bet_size(10.0, user_id=uid)
+        quote = {"yes_bid": 0.51, "yes_ask": 0.53, "no_bid": 0.47, "no_ask": 0.49,
+                 "spread": 0.02, "ticker": "KXTEST-1"}
+        with patch("bot.poly_paper_engine.fetch_kalshi_quote", return_value=quote):
+            ok, msg, pos = open_poly_trade(_kalshi_sig(), user_id=uid)
+        assert ok is True
+        assert pos.entry_price == 0.53          # ask, not midpoint/card price
+        assert pos.shares == 18                 # floor(10 / 0.53), whole contracts
+        assert pos.bet_size_usd == 9.54
+        assert "Setup score" in msg and "80/100" in msg
+        assert "Confidence" not in msg
+        # Watcher exits at the BID (0.72) when bid >= TP, net of est. fees.
+        quote2 = {"yes_bid": 0.72, "yes_ask": 0.74, "no_bid": 0.26, "no_ask": 0.28,
+                  "spread": 0.02, "ticker": "KXTEST-1"}
+        with patch("bot.poly_paper_engine.fetch_kalshi_quote", return_value=quote2), \
+             patch("bot.poly_paper_engine.get_live_share_price", return_value=(0.73, False, None)), \
+             patch("bot.poly_paper_engine.send_telegram_message"):
+            alerts = check_open_poly_trades(user_id=uid)
+        assert len(alerts) == 1
+        assert "paper estimate after fees" in alerts[0]
+        closed = _load_poly_store().get_user_state(uid).closed_trades[-1]
+        assert closed.exit_price == 0.72
+        assert closed.fees_usd == pytest.approx(0.58, abs=0.01)  # entry .32 + exit .26
+        assert closed.pnl_usd == pytest.approx(18 * 0.19 - 0.58, abs=0.01)
+
+    def test_gap_through_sl_exits_at_observed_bid(self):
+        uid = 880012
+        reset_poly_wallet(100.0, user_id=uid)
+        set_poly_bet_size(10.0, user_id=uid)
+        quote = {"yes_bid": 0.48, "yes_ask": 0.50, "no_bid": 0.50, "no_ask": 0.52,
+                 "spread": 0.02, "ticker": "KXTEST-GAP"}
+        with patch("bot.poly_paper_engine.fetch_kalshi_quote", return_value=quote):
+            ok, _, pos = open_poly_trade(_kalshi_sig("KXTEST-GAP", entry=0.50), user_id=uid)
+        assert ok is True and pos.shares == 20
+        crashed = {"yes_bid": 0.10, "yes_ask": 0.13, "no_bid": 0.87, "no_ask": 0.90,
+                   "spread": 0.03, "ticker": "KXTEST-GAP"}
+        with patch("bot.poly_paper_engine.fetch_kalshi_quote", return_value=crashed), \
+             patch("bot.poly_paper_engine.get_live_share_price", return_value=(0.12, False, None)), \
+             patch("bot.poly_paper_engine.send_telegram_message"):
+            check_open_poly_trades(user_id=uid)
+        closed = _load_poly_store().get_user_state(uid).closed_trades[-1]
+        assert closed.exit_reason == "SL_HIT"
+        assert closed.exit_price == 0.10   # observed bid, NOT the exact 0.35 SL
+        assert closed.pnl_usd < -7.0
+
+    def test_opposite_side_geometry_move_and_spread_rejected(self):
+        uid = 880013
+        reset_poly_wallet(100.0, user_id=uid)
+        set_poly_bet_size(10.0, user_id=uid)
+        quote = {"yes_bid": 0.48, "yes_ask": 0.50, "no_bid": 0.50, "no_ask": 0.52,
+                 "spread": 0.02, "ticker": "KXTEST-OPP"}
+        with patch("bot.poly_paper_engine.fetch_kalshi_quote", return_value=quote):
+            assert open_poly_trade(_kalshi_sig("KXTEST-OPP", entry=0.50), user_id=uid)[0] is True
+            ok, msg, _ = open_poly_trade(_kalshi_sig("KXTEST-OPP", side="NO", entry=0.50), user_id=uid)
+            assert ok is False and "opposite side" in msg
+        # Geometry: SL above entry can never open.
+        with patch("bot.poly_paper_engine.fetch_kalshi_quote", return_value=quote):
+            ok, msg, _ = open_poly_trade(_kalshi_sig("KXTEST-GEO", entry=0.50, sl=0.60), user_id=uid)
+            assert ok is False and "Invalid trade levels" in msg
+        # Ask moved >3c from the card.
+        moved = dict(quote, yes_bid=0.58, yes_ask=0.60)
+        with patch("bot.poly_paper_engine.fetch_kalshi_quote", return_value=moved):
+            ok, msg, _ = open_poly_trade(_kalshi_sig("KXTEST-MOVE", entry=0.50), user_id=uid)
+            assert ok is False and "Price moved" in msg
+        # Spread >5c.
+        wide = dict(quote, yes_bid=0.44, yes_ask=0.50, spread=0.06)
+        with patch("bot.poly_paper_engine.fetch_kalshi_quote", return_value=wide):
+            ok, msg, _ = open_poly_trade(_kalshi_sig("KXTEST-WIDE", entry=0.50), user_id=uid)
+            assert ok is False and "Spread too wide" in msg
+
+    def test_poly_max_positions(self):
+        uid = 880014
+        reset_poly_wallet(1000.0, user_id=uid)
+        set_poly_bet_size(10.0, user_id=uid)
+        quote = {"yes_bid": 0.48, "yes_ask": 0.50, "no_bid": 0.50, "no_ask": 0.52,
+                 "spread": 0.02, "ticker": "X"}
+        with patch("bot.poly_paper_engine.fetch_kalshi_quote", return_value=quote):
+            for i in range(10):
+                ok, _, _ = open_poly_trade(_kalshi_sig(f"KXTEST-MAX{i}", entry=0.50), user_id=uid)
+                assert ok is True
+            ok, msg, _ = open_poly_trade(_kalshi_sig("KXTEST-MAX10", entry=0.50), user_id=uid)
+            assert ok is False and "Position limit" in msg

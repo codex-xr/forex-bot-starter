@@ -4,7 +4,7 @@ Provides real-time institutional metrics directly from Binance Spot & Futures AP
 - Ultra-low latency OHLCV klines with Taker Buy/Sell volume delta
 - Futures Open Interest (OI) capital flow validation
 - Funding Rate & liquidation squeeze analysis
-- Top Trader (Whale) Long/Short account ratio
+- Top Trader long/short ACCOUNT ratio (count of accounts, not whale size)
 """
 
 import os
@@ -79,21 +79,26 @@ class BinanceSmartMoneyMetrics:
     funding_bias: str = "Neutral"
     top_trader_long_pct: float | None = None
     top_trader_ls_ratio: float | None = None
+    # Net score of the dominant side: abs(bull_score - bear_score), capped.
+    # It is NOT directionless "confluence": callers must add it only when
+    # `bias` matches their trade direction and subtract it when opposed.
     confidence_modifier: int = 0
     bias: str = "NEUTRAL"
     summary_text: str = ""
+    bull_score: int = 0
+    bear_score: int = 0
 
     def is_vetoed(self, action: str) -> tuple[bool, str]:
         """
         Active Institutional VETO:
-        Returns (True, reason) if institutional positioning (whales, funding rate, taker delta)
+        Returns (True, reason) if positioning (top-trader accounts, funding rate, taker delta)
         directly opposes the intended trade direction, meaning retail is being trapped.
         """
         if action == "BUY":
             if self.top_trader_long_pct is not None and self.top_trader_long_pct <= 42.0:
                 short_pct = 100.0 - self.top_trader_long_pct
                 ls_str = f"{self.top_trader_ls_ratio:.2f}" if self.top_trader_ls_ratio is not None else "N/A"
-                return True, f"VETO: Top Trader Whales are heavily short ({short_pct:.1f}% short, L/S: {ls_str})"
+                return True, f"VETO: Top trader accounts are heavily short ({short_pct:.1f}% short, L/S: {ls_str})"
             if self.funding_rate_pct is not None and self.funding_rate_pct >= 0.035:
                 return True, f"VETO: Funding rate overheated ({self.funding_rate_pct:+.4f}%), severe long liquidation cascade risk"
             if self.taker_buy_pct is not None and self.taker_buy_pct <= 38.0:
@@ -102,7 +107,7 @@ class BinanceSmartMoneyMetrics:
         elif action == "SELL":
             if self.top_trader_long_pct is not None and self.top_trader_long_pct >= 58.0:
                 ls_str = f"{self.top_trader_ls_ratio:.2f}" if self.top_trader_ls_ratio is not None else "N/A"
-                return True, f"VETO: Top Trader Whales are heavily long ({self.top_trader_long_pct:.1f}% long, L/S: {ls_str})"
+                return True, f"VETO: Top trader accounts are heavily long ({self.top_trader_long_pct:.1f}% long, L/S: {ls_str})"
             if self.funding_rate_pct is not None and self.funding_rate_pct <= -0.020:
                 return True, f"VETO: Funding rate deeply negative ({self.funding_rate_pct:+.4f}%), high risk of short squeeze"
             if self.taker_buy_pct is not None and self.taker_buy_pct >= 62.0:
@@ -308,16 +313,17 @@ def analyze_binance_smart_money(
     Aggregates volume delta, Open Interest, Funding Rates, and Top Trader ratios
     into institutional confluence metrics.
     """
-    # 1. Taker Buy/Sell Delta from Klines
+    # 1. Taker Buy/Sell Delta from the most recent bar with volume.
+    # (Aggregating the last five 4H bars made this up to ~20h stale.)
     taker_buy_pct = None
     taker_sell_pct = None
     if prices_df is not None and "taker_buy_base_vol" in prices_df.columns and "volume" in prices_df.columns:
-        recent_df = prices_df.iloc[-5:]
-        total_vol = recent_df["volume"].sum()
-        taker_buy_vol = recent_df["taker_buy_base_vol"].sum()
-        if total_vol > 0:
-            taker_buy_pct = (taker_buy_vol / total_vol) * 100
-            taker_sell_pct = 100.0 - taker_buy_pct
+        for _, row in prices_df.iloc[::-1].iterrows():
+            total_vol = float(row["volume"] or 0.0)
+            if total_vol > 0:
+                taker_buy_pct = (float(row["taker_buy_base_vol"] or 0.0) / total_vol) * 100
+                taker_sell_pct = 100.0 - taker_buy_pct
+                break
 
     # 2. Derivatives metrics
     deriv = fetch_binance_derivatives(symbol)
@@ -326,41 +332,35 @@ def analyze_binance_smart_money(
     top_trader_long_pct = deriv.get("top_trader_long_pct")
     top_trader_ls_ratio = deriv.get("top_trader_ls_ratio")
 
-    # 3. Evaluate Smart Money Confluence & Confidence Modifier
-    modifier = 0
-    bull_signals = 0
-    bear_signals = 0
+    # 3. Score bull and bear evidence SEPARATELY. Opposing evidence must
+    # cancel, never add to the chosen direction's score.
+    bull_score = 0
+    bear_score = 0
 
-    # Taker volume bias
     if taker_buy_pct is not None:
         if taker_buy_pct >= 58.0:
-            bull_signals += 1
-            modifier += 5
+            bull_score += 5
         elif taker_buy_pct <= 42.0:
-            bear_signals += 1
-            modifier += 5
+            bear_score += 5
 
-    # Whale Top Trader positioning
     if top_trader_long_pct is not None:
         if top_trader_long_pct >= 58.0:
-            bull_signals += 1
-            modifier += 5
+            bull_score += 5
         elif top_trader_long_pct <= 42.0:
-            bear_signals += 1
-            modifier += 5
+            bear_score += 5
 
-    # Funding rate bias
+    # Funding here is the last SETTLED rate (up to 8h old), not a prediction.
     funding_bias = "Healthy (Neutral)"
     if funding_rate_pct is not None:
         if funding_rate_pct >= 0.025:
             funding_bias = "⚠️ Overheated Longs (Flush Risk)"
-            bear_signals += 1
+            bear_score += 5
         elif funding_rate_pct <= -0.012:
             funding_bias = "🔥 Short Squeeze Opportunity"
-            bull_signals += 1
-            modifier += 5
+            bull_score += 5
 
-    bias = "BULLISH" if bull_signals > bear_signals else ("BEARISH" if bear_signals > bull_signals else "NEUTRAL")
+    bias = "BULLISH" if bull_score > bear_score else ("BEARISH" if bear_score > bull_score else "NEUTRAL")
+    modifier = min(abs(bull_score - bear_score), 15)
 
     # Build concise Telegram summary lines
     lines = []
@@ -370,10 +370,10 @@ def analyze_binance_smart_money(
 
     if top_trader_long_pct is not None and top_trader_ls_ratio is not None:
         emoji = "🟢" if top_trader_long_pct >= 50 else "🔴"
-        lines.append(f"• Top Trader Whales: {emoji} <code>{top_trader_long_pct:.1f}% Long</code> (L/S: <code>{top_trader_ls_ratio:.2f}</code>)")
+        lines.append(f"• Top trader accounts: {emoji} <code>{top_trader_long_pct:.1f}% Long</code> (L/S: <code>{top_trader_ls_ratio:.2f}</code>)")
 
     if funding_rate_pct is not None:
-        lines.append(f"• Funding Rate: <code>{funding_rate_pct:+.4f}%</code> ({html.escape(funding_bias)})")
+        lines.append(f"• Funding Rate (last settled): <code>{funding_rate_pct:+.4f}%</code> ({html.escape(funding_bias)})")
 
     if open_interest is not None and open_interest > 0:
         lines.append(f"• Futures Open Interest: <code>{open_interest:,.0f} Contracts</code>")
@@ -389,7 +389,9 @@ def analyze_binance_smart_money(
         funding_bias=funding_bias,
         top_trader_long_pct=top_trader_long_pct,
         top_trader_ls_ratio=top_trader_ls_ratio,
-        confidence_modifier=min(modifier, 15),
+        confidence_modifier=modifier,
+        bull_score=bull_score,
+        bear_score=bear_score,
         bias=bias,
         summary_text=summary_text,
     )

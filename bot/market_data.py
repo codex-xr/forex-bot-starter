@@ -1,12 +1,10 @@
-import os
-from pathlib import Path
+import math
 import time
+from datetime import datetime, timezone
 
 import pandas as pd
 import requests
-from dotenv import load_dotenv
 
-from bot.data import load_price_data
 from bot.symbols import (
     BINANCE_SYMBOLS,
     DEX_POOLS,
@@ -31,6 +29,7 @@ _INTERVAL_MAP_DEX = {
     "1m": ("minute", 1), "1min": ("minute", 1),
     "5m": ("minute", 5), "5min": ("minute", 5),
     "15m": ("minute", 15), "15min": ("minute", 15),
+    "30m": ("minute", 30), "30min": ("minute", 30),
     "1h": ("hour", 1), "1hour": ("hour", 1), "60m": ("hour", 1), "60min": ("hour", 1),
     "4h": ("hour", 4), "4hour": ("hour", 4), "240m": ("hour", 4),
     "1d": ("day", 1), "1day": ("day", 1), "d": ("day", 1), "daily": ("day", 1),
@@ -38,13 +37,26 @@ _INTERVAL_MAP_DEX = {
 
 
 def _map_interval_to_binance(interval: str) -> str:
-    s = str(interval or "15m").lower().strip().replace(" ", "")
-    return _INTERVAL_MAP_BINANCE.get(s, "15m")
+    s = str(interval or "").lower().strip().replace(" ", "")
+    try:
+        return _INTERVAL_MAP_BINANCE[s]
+    except KeyError:
+        raise ValueError(f"Unsupported candle interval: {interval!r}") from None
 
 
 def _map_interval_to_dex(interval: str) -> tuple[str, int]:
-    s = str(interval or "15m").lower().strip().replace(" ", "")
-    return _INTERVAL_MAP_DEX.get(s, ("minute", 15))
+    s = str(interval or "").lower().strip().replace(" ", "")
+    try:
+        return _INTERVAL_MAP_DEX[s]
+    except KeyError:
+        raise ValueError(f"Unsupported candle interval: {interval!r}") from None
+
+
+def _tag_source(df: pd.DataFrame, source: str) -> pd.DataFrame:
+    """Record provenance on the frame so callers can tell venue/age apart."""
+    df.attrs["source"] = source
+    df.attrs["fetched_at"] = datetime.now(timezone.utc).isoformat()
+    return df
 
 
 def fetch_dex_candles(
@@ -142,7 +154,17 @@ def fetch_gate_candles(gate_pair: str, interval: str = "15min", limit: int = 250
 
 
 def fetch_live_candles(symbol: str, interval: str = "15min", outputsize: int = 250) -> pd.DataFrame:
+    """Fetch live candles from a real venue.
+
+    There is deliberately NO local-CSV fallback: a stale file must never be
+    presented as live market data. If every venue fails this raises
+    RuntimeError; an unknown interval raises ValueError. The returned frame
+    carries df.attrs['source'] and df.attrs['fetched_at'] (UTC ISO string).
+    """
     symbol = normalize_symbol(symbol)
+    # Validate the interval up front so a typo fails loudly instead of
+    # silently fetching a different timeframe.
+    _map_interval_to_binance(interval)
     tf, agg = _map_interval_to_dex(interval)
 
     # 1. Specialized DEX Pools (e.g. $ANSEM)
@@ -151,13 +173,10 @@ def fetch_live_candles(symbol: str, interval: str = "15min", outputsize: int = 2
         try:
             dex_df = fetch_dex_candles(network, pool, aggregate=agg, limit=outputsize, timeframe=tf)
             if dex_df is not None and len(dex_df) >= 10:
-                return dex_df
+                return _tag_source(dex_df, f"dex:{network}")
             raise RuntimeError(f"Insufficient DEX candle rows ({0 if dex_df is None else len(dex_df)})")
         except Exception as dex_err:
-            fallback = Path("data") / f"{symbol.lower()}.csv"
-            if fallback.exists():
-                return load_price_data(fallback)
-            raise RuntimeError(f"DEX fetch failed: {dex_err}")
+            raise RuntimeError(f"DEX fetch failed for {symbol}: {dex_err}") from dex_err
 
     # 2. Binance Quantitative High-Speed Engine for all Crypto & Memecoins
     if symbol in BINANCE_SYMBOLS:
@@ -166,7 +185,7 @@ def fetch_live_candles(symbol: str, interval: str = "15min", outputsize: int = 2
             b_interval = _map_interval_to_binance(interval)
             b_df = fetch_binance_klines(symbol, interval=b_interval, limit=outputsize)
             if b_df is not None and len(b_df) >= 10:
-                return b_df
+                return _tag_source(b_df, "binance")
         except Exception as b_err:
             print(f"[MarketData] Binance fetch fallback for {symbol}: {b_err}")
 
@@ -175,7 +194,7 @@ def fetch_live_candles(symbol: str, interval: str = "15min", outputsize: int = 2
         try:
             g_df = fetch_gate_candles(GATE_SYMBOLS[symbol], interval=interval, limit=outputsize)
             if g_df is not None and len(g_df) >= 10:
-                return g_df
+                return _tag_source(g_df, "gate")
         except Exception as g_err:
             print(f"[MarketData] Gate fallback failed for {symbol}: {g_err}")
 
@@ -185,14 +204,29 @@ def fetch_live_candles(symbol: str, interval: str = "15min", outputsize: int = 2
         try:
             dex_df = fetch_dex_candles(network, pool, aggregate=agg, limit=outputsize, timeframe=tf)
             if dex_df is not None and len(dex_df) >= 10:
-                return dex_df
+                return _tag_source(dex_df, f"dex:{network}")
         except Exception as dex_err:
             print(f"[MarketData] DEX fallback failed for {symbol}: {dex_err}")
 
-    # 5. Local CSV Fallback (for backtests / offline tests)
-    fallback = Path("data") / f"{symbol.lower()}.csv"
-    if fallback.exists():
-        return load_price_data(fallback)
-
     raise RuntimeError(f"Real-time data temporarily unavailable for {symbol}")
+
+
+def fetch_live_price(symbol: str) -> float:
+    """Latest traded price for *symbol* from 1m candles (15m fallback).
+
+    Raises RuntimeError if no venue returns a usable positive price. Callers
+    use this to re-quote a signal at send/entry time instead of trusting the
+    (possibly hours-old) signal entry price.
+    """
+    last_err: Exception | None = None
+    for interval in ("1m", "15m"):
+        try:
+            df = fetch_live_candles(symbol, interval=interval, outputsize=5)
+            price = float(df["close"].iloc[-1])
+            if math.isfinite(price) and price > 0:
+                return price
+            last_err = RuntimeError(f"Non-positive live price for {symbol}: {price!r}")
+        except Exception as err:  # venue failure -> try coarser interval
+            last_err = err
+    raise RuntimeError(f"Live price unavailable for {symbol}: {last_err}")
 

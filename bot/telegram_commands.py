@@ -1,4 +1,5 @@
 import html
+import inspect
 import math
 import sys
 import time
@@ -65,6 +66,7 @@ from bot.pnl_card import (
     set_custom_card_photo,
     update_pnl_card_config,
 )
+from bot import polymarket_engine as _polymarket_engine
 from bot.polymarket_engine import (
     scan_polymarket_signals,
     get_cached_signal,
@@ -94,6 +96,102 @@ from bot.telegram import (
     send_telegram_photo,
     telegram_request,
 )
+
+
+# Manual scans use the same minimum setup score as session scans (/c1 etc.).
+MANUAL_SCAN_MIN_SCORE = 65
+
+
+def _analyze_setup_fresh(symbol, candles, min_confidence=MANUAL_SCAN_MIN_SCORE):
+    """analyze_setup checked against the current (forming-bar) price.
+
+    Passes live_price/require_fresh when the installed signal engine supports
+    them; older signatures keep working via signature inspection.
+    """
+    kwargs = {"min_confidence": min_confidence}
+    try:
+        params = inspect.signature(analyze_setup).parameters
+        supports = "live_price" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        supports = True
+    if supports:
+        live_price = None
+        try:
+            val = float(candles.iloc[-1]["close"])
+            live_price = val if math.isfinite(val) and val > 0 else None
+        except Exception:
+            live_price = None
+        kwargs["live_price"] = live_price
+        kwargs["require_fresh"] = True
+    return analyze_setup(symbol, candles, **kwargs)
+
+
+def _run_kalshi_scan(topic, bet_amt, actor_id):
+    """Run the Kalshi scan, preferring the with-report variant when available.
+
+    Returns (message, picks). Appends honest scan-completeness / strict-count
+    notes when the engine reports them; never promises a full Top 10.
+    """
+    scan_kwargs = dict(query=topic, limit=10, min_confidence=70,
+                       user_id=actor_id, bet_size=bet_amt)
+    with_report = getattr(_polymarket_engine, "scan_kalshi_signals_with_report", None)
+    report = None
+    if callable(with_report):
+        result = with_report(**scan_kwargs)
+        if isinstance(result, tuple) and len(result) == 3:
+            scan_msg, picks, report = result
+        elif isinstance(result, tuple) and len(result) == 2:
+            payload, report = result
+            if isinstance(payload, tuple) and len(payload) == 2:
+                scan_msg, picks = payload
+            elif isinstance(payload, list):
+                picks = payload
+                scan_msg = "🔮 <b>Kalshi Scan (Goat Funded-matched, strict checks)</b>"
+            else:
+                scan_msg, picks = str(payload), []
+        else:
+            scan_msg, picks = str(result), []
+    else:
+        scan_msg, picks = scan_polymarket_signals(**scan_kwargs)
+
+    picks = list(picks or [])
+    notes = []
+    if isinstance(report, dict):
+        if report.get("complete") is False:
+            failed = report.get("failed") or report.get("failed_categories") or []
+            if isinstance(failed, dict):
+                failed = list(failed.keys())
+            elif isinstance(failed, str):
+                failed = [failed]
+            failed_txt = ""
+            if failed:
+                failed_txt = " Failed: " + ", ".join(
+                    html.escape(str(f)) for f in list(failed)[:8]
+                ) + "."
+            notes.append(
+                "⚠️ <b>Scan incomplete</b> — some markets could not be checked, "
+                "so picks may be missing." + failed_txt
+            )
+        strict_count = report.get("strict_count")
+        if strict_count is None:
+            strict_count = len(picks)
+        try:
+            strict_count = int(strict_count)
+        except (TypeError, ValueError):
+            strict_count = len(picks)
+        if not topic and strict_count < 10:
+            notes.append(
+                f"Only {strict_count} pick{'s' if strict_count != 1 else ''} passed "
+                "strict checks today — not lowering standards to fill 10."
+            )
+        note = str(report.get("note") or "").strip()
+        if note and note not in scan_msg:
+            notes.append(html.escape(note))
+    if notes:
+        scan_msg = scan_msg.rstrip() + "\n\n" + "\n".join(notes)
+    return scan_msg, picks
 
 
 COMMANDS = {
@@ -200,7 +298,7 @@ def get_poly_menu_keyboard(is_admin_user: bool = False) -> dict:
     """Builds interactive Telegram inline buttons for the Kalshi Prediction Menu."""
     keyboard = [
         [
-            {"text": "🔮 Scan Top 10 Kalshi (/poly)", "callback_data": "/poly"},
+            {"text": "🔮 Scan Kalshi — strict picks (/poly)", "callback_data": "/poly"},
         ],
         [
             {"text": "🚀 Crypto (/poly crypto)", "callback_data": "/poly crypto"},
@@ -296,8 +394,10 @@ Choose which terminal you want to open below:
 • Dedicated Crypto Paper Wallet, 24/7 TP1/SL Watcher, <code>/summary</code> (24h), <code>/weekly</code> (7d) &amp; <code>/monthly</code> (30d Volume &amp; PnL)
 
 🔮 <b>2. Prediction Market Menu (Kalshi / Goat Funded)</b>
-• High-Edge Kalshi Predictions with Confidence % (<code>/poly</code> or <code>/kalshi</code>)
+• Kalshi predictions that pass strict checks, with setup scores out of 100 — a ranking score, not a win probability (<code>/poly</code> or <code>/kalshi</code>)
 • Separate Prediction Wallet (<code>$100</code> balance, <code>/pstatus</code>, <code>/pwallet</code>), <code>/psummary</code> (24h), <code>/pweekly</code> (7d) &amp; <code>/pmonthly</code> (30d Volume &amp; PnL)
+
+ℹ️ <i>Setup scores are ranking scores out of 100, not win probabilities. Paper results include modelled fees/slippage where stated.</i>
 
 👇 <b>Tap a menu below to begin:</b>"""
 
@@ -336,7 +436,7 @@ POLY_MENU_TEXT = """🔮 <b>Kalshi Prediction Signal Menu (Goat Funded)</b>
 Tap any button below or use the simple commands:
 
 🎯 <b>Prediction Commands:</b>
-• <code>/kalshi</code> or <code>/poly</code> — Scan Top 10 Goat Funded-matched Kalshi predictions (5 Sports + 5 Diversified, or filter e.g. <code>/poly crypto</code>, <code>/poly sports</code>, <code>/poly macro</code>)
+• <code>/kalshi</code> or <code>/poly</code> — Scan Goat Funded-matched Kalshi predictions (up to 10 that pass strict checks; fewer if fewer qualify — standards are not lowered to fill 10. Filters e.g. <code>/poly crypto</code>, <code>/poly sports</code>, <code>/poly macro</code>)
 • <code>/polybet &lt;amount&gt;</code> — Set bet amount per prediction (default: <code>$10</code>)
 • <code>/penter &lt;number&gt;</code> — Enter a prediction from your scan (e.g. <code>/penter 1</code>) or tap the <b>Enter Bet</b> button under any signal
 • <code>/pstatus</code> — View active predictions, live Kalshi odds &amp; floating profit/loss
@@ -498,7 +598,7 @@ def _open_crypto_trade_from_signal(
         candles = fetch_live_candles(symbol, interval="4h", outputsize=300)
     curr_close = float(candles.iloc[-1]["close"])
     if report is None:
-        report = analyze_setup(symbol, candles, min_confidence=60)
+        report = _analyze_setup_fresh(symbol, candles, min_confidence=MANUAL_SCAN_MIN_SCORE)
 
     if enforce_fresh_guard:
         snap = get_signal_snapshot(symbol, action)
@@ -546,7 +646,7 @@ def _open_crypto_trade_from_signal(
     if report.action != action or not report.stop_loss or not (report.tp1 or report.take_profit):
         report = compute_trade_levels(symbol, action, candles)
         if trade_conf is None:
-            trade_conf = report.confidence
+            trade_conf = report.confidence or None
     entry = report.entry or curr_close
     sl = report.stop_loss or (entry * 0.985 if action == "BUY" else entry * 1.015)
     risk_dist = abs(entry - sl)
@@ -1511,7 +1611,7 @@ def handle_message(message: dict) -> None:
                     send_telegram_message(
                         f"🟢 <b>Auto-Pilot Live Calls Activated!</b>\n\n"
                         f"• <b>Scan Window:</b> <code>{mode_desc}</code>\n"
-                        f"• <b>Markets:</b> <b>Crypto &amp; Memecoins</b> ({autopilot.min_confidence}%+ minimum confidence)\n"
+                        f"• <b>Markets:</b> <b>Crypto &amp; Memecoins</b> (setup score {autopilot.min_confidence}+/100; score is not a win probability)\n"
                         f"Whenever an A+ setup triggers, Admin + active Crypto/Bundle VIPs receive a live call with a 1-tap Enter button.",
                         chat_id=chat_id,
                         reply_markup={"inline_keyboard": ap_kb},
@@ -1538,7 +1638,7 @@ def handle_message(message: dict) -> None:
                     else:
                         mode_msg = (
                             "🌐 <b>Auto-Pilot Set to 24/7 All Hours!</b>\n\n"
-                            "The scanner will hunt around the clock and send every <code>≥75%</code> setup day or night."
+                            "The scanner will hunt around the clock and send every setup scoring <code>≥75/100</code> day or night (setup score, not a win probability)."
                         )
                     send_telegram_message(mode_msg, chat_id=chat_id, reply_markup={"inline_keyboard": ap_kb})
                     return
@@ -1721,13 +1821,7 @@ def handle_message(message: dict) -> None:
 
                 psettings = get_poly_settings(user_id=actor_id)
                 bet_amt = psettings.get("bet_size_usd", 10.0)
-                scan_msg, picks = scan_polymarket_signals(
-                    query=topic,
-                    limit=10,
-                    min_confidence=70,
-                    user_id=actor_id,
-                    bet_size=bet_amt,
-                )
+                scan_msg, picks = _run_kalshi_scan(topic, bet_amt, actor_id)
                 buttons = []
                 bet_row = []
                 for idx, sig in enumerate(picks, start=1):
@@ -2227,7 +2321,7 @@ def handle_message(message: dict) -> None:
 
                 try:
                     candles = fetch_live_candles(target_sym, interval="4h", outputsize=300)
-                    report = analyze_setup(target_sym, candles, min_confidence=60)
+                    report = _analyze_setup_fresh(target_sym, candles, min_confidence=MANUAL_SCAN_MIN_SCORE)
                     if req_action:
                         action = req_action
                     elif report.action in ("BUY", "LONG"):
@@ -2239,7 +2333,7 @@ def handle_message(message: dict) -> None:
                         wait_msg = (
                             f"⏸️ <b>{disp} is currently on WAIT</b>\n\n"
                             f"{report.to_message()}\n\n"
-                            f"<i>No high-conviction setup is active right now. If you still want to force a manual entry on {disp}, choose a direction below:</i>"
+                            f"<i>No setup scoring {MANUAL_SCAN_MIN_SCORE}+/100 is active right now (setup score is not a win probability). If you still want to force a manual entry on {disp}, choose a direction below:</i>"
                         )
                         force_kb = {
                             "inline_keyboard": [

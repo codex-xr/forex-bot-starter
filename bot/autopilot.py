@@ -1,5 +1,8 @@
 import concurrent.futures
+import html as _html_escape_mod
+import inspect
 import json
+import math
 import os
 import sys
 import threading
@@ -98,11 +101,44 @@ def get_signal_snapshot(symbol: str, action: str) -> dict | None:
     return None
 
 
+def _html_escape(text) -> str:
+    return _html_escape_mod.escape(str(text))
+
+
+def _last_close(prices) -> float | None:
+    """Forming-bar close = current-ish live price, for freshness checks."""
+    try:
+        val = float(prices.iloc[-1]["close"])
+        return val if math.isfinite(val) and val > 0 else None
+    except Exception:
+        return None
+
+
+def _analyze_fresh(symbol, prices, min_confidence):
+    """Call analyze_setup with live_price/require_fresh when supported.
+
+    Signature is inspected so older builds (and test doubles with a plain
+    signature) keep working; unknown signatures (mocks) get the new kwargs.
+    """
+    kwargs = {"min_confidence": min_confidence}
+    try:
+        params = inspect.signature(analyze_setup).parameters
+        supports = "live_price" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        supports = True
+    if supports:
+        kwargs["live_price"] = _last_close(prices)
+        kwargs["require_fresh"] = True
+    return analyze_setup(symbol, prices, **kwargs)
+
+
 class AutoPilot:
     """
     Background 24/7 Auto-Pilot Scanner.
     Silently scans all crypto & memecoin watchlist symbols and triggers a live call
-    ONLY when a high-conviction setup (BUY/SELL >= min_confidence) is detected.
+    ONLY when a setup scoring >= min_confidence (setup score /100, not a win probability) is detected.
     State & cooldowns sync with Upstash Redis so Railway worker and Vercel commands share state.
     """
 
@@ -127,6 +163,8 @@ class AutoPilot:
         self.is_active = True
         self.last_alerts: dict[str, float] = {}
         self.alert_history: list[dict] = []
+        self.last_cycle_errors: list[str] = []
+        self.max_same_direction_per_4h = 3
         self._last_sync_ts: float = 0.0
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -184,7 +222,7 @@ class AutoPilot:
                                     continue
                             self.last_alerts = parsed_alerts
                         if isinstance(data.get("alert_history"), list):
-                            self.alert_history = [x for x in data["alert_history"][-20:] if isinstance(x, dict)]
+                            self.alert_history = [x for x in data["alert_history"][-100:] if isinstance(x, dict)]
             else:
                 with self._lock:
                     self._last_sync_ts = now
@@ -206,7 +244,7 @@ class AutoPilot:
                     "is_active": self.is_active,
                     "schedule_mode": self.schedule_mode,
                     "last_alerts": pruned_alerts,
-                    "alert_history": self.alert_history[-20:],
+                    "alert_history": self.alert_history[-100:],
                 }
             requests.post(
                 url,
@@ -230,7 +268,7 @@ class AutoPilot:
             res = requests.post(
                 url,
                 headers={"Authorization": f"Bearer {token}"},
-                json=["SET", f"autopilot_lock:{symbol}_{action}", str(time.time()), "NX", "EX", str(self.cooldown_seconds)],
+                json=["SET", f"autopilot_lock:{symbol}", str(time.time()), "NX", "EX", str(self.cooldown_seconds)],
                 timeout=2.0,
             )
             if res.status_code == 200:
@@ -239,55 +277,178 @@ class AutoPilot:
         except Exception:
             return bool(os.getenv("PYTEST_CURRENT_TEST"))
 
-    def is_on_cooldown(self, symbol: str, action: str) -> bool:
-        self._sync_from_cloud()
-        key = f"{symbol}_{action}"
-        with self._lock:
-            last_time = self.last_alerts.get(key)
-        if last_time is None:
-            return False
-        return (time.time() - last_time) < self.cooldown_seconds
+    def _release_cloud_alert_lock(self, symbol: str) -> None:
+        """Best-effort release after a failed send so cooldown is not burned."""
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            return
+        url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
+        token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+        if not url or not token:
+            return
+        try:
+            requests.post(
+                url,
+                headers={"Authorization": f"Bearer {token}"},
+                json=["DEL", f"autopilot_lock:{symbol}"],
+                timeout=2.0,
+            )
+        except Exception:
+            pass
 
-    def record_alert(self, symbol: str, action: str, confidence: int, reason: str) -> None:
-        key = f"{symbol}_{action}"
+
+    def is_on_cooldown(self, symbol: str, action: str) -> bool:
+        """Cooldown is per symbol, regardless of direction (no instant flip-flop).
+
+        Legacy ``SYMBOL_ACTION`` keys from older stored state are honoured too.
+        """
+        self._sync_from_cloud()
         now = time.time()
         with self._lock:
-            self.last_alerts[key] = now
+            stamps = [
+                self.last_alerts.get(symbol),
+                self.last_alerts.get(f"{symbol}_BUY"),
+                self.last_alerts.get(f"{symbol}_SELL"),
+            ]
+        return any(t is not None and (now - t) < self.cooldown_seconds for t in stamps)
+
+    @staticmethod
+    def _history_ts(entry: dict) -> float | None:
+        ts = entry.get("ts")
+        if ts is not None:
+            try:
+                return float(ts)
+            except (TypeError, ValueError):
+                pass
+        raw = str(entry.get("time") or "")
+        try:
+            return datetime.strptime(raw, "%Y-%m-%d %H:%M:%S UTC").replace(
+                tzinfo=timezone.utc
+            ).timestamp()
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _entry_bucket(entry: float | None) -> int | None:
+        """~0.25%-wide relative price bucket, for duplicate-setup detection."""
+        try:
+            val = float(entry)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(val) or val <= 0:
+            return None
+        return int(round(math.log(val) / 0.0025))
+
+    def _is_duplicate_setup(self, symbol: str, action: str, entry: float | None) -> bool:
+        bucket = self._entry_bucket(entry)
+        if bucket is None:
+            return False
+        cutoff = time.time() - self.cooldown_seconds
+        with self._lock:
+            history = list(self.alert_history)
+        for h in history:
+            if h.get("symbol") != symbol or h.get("action") != action:
+                continue
+            ts = self._history_ts(h)
+            if ts is None or ts < cutoff:
+                continue
+            if self._entry_bucket(h.get("entry")) == bucket:
+                return True
+        return False
+
+    def _same_direction_cap_reached(self, action: str) -> bool:
+        """Correlation guard: at most N alerts in one direction per rolling 4h."""
+        cutoff = time.time() - 4 * 3600
+        with self._lock:
+            history = list(self.alert_history)
+        count = 0
+        for h in history:
+            if h.get("action") != action:
+                continue
+            ts = self._history_ts(h)
+            if ts is not None and ts >= cutoff:
+                count += 1
+        return count >= self.max_same_direction_per_4h
+
+    def record_alert(
+        self,
+        symbol: str,
+        action: str,
+        confidence: int,
+        reason: str,
+        entry: float | None = None,
+        sl: float | None = None,
+        tp: float | None = None,
+    ) -> None:
+        now = time.time()
+        with self._lock:
+            self.last_alerts[symbol] = now
             self.alert_history.append({
                 "symbol": symbol,
                 "action": action,
+                # Internal field name kept; user-facing wording is "setup score".
                 "confidence": confidence,
                 "reason": reason,
+                "entry": float(entry) if entry else None,
+                "sl": float(sl) if sl else None,
+                "tp": float(tp) if tp else None,
+                "ts": now,
                 "time": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             })
-            if len(self.alert_history) > 20:
-                self.alert_history.pop(0)
+            if len(self.alert_history) > 100:
+                self.alert_history = self.alert_history[-100:]
         self._save_to_cloud()
 
+    def _note_cycle_error(self, message: str) -> None:
+        print(f"[AutoPilot] {message}")
+        with self._lock:
+            self.last_cycle_errors.append(message)
+            self.last_cycle_errors = self.last_cycle_errors[-25:]
+
     def _evaluate_symbol(self, symbol: str):
-        """Return a qualifying signal without sending it, or ``None`` when no setup qualifies."""
+        """Return a qualifying signal without sending it, or ``None`` when no setup qualifies.
+
+        Fetch/analysis failures are recorded in ``last_cycle_errors`` instead of
+        silently looking like "no signal".
+        """
         self._sync_from_cloud()
         if not self.is_active or not self.is_within_scan_window():
             return None
 
         try:
             prices = fetch_live_candles(symbol, interval="4h", outputsize=300)
-        except Exception:
+        except Exception as exc:
+            self._note_cycle_error(f"Data fetch failed for {symbol}: {exc}")
             return None
 
-        report = analyze_setup(symbol, prices, min_confidence=self.min_confidence)
+        try:
+            report = _analyze_fresh(symbol, prices, self.min_confidence)
+        except Exception as exc:
+            self._note_cycle_error(f"Analysis failed for {symbol}: {exc}")
+            return None
         if report.action not in ("BUY", "SELL"):
             return None
 
         return report
 
     def _send_signal_alert(self, symbol: str, report) -> bool:
-        """Send one already-qualified signal after duplicate/cooldown checks."""
+        """Send one already-qualified signal after duplicate/cooldown checks.
+
+        Cooldown/history/snapshot are recorded only after at least one
+        confirmed successful send, so a Telegram outage does not burn the
+        cooldown or create a phantom alert.
+        """
         if report.action not in ("BUY", "SELL"):
             return False
 
-        # Anti-spam cooldown check & atomic cloud lock against overlapping triggers
         if self.is_on_cooldown(symbol, report.action):
+            return False
+        if self._is_duplicate_setup(symbol, report.action, getattr(report, "entry", None)):
+            return False
+        if self._same_direction_cap_reached(report.action):
+            print(
+                f"[AutoPilot] Same-direction cap reached "
+                f"({self.max_same_direction_per_4h} {report.action} alerts/4h); skipping {symbol}"
+            )
             return False
         if not self._claim_cloud_alert_lock(symbol, report.action):
             return False
@@ -296,7 +457,8 @@ class AutoPilot:
         alert_msg = (
             f"🚨 <b>AUTO-PILOT SIGNAL DETECTED</b> 🚨\n\n"
             f"{report.to_message()}\n\n"
-            f"<i>Live Auto-Pilot Call (≥{self.min_confidence}% Confidence) • Tap below to enter.</i>"
+            f"<i>Live Auto-Pilot Call (setup score ≥{self.min_confidence}/100 — "
+            f"a ranking score, not a win probability) • Tap below to enter.</i>"
         )
         reply_markup = {
             "inline_keyboard": [
@@ -305,7 +467,40 @@ class AutoPilot:
             ]
         }
 
-        # Record cooldown & signal snapshot immediately before fan-out
+        recipients: list = []
+        if self.broadcast_to_vips:
+            try:
+                recipients = get_crypto_signal_recipients() or []
+            except Exception as exc:
+                print(f"[AutoPilot] Failed loading recipients for {symbol}: {exc}")
+                recipients = []
+
+        delivered = 0
+        failures = 0
+        if recipients:
+            for cid in recipients:
+                try:
+                    send_telegram_message(alert_msg, chat_id=cid, reply_markup=reply_markup)
+                    delivered += 1
+                    time.sleep(0.04)
+                except Exception as exc:
+                    failures += 1
+                    print(f"[AutoPilot] Failed sending alert for {symbol} to {cid}: {exc}")
+        else:
+            try:
+                send_telegram_message(alert_msg, reply_markup=reply_markup)
+                delivered += 1
+            except Exception as exc:
+                failures += 1
+                print(f"[AutoPilot] Failed sending alert for {symbol}: {exc}")
+
+        if delivered == 0:
+            self._release_cloud_alert_lock(symbol)
+            self._note_cycle_error(
+                f"Alert send failed for {symbol} ({report.action}); cooldown not recorded"
+            )
+            return False
+
         record_signal_snapshot(
             symbol,
             report.action,
@@ -314,29 +509,20 @@ class AutoPilot:
             report.stop_loss,
             report.confidence,
         )
-        self.record_alert(symbol, report.action, report.confidence, report.reason)
-
-        if self.broadcast_to_vips:
-            recipients = get_crypto_signal_recipients()
-            if recipients:
-                for cid in recipients:
-                    try:
-                        send_telegram_message(alert_msg, chat_id=cid, reply_markup=reply_markup)
-                        time.sleep(0.04)
-                    except Exception as exc:
-                        print(f"[AutoPilot] Failed sending alert for {symbol} to {cid}: {exc}")
-            else:
-                try:
-                    send_telegram_message(alert_msg, reply_markup=reply_markup)
-                except Exception as exc:
-                    print(f"[AutoPilot] Failed sending alert for {symbol}: {exc}")
-        else:
-            try:
-                send_telegram_message(alert_msg, reply_markup=reply_markup)
-            except Exception as exc:
-                print(f"[AutoPilot] Failed sending alert for {symbol}: {exc}")
-
-        print(f"[AutoPilot] Live call sent for {symbol} ({report.action} at {report.confidence}% confidence)")
+        self.record_alert(
+            symbol,
+            report.action,
+            report.confidence,
+            report.reason,
+            entry=getattr(report, "entry", None),
+            sl=getattr(report, "stop_loss", None),
+            tp=getattr(report, "tp1", None) or getattr(report, "take_profit", None),
+        )
+        print(
+            f"[AutoPilot] Live call sent for {symbol} "
+            f"({report.action}, setup score {report.confidence}/100, "
+            f"delivered={delivered}, failures={failures})"
+        )
         return True
 
     def scan_single_symbol(self, symbol: str) -> bool:
@@ -352,11 +538,13 @@ class AutoPilot:
         if not self.is_active or not self.is_within_scan_window():
             return []
 
+        with self._lock:
+            self.last_cycle_errors = []
         try:
             from bot.news_engine import fetch_latest_news
             fetch_latest_news(limit=25)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._note_cycle_error(f"News fetch failed: {exc}")
 
         candidates: list[tuple[str, object]] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
@@ -371,7 +559,7 @@ class AutoPilot:
                     if report is not None:
                         candidates.append((symbol, report))
                 except Exception as exc:
-                    print(f"[AutoPilot] Error scanning {symbol}: {exc}")
+                    self._note_cycle_error(f"Error scanning {symbol}: {exc}")
 
         # Rank the entire market before broadcasting.  This prevents a single
         # broad move from producing a basket of correlated calls (for example,
@@ -390,7 +578,7 @@ class AutoPilot:
         return triggered
 
     def run_loop(self) -> None:
-        print(f"[AutoPilot] Engine started (min_confidence={self.min_confidence}%, {len(ALL_WATCHLIST)} pairs). Scanning 24/7...")
+        print(f"[AutoPilot] Engine started (min setup score={self.min_confidence}/100, {len(ALL_WATCHLIST)} pairs). Scanning 24/7...")
         self._sync_from_cloud(force=True)
         while not self._stop_event.is_set():
             cycle_start = time.time()
@@ -453,12 +641,18 @@ class AutoPilot:
             f"• <b>Status:</b> {state}",
             f"• <b>Scan Hours:</b> <code>{mode_label}</code>",
             f"• <b>Markets:</b> <code>Crypto & Memecoins ({len(ALL_WATCHLIST)} pairs)</code>",
-            f"• <b>Min Confidence:</b> <code>{self.min_confidence}%</code> (A+ Setups Only)",
+            f"• <b>Min Setup Score:</b> <code>{self.min_confidence}/100</code> (ranking score, not a win probability)",
             f"• <b>Risk Basket:</b> <code>Top {self.max_alerts_per_cycle} signal per scan</code>",
             "• <b>Recipients:</b> <code>Admin + Active Crypto/Bundle VIPs</code>",
-            f"• <b>Signal Cooldown:</b> <code>{self.cooldown_seconds // 60} minutes</code>",
-            "",
+            f"• <b>Signal Cooldown:</b> <code>{self.cooldown_seconds // 60} minutes per symbol (either direction)</code>",
+            f"• <b>Direction Cap:</b> <code>max {self.max_same_direction_per_4h} same-direction alerts per 4h</code>",
         ]
+        if self.last_cycle_errors:
+            lines.append(
+                f"• <b>Last Scan Errors:</b> <code>{len(self.last_cycle_errors)}</code> "
+                f"(latest: {_html_escape(self.last_cycle_errors[-1])})"
+            )
+        lines.append("")
 
         if self.alert_history:
             lines.append("<b>Recent Live Calls Triggered:</b>")
@@ -468,14 +662,14 @@ class AutoPilot:
                 act_h = _html.escape(str(h.get("action", "")))
                 conf_h = _html.escape(str(h.get("confidence", "")))
                 time_h = _html.escape(str(h.get("time", "")))
-                lines.append(f"• <b>{sym_h}</b>: {act_h} (<code>{conf_h}%</code>) at {time_h}")
+                lines.append(f"• <b>{sym_h}</b>: {act_h} (setup score <code>{conf_h}/100</code>) at {time_h}")
         else:
-            lines.append("<i>No recent auto-pilot calls yet. Hunting 24/7 for ≥75% setups...</i>")
+            lines.append(f"<i>No recent auto-pilot calls yet. Hunting 24/7 for setups scoring ≥{self.min_confidence}/100...</i>")
 
         return "\n".join(lines)
 
 
-# Global singleton instance (75%+ Crypto & Memecoin live calls -> Admin + Crypto VIPs)
+# Global singleton instance (setup score 75+/100 crypto & memecoin live calls -> Admin + Crypto VIPs)
 autopilot = AutoPilot(min_confidence=75, broadcast_to_vips=True)
 
 
@@ -537,6 +731,7 @@ def run_cron_cycle(run_autopilot: bool = True) -> dict:
         "schedule_mode": mode_val,
         "within_scan_window": bool(autopilot.is_within_scan_window()) if autopilot else True,
         "alerts_triggered": alerts,
+        "scan_errors": list(getattr(autopilot, "last_cycle_errors", []) or []),
         "paper_trade_alerts": len(paper_trade_alerts),
         "poly_trade_alerts": len(poly_trade_alerts),
         "broadcasts_executed": executed_broadcasts,
@@ -544,7 +739,7 @@ def run_cron_cycle(run_autopilot: bool = True) -> dict:
 
 
 def main() -> None:
-    print(f"[AutoPilot] Starting dedicated 24/7 live-call worker (min_confidence={autopilot.min_confidence}%)...")
+    print(f"[AutoPilot] Starting dedicated 24/7 live-call worker (min setup score={autopilot.min_confidence}/100)...")
     autopilot.run_loop()
 
 

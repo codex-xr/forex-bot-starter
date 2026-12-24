@@ -1,4 +1,6 @@
 import argparse
+import inspect
+import math
 from dataclasses import dataclass
 import html
 import sys
@@ -66,13 +68,42 @@ ALL_WATCHLIST = list(dict.fromkeys(
 ))
 
 
+def _last_close(prices) -> float | None:
+    """Forming-bar close = current-ish live price, for freshness checks."""
+    try:
+        val = float(prices.iloc[-1]["close"])
+        return val if math.isfinite(val) and val > 0 else None
+    except Exception:
+        return None
+
+
+def analyze_setup_fresh(symbol, prices, min_confidence, session_key=None):
+    """analyze_setup with live_price/require_fresh when the build supports it."""
+    kwargs = {"min_confidence": min_confidence, "session_key": session_key}
+    try:
+        params = inspect.signature(analyze_setup).parameters
+        supports = "live_price" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if "session_key" not in params and not any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            kwargs.pop("session_key")
+    except (TypeError, ValueError):
+        supports = True
+    if supports:
+        kwargs["live_price"] = _last_close(prices)
+        kwargs["require_fresh"] = True
+    return analyze_setup(symbol, prices, **kwargs)
+
+
 def scan_symbol_report(symbol: str, min_confidence: int, session_key: str | None = None) -> tuple[str, object | None]:
     try:
         prices = fetch_live_candles(symbol, interval="4h", outputsize=300)
     except Exception as exc:
         return f"{html.escape(str(symbol))}: Data unavailable ({html.escape(str(exc))})", None
 
-    report = analyze_setup(
+    report = analyze_setup_fresh(
         symbol,
         prices,
         min_confidence=min_confidence,
@@ -93,6 +124,8 @@ def build_session_scan(session_key: str, min_confidence: int) -> tuple[str, list
         f"<i>Focus: {session.focus}</i>",
         "",
         "<b>Market Scan:</b>",
+        "<i>Setup score is a ranking score out of 100, not a win probability. "
+        "Prices are checked fresh at scan time.</i>",
         "",
     ]
 
@@ -139,7 +172,7 @@ def main() -> None:
         choices=SESSIONS.keys(),
         required=True,
     )
-    parser.add_argument("--min-confidence", type=int, default=70)
+    parser.add_argument("--min-confidence", type=int, default=70, help="Minimum setup score /100 (not a win probability)")
     args = parser.parse_args()
 
     run_session(args.session, args.min_confidence)

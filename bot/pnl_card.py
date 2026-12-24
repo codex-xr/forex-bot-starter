@@ -404,7 +404,7 @@ def render_pnl_card_png(
         draw.rounded_rectangle((58, curr_y + 6, 58 + side_w, curr_y + 46), radius=11, fill=side_bg)
         draw.text((74, curr_y + 14), side_badge, font=f_badge, fill=(255, 255, 255, 255))
         if confidence is not None:
-            conf_txt = f"CONFIDENCE {confidence}%"
+            conf_txt = f"SIGNAL SCORE {confidence}/100"
             cw = int(draw.textlength(conf_txt, font=f_badge)) + 30
             cx1 = 58 + side_w + 14
             draw.rounded_rectangle((cx1, curr_y + 6, cx1 + cw, curr_y + 46), radius=11, fill=(30, 41, 59, 215), outline=(148, 163, 184, 120), width=1)
@@ -451,7 +451,7 @@ def render_pnl_card_png(
         (col2_lbl, exit_label),
     ]
     if confidence is not None:
-        cols.append(("SIGNAL SCORE", f"{confidence}%"))
+        cols.append(("SIGNAL SCORE", f"{confidence}/100"))
     elif date_label:
         cols.append(("SETTLED", date_label[:16]))
 

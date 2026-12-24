@@ -23,6 +23,8 @@ from bot.access_control import (
 )
 from bot.web_security import (
     acquire_redis_lock,
+    acquire_redis_lock_token,
+    release_redis_lock_token,
     claim_update_lock,
     redact_command_text,
     resolve_pinned_webhook_url,
@@ -116,6 +118,39 @@ class TestWebSecurityHelpers:
             assert acquire_redis_lock("k1", fail_closed_on_error=True) is False
             assert acquire_redis_lock("k1", fail_closed_on_error=False) is True
 
+    def test_lock_owner_token_local(self, monkeypatch):
+        monkeypatch.delenv("UPSTASH_REDIS_REST_URL", raising=False)
+        monkeypatch.delenv("UPSTASH_REDIS_REST_TOKEN", raising=False)
+        token = acquire_redis_lock_token("owner_test_lock", ttl_seconds=30, fail_closed_on_error=True)
+        assert token
+        # Held: second acquire fails; wrong owner cannot release.
+        assert acquire_redis_lock_token("owner_test_lock", ttl_seconds=30, fail_closed_on_error=True) is None
+        assert release_redis_lock_token("owner_test_lock", "not-the-owner") is False
+        assert acquire_redis_lock_token("owner_test_lock", ttl_seconds=30, fail_closed_on_error=True) is None
+        # Right owner releases; lock can be taken again.
+        assert release_redis_lock_token("owner_test_lock", token) is True
+        token2 = acquire_redis_lock_token("owner_test_lock", ttl_seconds=30, fail_closed_on_error=True)
+        assert token2 and token2 != token
+        assert release_redis_lock_token("owner_test_lock", token2) is True
+
+    def test_lock_owner_token_redis_release_mismatch(self, monkeypatch):
+        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+        monkeypatch.setenv("UPSTASH_REDIS_REST_URL", "https://fake.upstash.io")
+        monkeypatch.setenv("UPSTASH_REDIS_REST_TOKEN", "fake_tok")
+        ok_resp = MagicMock(status_code=200)
+        ok_resp.json.return_value = {"result": "OK"}
+        eval_no = MagicMock(status_code=200)
+        eval_no.json.return_value = {"result": 0}   # token mismatch in Lua
+        eval_yes = MagicMock(status_code=200)
+        eval_yes.json.return_value = {"result": 1}
+        with patch("bot.web_security.requests.post", side_effect=[ok_resp, eval_no, eval_yes]) as mock_post:
+            token = acquire_redis_lock_token("redis_owner_lock", ttl_seconds=30, fail_closed_on_error=True)
+            assert token
+            # SET stored the owner token, not a timestamp.
+            assert mock_post.call_args_list[0][1]["json"][2] == token
+            assert release_redis_lock_token("redis_owner_lock", "wrong") is False
+            assert release_redis_lock_token("redis_owner_lock", token) is True
+
 
 class TestApiHandlersSecurity:
     def test_webhook_handler_guards_and_debug_lock(self, monkeypatch):
@@ -185,6 +220,7 @@ class TestApiHandlersSecurity:
 
         monkeypatch.setenv("CRON_SECRET", "admin_cron")
         monkeypatch.setenv("APP_BASE_URL", "https://bot.example.com")
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:test-token")
         assert _make_handler(sw_handler, "GET", "/api/set_webhook")[0] == 401
         assert _make_handler(cron_handler, "GET", "/api/cron")[0] == 401
 

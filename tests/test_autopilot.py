@@ -19,7 +19,8 @@ class TestAutoPilot(unittest.TestCase):
         self.assertFalse(self.ap.is_on_cooldown("EUR_USD", "BUY"))
         self.ap.record_alert("EUR_USD", "BUY", 85, "Breakout")
         self.assertTrue(self.ap.is_on_cooldown("EUR_USD", "BUY"))
-        self.assertFalse(self.ap.is_on_cooldown("EUR_USD", "SELL"))
+        # Cooldown is per symbol: opposite direction is blocked too (no flip-flop).
+        self.assertTrue(self.ap.is_on_cooldown("EUR_USD", "SELL"))
         self.assertFalse(self.ap.is_on_cooldown("GBP_USD", "BUY"))
 
     def test_paused_state(self):
@@ -201,3 +202,74 @@ class TestAutoPilot(unittest.TestCase):
         mock_cron.assert_called_once_with(run_autopilot=False)
 
 
+    @patch("bot.autopilot.send_telegram_message")
+    @patch("bot.autopilot.analyze_setup")
+    @patch("bot.autopilot.fetch_live_candles")
+    def test_failed_send_does_not_burn_cooldown(self, mock_fetch, mock_analyze, mock_send):
+        mock_fetch.return_value = pd.DataFrame({"close": [100.0] * 100})
+        mock_analyze.return_value = SignalReport("BTCUSD", "BUY", 90, "Bullish", 100.0, 98.0, 102.0, "Breakout")
+        mock_send.side_effect = RuntimeError("telegram down")
+
+        self.assertFalse(self.ap.scan_single_symbol("BTC_USD"))
+        self.assertFalse(self.ap.is_on_cooldown("BTC_USD", "BUY"))
+        self.assertEqual(self.ap.alert_history, [])
+        # Freshness wiring: live price + require_fresh passed through.
+        self.assertEqual(mock_analyze.call_args.kwargs.get("live_price"), 100.0)
+        self.assertTrue(mock_analyze.call_args.kwargs.get("require_fresh"))
+
+        # Once Telegram recovers the same signal can still go out.
+        mock_send.side_effect = None
+        self.assertTrue(self.ap.scan_single_symbol("BTC_USD"))
+        self.assertTrue(self.ap.is_on_cooldown("BTC_USD", "BUY"))
+        sent_text = mock_send.call_args[0][0]
+        self.assertIn("setup score", sent_text)
+        self.assertIn("not a win probability", sent_text)
+        self.assertNotIn("Confidence)", sent_text)
+        # Outcome-logging fields stored for later score calibration.
+        hist = self.ap.alert_history[-1]
+        self.assertEqual(hist["entry"], 100.0)
+        self.assertEqual(hist["sl"], 98.0)
+        self.assertEqual(hist["tp"], 102.0)
+        self.assertIn("ts", hist)
+
+    @patch("bot.autopilot.send_telegram_message")
+    @patch("bot.autopilot.analyze_setup")
+    @patch("bot.autopilot.fetch_live_candles")
+    def test_flip_flop_blocked_by_symbol_cooldown(self, mock_fetch, mock_analyze, mock_send):
+        self.ap.record_alert("BTC_USD", "BUY", 88, "Breakout", entry=100.0, sl=98.0, tp=102.0)
+        mock_fetch.return_value = pd.DataFrame({"close": [100.0] * 100})
+        mock_analyze.return_value = SignalReport("BTCUSD", "SELL", 91, "Bearish", 100.0, 102.0, 98.0, "Breakdown")
+
+        self.assertFalse(self.ap.scan_single_symbol("BTC_USD"))
+        mock_send.assert_not_called()
+
+    @patch("bot.autopilot.send_telegram_message")
+    @patch("bot.autopilot.analyze_setup")
+    @patch("bot.autopilot.fetch_live_candles")
+    def test_same_direction_cap_blocks_fourth_alert_in_4h(self, mock_fetch, mock_analyze, mock_send):
+        for sym in ("ETH_USD", "SOL_USD", "XRP_USD"):
+            self.ap.record_alert(sym, "BUY", 85, "Breakout", entry=10.0, sl=9.0, tp=12.0)
+        mock_fetch.return_value = pd.DataFrame({"close": [100.0] * 100})
+        mock_analyze.return_value = SignalReport("BTCUSD", "BUY", 92, "Bullish", 100.0, 98.0, 102.0, "Breakout")
+
+        self.assertFalse(self.ap.scan_single_symbol("BTC_USD"))
+        mock_send.assert_not_called()
+        self.assertFalse(self.ap.is_on_cooldown("BTC_USD", "BUY"))
+
+        # Opposite direction is not capped by the BUY basket.
+        mock_analyze.return_value = SignalReport("BTCUSD", "SELL", 92, "Bearish", 100.0, 102.0, 98.0, "Breakdown")
+        self.assertTrue(self.ap.scan_single_symbol("BTC_USD"))
+        mock_send.assert_called_once()
+
+    @patch("bot.news_engine.fetch_latest_news", return_value=[])
+    @patch("bot.autopilot.fetch_live_candles", side_effect=RuntimeError("venue down"))
+    def test_fetch_failures_recorded_not_silent(self, mock_fetch, mock_news):
+        with patch("bot.autopilot.ALL_WATCHLIST", ["BTC_USD", "ETH_USD"]):
+            triggered = self.ap.run_cycle()
+        self.assertEqual(triggered, [])
+        self.assertEqual(len(self.ap.last_cycle_errors), 2)
+        self.assertTrue(any("BTC_USD" in e for e in self.ap.last_cycle_errors))
+        status = self.ap.get_status_text()
+        self.assertIn("Last Scan Errors", status)
+        self.assertIn("Setup Score", status)
+        self.assertNotIn("Min Confidence", status)
