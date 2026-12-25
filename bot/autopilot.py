@@ -547,7 +547,7 @@ class AutoPilot:
             self._note_cycle_error(f"News fetch failed: {exc}")
 
         candidates: list[tuple[str, object]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
             future_to_sym = {
                 executor.submit(self._evaluate_symbol, symbol): symbol
                 for symbol in ALL_WATCHLIST
@@ -674,29 +674,11 @@ autopilot = AutoPilot(min_confidence=80, broadcast_to_vips=True)
 
 
 def run_cron_cycle(run_autopilot: bool = True) -> dict:
-    """Checks open paper trades, runs due broadcasts, and optionally runs an AutoPilot scan cycle."""
+    """Runs the AutoPilot scan first (signal send must beat the serverless time budget), then checks open paper trades and due broadcasts."""
     paper_trade_alerts = []
     poly_trade_alerts = []
     executed_broadcasts = []
     alerts = []
-
-    try:
-        from bot.paper_engine import check_open_trades
-        paper_trade_alerts = check_open_trades()
-    except Exception as exc:
-        print(f"[Cron PaperTrade] Error: {exc}")
-
-    try:
-        from bot.poly_paper_engine import check_open_poly_trades
-        poly_trade_alerts = check_open_poly_trades()
-    except Exception as exc:
-        print(f"[Cron PolyTrade] Error: {exc}")
-
-    try:
-        from bot.access_control import process_due_broadcasts
-        executed_broadcasts = process_due_broadcasts()
-    except Exception as exc:
-        print(f"[Cron Broadcast] Error: {exc}")
 
     did_full_scan = False
     if run_autopilot and autopilot:
@@ -718,6 +700,24 @@ def run_cron_cycle(run_autopilot: bool = True) -> dict:
             autopilot._sync_from_cloud()
         except Exception as exc:
             print(f"[Cron Sync] AutoPilot sync error: {exc}")
+
+    try:
+        from bot.paper_engine import check_open_trades
+        paper_trade_alerts = check_open_trades()
+    except Exception as exc:
+        print(f"[Cron PaperTrade] Error: {exc}")
+
+    try:
+        from bot.poly_paper_engine import check_open_poly_trades
+        poly_trade_alerts = check_open_poly_trades()
+    except Exception as exc:
+        print(f"[Cron PolyTrade] Error: {exc}")
+
+    try:
+        from bot.access_control import process_due_broadcasts
+        executed_broadcasts = process_due_broadcasts()
+    except Exception as exc:
+        print(f"[Cron Broadcast] Error: {exc}")
 
     will_scan = bool(did_full_scan and autopilot and autopilot.is_active and autopilot.is_within_scan_window())
     mode_val = getattr(autopilot, "schedule_mode", "24/7") if autopilot else "24/7"
