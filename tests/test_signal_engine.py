@@ -682,11 +682,12 @@ class TestUniverseAndLiquidity:
         assert report.action == "WAIT"
         assert "Unsupported symbol" in report.reason
 
-    def test_illiquid_market_waits(self):
-        # $100 close x 10 units = $1k quote volume per bar, far below floor.
+    def test_thin_market_not_blocked_for_liquidity(self):
+        # No liquidity floor: owner's hand-picked watchlist is the filter.
+        # $100 close x 10 units = $1k quote volume per bar must not block.
         report = analyze_setup("BTC_USD", _fresh_4h_df(volume=10.0))
-        assert report.action == "WAIT"
-        assert "Illiquid" in report.reason
+        assert "Illiquid" not in report.reason
+        assert "liquidity" not in report.reason.lower()
 
     def test_missing_volume_blocks_only_fresh_mode(self):
         df = _fresh_4h_df().drop(columns=["volume"])

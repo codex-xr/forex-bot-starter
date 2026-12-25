@@ -16,10 +16,10 @@ USE_LIMIT_ORDERS = os.getenv("USE_LIMIT_ORDERS", "false").lower() in ("true", "1
 # "EMA200" mostly its seed value; 220 gives the average real history.
 MIN_BARS_FOR_SIGNAL = 220
 
-# Liquidity floor: median quote volume per 4H bar over the last 30 bars.
-# $250k/4H ~= $1.5M/day. Below this, spreads/slippage eat the setup and a
-# single actor can paint the candles (thin memecoins especially).
-MIN_MEDIAN_QUOTE_VOLUME_4H = 250_000.0
+# No liquidity floor: the watchlist is hand-picked by the owner, so every
+# listed coin (memecoins included) is eligible to signal. Thin coins can
+# still be flagged in the signal text via spread/slippage honesty, but
+# volume alone never blocks a setup.
 
 
 def _fmt_num(val: float | None) -> str:
@@ -1113,24 +1113,17 @@ def _freshness_problem(prices: pd.DataFrame) -> str | None:
     return None
 
 
-def _liquidity_problem(symbol: str, prices: pd.DataFrame, require_fresh: bool) -> str | None:
-    """Median quote-volume floor. Missing volume only blocks fresh/live mode."""
+def _volume_data_problem(symbol: str, prices: pd.DataFrame, require_fresh: bool) -> str | None:
+    """No liquidity floor (owner's watchlist is the filter).
+
+    The only volume-related block left is a data-integrity one: in
+    fresh/live mode, a feed with no volume data at all cannot be verified,
+    so the signal waits. Any real volume, however thin, passes.
+    """
     if "volume" not in prices.columns or prices["volume"].fillna(0).le(0).all():
         if require_fresh:
-            return "Illiquid/unverifiable: no volume data to confirm this market trades"
+            return "Unverifiable data: feed returned no volume data for this market"
         return None
-    recent = prices.iloc[-30:]
-    source = str(prices.attrs.get("source", ""))
-    if source.startswith("dex"):
-        quote_vol = recent["volume"].astype(float)  # GeckoTerminal volume is already USD
-    else:
-        quote_vol = recent["close"].astype(float) * recent["volume"].astype(float)
-    median_qv = float(quote_vol.median())
-    if median_qv < MIN_MEDIAN_QUOTE_VOLUME_4H:
-        return (
-            f"Illiquid: median quote volume ${median_qv:,.0f} per 4H bar is below "
-            f"the ${MIN_MEDIAN_QUOTE_VOLUME_4H:,.0f} floor; spread/slippage would eat the setup"
-        )
     return None
 
 
@@ -1207,7 +1200,7 @@ def analyze_setup(
         problem = _freshness_problem(prices)
         if problem:
             return SignalReport(display, "WAIT", 0, "Unknown", None, None, None, problem)
-    problem = _liquidity_problem(symbol, prices, require_fresh)
+    problem = _volume_data_problem(symbol, prices, require_fresh)
     if problem:
         return SignalReport(display, "WAIT", 0, "Unknown", None, None, None, problem)
 

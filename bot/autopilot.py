@@ -144,7 +144,7 @@ class AutoPilot:
 
     def __init__(
         self,
-        min_confidence: int = 75,
+        min_confidence: int = 80,
         cooldown_seconds: int = 14400,
         scan_delay_seconds: float = 45.0,
         broadcast_to_vips: bool = False,
@@ -669,8 +669,8 @@ class AutoPilot:
         return "\n".join(lines)
 
 
-# Global singleton instance (setup score 75+/100 crypto & memecoin live calls -> Admin + Crypto VIPs)
-autopilot = AutoPilot(min_confidence=75, broadcast_to_vips=True)
+# Global singleton instance (setup score 80+/100 crypto & memecoin live calls -> Admin + Crypto VIPs)
+autopilot = AutoPilot(min_confidence=80, broadcast_to_vips=True)
 
 
 def run_cron_cycle(run_autopilot: bool = True) -> dict:

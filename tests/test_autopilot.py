@@ -11,8 +11,8 @@ class TestAutoPilot(unittest.TestCase):
     def setUp(self):
         self.ap = AutoPilot(min_confidence=80, cooldown_seconds=3600)
 
-    def test_global_autopilot_uses_75_threshold_and_vip_broadcast(self):
-        self.assertEqual(autopilot.min_confidence, 75)
+    def test_global_autopilot_uses_80_threshold_and_vip_broadcast(self):
+        self.assertEqual(autopilot.min_confidence, 80)
         self.assertTrue(autopilot.broadcast_to_vips)
 
     def test_cooldown_logic(self):

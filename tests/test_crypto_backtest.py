@@ -130,4 +130,4 @@ def test_too_few_candles_errors_clearly():
 
 def test_default_min_score_matches_live_autopilot():
     import inspect
-    assert inspect.signature(backtest_symbol).parameters["min_confidence"].default == 75
+    assert inspect.signature(backtest_symbol).parameters["min_confidence"].default == 80

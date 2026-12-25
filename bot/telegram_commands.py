@@ -1638,7 +1638,7 @@ def handle_message(message: dict) -> None:
                     else:
                         mode_msg = (
                             "🌐 <b>Auto-Pilot Set to 24/7 All Hours!</b>\n\n"
-                            "The scanner will hunt around the clock and send every setup scoring <code>≥75/100</code> day or night (setup score, not a win probability)."
+                            "The scanner will hunt around the clock and send every setup scoring <code>≥80/100</code> day or night (setup score, not a win probability)."
                         )
                     send_telegram_message(mode_msg, chat_id=chat_id, reply_markup={"inline_keyboard": ap_kb})
                     return

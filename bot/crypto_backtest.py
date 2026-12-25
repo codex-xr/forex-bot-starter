@@ -75,7 +75,7 @@ def _period_bounds(prices: pd.DataFrame) -> tuple[str | None, str | None]:
 
 def backtest_symbol(
     symbol: str,
-    min_confidence: int = 75,
+    min_confidence: int = 80,
     interval: str = "4h",
     prices: pd.DataFrame | None = None,
     fee_bps: float = 5.0,
@@ -83,7 +83,7 @@ def backtest_symbol(
     max_hold_bars: int = 30,
 ) -> dict:
     """Backtest one symbol. ``min_confidence`` is the minimum setup score /100
-    (default 75 to match live AutoPilot). Pass ``prices`` to avoid fetching."""
+    (default 80 to match live AutoPilot). Pass ``prices`` to avoid fetching."""
     if prices is None:
         try:
             prices = fetch_live_candles(symbol, interval=interval, outputsize=500)
@@ -325,7 +325,7 @@ def backtest_symbol(
 
 
 def run_crypto_profitability_check(
-    min_confidence: int = 75,
+    min_confidence: int = 80,
     symbols: list[str] | None = None,
 ) -> list[dict]:
     universe = symbols or CRYPTO_PAIRS
