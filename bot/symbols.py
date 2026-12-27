@@ -37,6 +37,12 @@ BINANCE_SYMBOLS = {
     "PENGU_USD": {"spot": "PENGUUSDT", "futures": "PENGUUSDT"},
     "MOG_USD": {"spot": None, "futures": "1000000MOGUSDT"},
     "PEOPLE_USD": {"spot": "PEOPLEUSDT", "futures": "PEOPLEUSDT"},
+    # Upcomers / Hyperliquid additions
+    "HYPE_USD": {"spot": "HYPEUSDT", "futures": "HYPEUSDT"},
+    "FARTCOIN_USD": {"spot": "FARTCOINUSDT", "futures": "FARTCOINUSDT"},
+    "POPCAT_USD": {"spot": "POPCATUSDT", "futures": "POPCATUSDT"},
+    "VIRTUAL_USD": {"spot": "VIRTUALUSDT", "futures": "VIRTUALUSDT"},
+    "AAVE_USD": {"spot": "AAVEUSDT", "futures": "AAVEUSDT"},
 }
 
 DEX_POOLS = {
@@ -68,6 +74,11 @@ GATE_SYMBOLS = {
     "SUI_USD": "SUI_USDT",
     "NEAR_USD": "NEAR_USDT",
     "LTC_USD": "LTC_USDT",
+    "HYPE_USD": "HYPE_USDT",
+    "FARTCOIN_USD": "FARTCOIN_USDT",
+    "POPCAT_USD": "POPCAT_USDT",
+    "VIRTUAL_USD": "VIRTUAL_USDT",
+    "AAVE_USD": "AAVE_USDT",
 }
 
 DEX_POOL_FALLBACKS = {
@@ -106,6 +117,12 @@ DISPLAY_NAMES = {
     "MOG_USD": "MOGUSD",
     "PEOPLE_USD": "PEOPLEUSD",
     "ELON_USD": "ELONUSD",
+    # Upcomers / Hyperliquid additions
+    "HYPE_USD": "HYPEUSD",
+    "FARTCOIN_USD": "FARTCOINUSD",
+    "POPCAT_USD": "POPCATUSD",
+    "VIRTUAL_USD": "VIRTUALUSD",
+    "AAVE_USD": "AAVEUSD",
 }
 
 PIP_VALUES = {
@@ -136,6 +153,11 @@ PIP_VALUES = {
     "MOG_USD": 0.000000001,
     "PEOPLE_USD": 0.0001,
     "ELON_USD": 0.000000001,
+    "HYPE_USD": 0.01,
+    "FARTCOIN_USD": 0.0001,
+    "POPCAT_USD": 0.0001,
+    "VIRTUAL_USD": 0.0001,
+    "AAVE_USD": 0.01,
 }
 
 

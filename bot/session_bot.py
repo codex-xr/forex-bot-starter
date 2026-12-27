@@ -43,6 +43,9 @@ SESSION_WATCHLISTS = {
         "SUI_USD",
         "NEAR_USD",
         "LTC_USD",
+        "HYPE_USD",
+        "VIRTUAL_USD",
+        "AAVE_USD",
     ],
     "m1": [
         "WIF_USD",
@@ -60,6 +63,8 @@ SESSION_WATCHLISTS = {
         "MOG_USD",
         "PEOPLE_USD",
         "ELON_USD",
+        "FARTCOIN_USD",
+        "POPCAT_USD",
     ],
 }
 

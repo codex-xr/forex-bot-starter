@@ -123,6 +123,11 @@ SYMBOL_KEYWORD_MAP = {
     "LTC_USD": ["litecoin", "ltc"],
     "ADA_USD": ["cardano", "ada", "hoskinson"],
     "ELON_USD": ["dogelon", "elon mars"],
+    "HYPE_USD": ["hyperliquid", "$hype", "hype token"],
+    "FARTCOIN_USD": ["fartcoin"],
+    "POPCAT_USD": ["popcat"],
+    "VIRTUAL_USD": ["virtuals protocol", "$virtual", "virtual token"],
+    "AAVE_USD": ["aave", "$aave"],
 }
 
 
