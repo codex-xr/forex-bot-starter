@@ -40,7 +40,9 @@ DEFAULT_CRON_INTERVAL_SECONDS = 300
 
 def _cron_interval_seconds() -> int:
     try:
-        return max(60, int(os.getenv("AUTOPILOT_CRON_INTERVAL_SEC", "") or DEFAULT_CRON_INTERVAL_SECONDS))
+        # Cap at 300s: a stale env value (old 1200s default) must not
+        # reintroduce the 20-minute blind spot between 5-minute pokes.
+        return min(300, max(60, int(os.getenv("AUTOPILOT_CRON_INTERVAL_SEC", "") or DEFAULT_CRON_INTERVAL_SECONDS)))
     except (TypeError, ValueError):
         return DEFAULT_CRON_INTERVAL_SECONDS
 
