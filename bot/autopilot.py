@@ -547,7 +547,7 @@ class AutoPilot:
             self._note_cycle_error(f"News fetch failed: {exc}")
 
         candidates: list[tuple[str, object]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=15) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as executor:
             future_to_sym = {
                 executor.submit(self._evaluate_symbol, symbol): symbol
                 for symbol in ALL_WATCHLIST
