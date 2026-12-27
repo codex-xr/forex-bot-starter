@@ -201,6 +201,41 @@ def release_redis_lock_token(lock_key: str, token: str | None) -> bool:
     return False
 
 
+def extend_redis_lock_token(lock_key: str, token: str | None, ttl_seconds: int) -> bool:
+    """Extend a lock's TTL only if ``token`` is still its owner.
+
+    Used to turn a short claim lock into a long cooldown lock after the
+    protected work (e.g. a Telegram send) has been confirmed, so a process
+    death during the work only blocks the key for the short claim TTL.
+    """
+    if not token or str(token).startswith(("fail-open:", "pytest:")):
+        return False
+    url, token_cred = _redis_credentials()
+    ttl = max(1, int(ttl_seconds))
+    if not url or not token_cred:
+        with _LOCAL_LOCKS_GUARD:
+            held = _LOCAL_LOCKS.get(lock_key)
+            if not held or held[0] != str(token):
+                return False
+            _LOCAL_LOCKS[lock_key] = (held[0], time.time() + ttl)
+            return True
+    headers = {"Authorization": f"Bearer {token_cred}"}
+    script = (
+        "if redis.call('GET', KEYS[1]) == ARGV[1] then "
+        "return redis.call('EXPIRE', KEYS[1], ARGV[2]) else return 0 end"
+    )
+    try:
+        resp = requests.post(
+            url, headers=headers,
+            json=["EVAL", script, "1", lock_key, str(token), str(ttl)], timeout=1.5,
+        )
+        if resp.status_code == 200:
+            return resp.json().get("result") in (1, "1", True)
+    except Exception:
+        pass
+    return False
+
+
 def acquire_redis_lock(lock_key: str, ttl_seconds: int = 15, fail_closed_on_error: bool = False) -> bool:
     """Legacy bool API. Prefer acquire_redis_lock_token for new code.
 

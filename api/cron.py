@@ -37,6 +37,12 @@ class handler(BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": "Service startup failed"})
             return
 
+        # CRON_SECRET rollout: verify_cron_auth enforces the secret whenever
+        # CRON_SECRET is set in the environment (header "x-cron-secret" or
+        # "Authorization: Bearer <secret>"), and allows unauthenticated pokes
+        # only while it is unset. Set CRON_SECRET in Vercel AND in the hook /
+        # GitHub Actions callers in the same change, or their pokes will 401.
+        # Do not flip require_configured=True before that rollout is done.
         ok_auth, status_auth, err_auth = verify_cron_auth(self.headers, require_configured=False)
         if not ok_auth:
             self._send_json(status_auth, {"ok": False, "error": err_auth})

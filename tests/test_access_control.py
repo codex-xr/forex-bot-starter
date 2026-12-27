@@ -26,6 +26,8 @@ from bot.access_control import (
 
 @pytest.fixture(autouse=True)
 def clear_store():
+    from bot.access_control import _REDEEM_FAILURES
+    _REDEEM_FAILURES.clear()
     _STORE["keys"].clear()
     _STORE["users"].clear()
     _STORE["schedules"].clear()
@@ -113,6 +115,36 @@ class TestKeyGenerationAndRedemption:
         ok2, msg2 = redeem_key(222, user2, key)
         assert ok2 is False
         assert "already been redeemed" in msg2
+
+    def test_key_random_part_is_64_bit(self):
+        import re
+        key, _ = generate_key("30d")
+        m = re.fullmatch(r"VIP-([0-9A-F]{16})-30D", key)
+        assert m, key
+        key2, _ = generate_key("30d", access_tier="poly")
+        assert re.fullmatch(r"VIP-POLY-([0-9A-F]{16})-30D", key2), key2
+
+    def test_old_short_key_still_redeems(self):
+        _STORE["keys"]["VIP-ABC123-30D"] = {
+            "key": "VIP-ABC123-30D", "days": 30, "label": "30 Days",
+            "access_tier": "crypto", "status": "unused",
+            "used_by": None, "used_at": None,
+        }
+        ok, _ = redeem_key(424242, {"username": "legacy"}, "VIP-ABC123-30D")
+        assert ok is True
+
+    def test_redeem_throttle_after_5_failures(self):
+        for i in range(5):
+            ok, msg = redeem_key(313131, {}, f"VIP-FAKE{i:04d}-30D")
+            assert ok is False
+            assert "Invalid Activation Key" in msg
+        key, _ = generate_key("30d")
+        ok, msg = redeem_key(313131, {"username": "throttled"}, key)
+        assert ok is False
+        assert "Too many failed" in msg
+        # A different user is unaffected.
+        ok2, _ = redeem_key(323232, {"username": "fine"}, key)
+        assert ok2 is True
 
     def test_cannot_redeem_invalid_key(self):
         ok, msg = redeem_key(999, {}, "VIP-FAKEXX-30D")

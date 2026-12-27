@@ -540,7 +540,7 @@ class TestCrypto4HEngine:
         sig = se._crypto_trend_pullback_4h(data, "ETH_USD", btc_ok)
         if 38.0 <= last["rsi"] <= 50.0 and last["close"] > last["ema20"]:
             assert sig.action == "BUY"
-            assert sig.confidence == 86
+            assert 78 <= sig.confidence <= 95
         rep = se._make_report("ETH_USD", "BUY", 86, "Bullish", float(last["close"]), float(last["atr"]), "Test", data=data)
         risk = rep.entry - rep.stop_loss
         assert round(rep.tp1 - rep.entry, 4) == round(risk * 2.0, 4)
@@ -738,7 +738,7 @@ class TestPullbackAndBreakoutRules:
         dipped = _strategy_df(101.0, prior_lows=[99.5] * 6,
                               prior_closes=[100.2] * 6, prior_rsi=44.0, rsi_last=45.0)
         sig = se._crypto_trend_pullback_4h(dipped, "ETH_USD", btc_ok)
-        assert sig.action == "BUY" and sig.confidence == 86
+        assert sig.action == "BUY" and 78 <= sig.confidence <= 95
 
     def test_pullback_extension_cap(self):
         import bot.signal_engine as se
@@ -796,3 +796,117 @@ class TestTrimFormingBar:
             assert len(trimmed) == 29
         else:
             assert len(trimmed) == 30
+
+
+class TestGraduatedScoringAndSmartMoneyGate:
+    def test_two_pullback_setups_score_differently(self):
+        import bot.signal_engine as se
+        btc_ok = {"close": 90000.0, "ema50": 85000.0, "ema200": 80000.0}
+        # Strong: RSI at ideal, close near EMA20, high rvol/ADX.
+        strong = _strategy_df(100.4, prior_lows=[99.5] * 6,
+                              prior_closes=[100.2] * 6, prior_rsi=42.0,
+                              rsi_last=44.0, rvol=2.2)
+        strong["adx"] = 38.0
+        # Weak-but-firing: RSI at band edge, extended ~1 ATR, thin volume.
+        weak = _strategy_df(101.9, prior_lows=[99.5] * 6,
+                            prior_closes=[100.2] * 6, prior_rsi=44.0,
+                            rsi_last=50.0, rvol=0.5)
+        weak["adx"] = 16.0
+        s_sig = se._crypto_trend_pullback_4h(strong, "ETH_USD", btc_ok)
+        w_sig = se._crypto_trend_pullback_4h(weak, "ETH_USD", btc_ok)
+        assert s_sig.action == w_sig.action == "BUY"
+        assert s_sig.confidence > w_sig.confidence + 3
+        assert s_sig.confidence >= 85
+        assert 78 <= w_sig.confidence <= 95
+
+    def test_breakout_score_spreads_with_rvol(self):
+        import bot.signal_engine as se
+        btc_ok = {"close": 90000.0, "ema50": 85000.0, "ema200": 80000.0}
+        lo = _strategy_df(100.5, hi30=99.0, atr_val=2.0, rsi_last=60.0, rvol=1.2)
+        lo["ema50"] = 98.0; lo["adx"] = 20.0
+        hi = _strategy_df(99.4, hi30=99.0, atr_val=2.0, rsi_last=60.0, rvol=2.4)
+        hi["ema50"] = 98.0; hi["adx"] = 38.0
+        lo_sig = se._crypto_bull_breakout_4h(lo, "ETH_USD", btc_ok)
+        hi_sig = se._crypto_bull_breakout_4h(hi, "ETH_USD", btc_ok)
+        assert lo_sig.action == hi_sig.action == "BUY"
+        assert hi_sig.confidence > lo_sig.confidence
+
+    def test_smart_money_opposition_cannot_bypass_80_bar(self):
+        import bot.signal_engine as se
+        from bot.binance_engine import BinanceSmartMoneyMetrics
+        se._SM_CACHE.clear()
+        data = compute_indicators(_ohcv_close([100.0] * 100))
+        opposed = BinanceSmartMoneyMetrics(
+            symbol="BTC_USD", taker_buy_pct=40.0, taker_sell_pct=60.0,
+            bias="BEARISH", confidence_modifier=15,
+            summary_text="• Taker Volume Delta: 40% Buys",
+        )
+        with patch("bot.signal_engine._quality_gate") as mock_gate, \
+             patch("bot.binance_engine.analyze_binance_smart_money", return_value=opposed):
+            mock_gate.return_value = SignalReport(
+                symbol="BTCUSD", action="BUY", confidence=86, trend="Bullish",
+                entry=99.5, stop_loss=98.0, take_profit=101.0, reason="Pullback",
+            )
+            report = _analyze_crypto_setup("BTC_USD", data, "bullish", min_confidence=80)
+        se._SM_CACHE.clear()
+        assert report.action == "WAIT"
+        assert report.confidence == 71
+        assert "smart-money adjustment" in report.reason
+
+    def test_smart_money_not_fetched_for_wait(self):
+        import bot.signal_engine as se
+        se._SM_CACHE.clear()
+        data = compute_indicators(_ohcv_close([100.0] * 100))
+        with patch("bot.signal_engine._quality_gate") as mock_gate, \
+             patch("bot.binance_engine.analyze_binance_smart_money") as mock_sm:
+            mock_gate.return_value = SignalReport(
+                symbol="BTCUSD", action="WAIT", confidence=50, trend="Ranging",
+                entry=None, stop_loss=None, take_profit=None, reason="weak",
+            )
+            report = _analyze_crypto_setup("BTC_USD", data, "neutral", min_confidence=80)
+        assert report.action == "WAIT"
+        mock_sm.assert_not_called()
+
+    def test_smart_money_cached_per_symbol(self):
+        import bot.signal_engine as se
+        from bot.binance_engine import BinanceSmartMoneyMetrics
+        se._SM_CACHE.clear()
+        data = compute_indicators(_ohcv_close([100.0] * 100))
+        metrics = BinanceSmartMoneyMetrics(
+            symbol="ETH_USD", taker_buy_pct=60.0, taker_sell_pct=40.0,
+            bias="BULLISH", confidence_modifier=5, summary_text="• x",
+        )
+        with patch("bot.binance_engine.analyze_binance_smart_money",
+                   return_value=metrics) as mock_sm:
+            assert se._get_smart_money("ETH_USD", data) is metrics
+            assert se._get_smart_money("ETH_USD", data) is metrics
+        assert mock_sm.call_count == 1
+        se._SM_CACHE.clear()
+
+    def test_btc_macro_single_flight(self):
+        import threading
+        import bot.signal_engine as se
+        calls = {"n": 0}
+        prices = _ohcv_close([100.0 + i * 0.5 for i in range(260)])
+        prices["volume"] = [1000.0] * 260
+        def fake_fetch(*a, **k):
+            calls["n"] += 1
+            import time as _t; _t.sleep(0.05)
+            return prices.copy()
+        old_cache = dict(se._BTC_LEADER_CACHE)
+        se._BTC_LEADER_CACHE.update({"ts": 0.0, "data": None})
+        try:
+            with patch.dict("os.environ", {}, clear=False), \
+                 patch("bot.market_data.fetch_live_candles", side_effect=fake_fetch):
+                import os
+                os.environ.pop("PYTEST_CURRENT_TEST", None)
+                results = []
+                threads = [threading.Thread(
+                    target=lambda: results.append(se._get_btc_macro_state("ETH_USD")))
+                    for _ in range(8)]
+                [th.start() for th in threads]
+                [th.join() for th in threads]
+            assert calls["n"] == 1
+            assert all(isinstance(r, dict) for r in results)
+        finally:
+            se._BTC_LEADER_CACHE.update(old_cache)

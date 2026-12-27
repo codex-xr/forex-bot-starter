@@ -2,6 +2,7 @@ import os
 import json
 import secrets
 import threading
+from contextlib import contextmanager
 import time
 import html
 import re
@@ -9,7 +10,12 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import requests
 from dotenv import load_dotenv
-from bot.web_security import acquire_redis_lock, release_redis_lock
+from bot.web_security import (
+    acquire_redis_lock,
+    acquire_redis_lock_token,
+    release_redis_lock,
+    release_redis_lock_token,
+)
 
 load_dotenv()
 
@@ -28,6 +34,76 @@ _INITIAL_ADMIN_IDS = _parse_admin_ids()
 ADMIN_CHAT_ID = _INITIAL_ADMIN_IDS[0] if _INITIAL_ADMIN_IDS else None
 
 _STORE_LOCK = threading.RLock()
+
+# Cross-instance mutation lock: every whole-blob store mutation must hold
+# this owner-token Redis lock (local lock when Redis is unconfigured) and
+# force-reload inside it, or concurrent serverless instances lose updates.
+_STORE_MUTATION_LOCK_KEY = "access_store_mutation"
+
+
+@contextmanager
+def _store_mutation_lock():
+    """Yield True if the cross-instance store lock was acquired."""
+    token = acquire_redis_lock_token(
+        _STORE_MUTATION_LOCK_KEY, ttl_seconds=15, fail_closed_on_error=True
+    )
+    if not token:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        release_redis_lock_token(_STORE_MUTATION_LOCK_KEY, token)
+
+
+# Failed VIP-key redeem throttle: 5 failures / 10 minutes per user.
+_REDEEM_FAIL_LIMIT = 5
+_REDEEM_FAIL_WINDOW_SECONDS = 600
+_REDEEM_FAILURES: dict[str, list[float]] = {}
+_REDEEM_FAILURES_LOCK = threading.Lock()
+
+
+def _redeem_throttled(chat_id_str: str) -> bool:
+    now = time.time()
+    with _REDEEM_FAILURES_LOCK:
+        fails = [ts for ts in _REDEEM_FAILURES.get(chat_id_str, [])
+                 if now - ts < _REDEEM_FAIL_WINDOW_SECONDS]
+        _REDEEM_FAILURES[chat_id_str] = fails
+        return len(fails) >= _REDEEM_FAIL_LIMIT
+
+
+def _record_redeem_failure(chat_id_str: str) -> None:
+    with _REDEEM_FAILURES_LOCK:
+        _REDEEM_FAILURES.setdefault(chat_id_str, []).append(time.time())
+
+
+def _clear_redeem_failures(chat_id_str: str) -> None:
+    with _REDEEM_FAILURES_LOCK:
+        _REDEEM_FAILURES.pop(chat_id_str, None)
+
+
+def _locked_mutation(busy_result):
+    """Decorator: run a store mutation under the cross-instance lock.
+
+    The wrapped function force-reloads the store inside the lock, so the
+    read-modify-write of the whole blob cannot clobber another instance.
+    """
+    def decorator(fn):
+        from functools import wraps
+
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            with _store_mutation_lock() as acquired:
+                if not acquired:
+                    return busy_result
+                return fn(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
+_STORE_BUSY_MSG = "⏳ Store is busy (another update in progress). Please try again in a moment."
 
 # In-memory cache
 _STORE: dict = {
@@ -153,26 +229,36 @@ def _load_store(force: bool = False) -> dict:
         return _STORE
 
 
-def _save_store() -> None:
+def _save_store() -> bool:
+    """Persist the store. Returns False when the save did not land (local
+    write failed, cloud load previously failed, or cloud save failed) so
+    callers can surface it instead of reporting false success."""
     global _STORE, _LAST_SYNC_TS
     with _STORE_LOCK:
         _LAST_SYNC_TS = time.time()
         if os.getenv("PYTEST_CURRENT_TEST"):
-            return
+            return True
         # 1. Save locally
+        local_ok = True
         try:
             path = _get_store_path()
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(_STORE, f, indent=2)
         except Exception as exc:
+            local_ok = False
             print(f"[AccessControl] Error saving store: {exc}")
 
         # 2. Save to cloud ONLY if cloud load did not fail (protects cloud state from stale/empty overwrites)
+        cloud_configured = bool(
+            os.getenv("UPSTASH_REDIS_REST_URL", "").strip()
+            and os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+        )
+        if not cloud_configured:
+            return local_ok
         if _AC_CLOUD_LOAD_FAILED:
             print("[AccessControl] Skipping cloud save because cloud load failed (protecting cloud state).")
-        else:
-            _save_to_cloud(_STORE)
-
+            return False
+        return _save_to_cloud(_STORE) and local_ok
 
 try:
     _load_store()
@@ -275,6 +361,7 @@ def format_tier_label(tier_str: str | None) -> str:
     return TIER_LABELS.get(t, TIER_LABELS["crypto"])
 
 
+@_locked_mutation(("", _STORE_BUSY_MSG))
 def generate_key(duration_str: str = "30d", note: str = "", access_tier: str | None = None) -> tuple[str, str]:
     """
     Generates a unique VIP key and saves it to the store.
@@ -296,7 +383,6 @@ def generate_key(duration_str: str = "30d", note: str = "", access_tier: str | N
                 resolved_tier = normalize_access_tier(first_word)
                 clean_note = " ".join(clean_note.split()[1:]).strip()
 
-        random_part = secrets.token_hex(3).upper()
         dur_tag = "LIFE" if days is None else f"{days}D"
         tier_tag = ""
         if resolved_tier == "poly":
@@ -304,7 +390,16 @@ def generate_key(duration_str: str = "30d", note: str = "", access_tier: str | N
         elif resolved_tier == "both":
             tier_tag = "BOTH-"
 
-        key_code = f"VIP-{tier_tag}{random_part}-{dur_tag}"
+        # 64-bit random part (was 24-bit, brute-forceable); never overwrite
+        # an existing key on collision.
+        key_code = ""
+        for _attempt in range(20):
+            candidate = f"VIP-{tier_tag}{secrets.token_hex(8).upper()}-{dur_tag}"
+            if candidate not in _STORE["keys"]:
+                key_code = candidate
+                break
+        if not key_code:
+            return "", "❌ Could not generate a unique key. Please try again."
 
         _STORE["keys"][key_code] = {
             "key": key_code,
@@ -317,7 +412,9 @@ def generate_key(duration_str: str = "30d", note: str = "", access_tier: str | N
             "used_by": None,
             "used_at": None,
         }
-        _save_store()
+        if _save_store() is False:
+            del _STORE["keys"][key_code]
+            return "", "❌ Failed to save the new key. Please try again."
         return key_code, label
 
 
@@ -354,6 +451,8 @@ def redeem_key(chat_id: int | str, user_info: dict, key_code: str) -> tuple[bool
     key_clean = _clean_target(key_code).upper()
     if not key_clean:
         return False, "❌ Invalid Activation Key. Please double check the code."
+    if _redeem_throttled(chat_id_str):
+        return False, "🚫 Too many failed key attempts. Please wait 10 minutes and try again."
 
     lock_key = f"ac_redeem:{key_clean}"
     if not acquire_redis_lock(lock_key, ttl_seconds=10, fail_closed_on_error=True):
@@ -367,10 +466,12 @@ def redeem_key(chat_id: int | str, user_info: dict, key_code: str) -> tuple[bool
                 return False, "🚫 <b>Account Revoked:</b> Your access has been terminated by the Administrator and cannot redeem keys."
 
             if key_clean not in _STORE["keys"]:
+                _record_redeem_failure(chat_id_str)
                 return False, "❌ Invalid Activation Key. Please double check the code."
 
             key_data = _STORE["keys"][key_clean]
             if key_data["status"] != "unused":
+                _record_redeem_failure(chat_id_str)
                 used_date = key_data.get("used_at", "earlier")
                 return False, f"❌ This Activation Key has already been redeemed on {used_date}."
 
@@ -427,6 +528,7 @@ def redeem_key(chat_id: int | str, user_info: dict, key_code: str) -> tuple[bool
             }
             _save_store()
 
+            _clear_redeem_failures(chat_id_str)
             tier_display = format_tier_label(final_tier)
             return True, (
                 f"🎉 <b>Access Activated Successfully!</b>\n\n"
@@ -527,6 +629,7 @@ def is_user_authorized(
         return True, "active"
 
 
+@_locked_mutation((False, _STORE_BUSY_MSG))
 def revoke_user(target: str) -> tuple[bool, str]:
     """
     Revokes / terminates access for ANY user by Chat ID or @username.
@@ -561,13 +664,15 @@ def revoke_user(target: str) -> tuple[bool, str]:
                 "last_active": now_str,
                 "revoked_at": now_str,
             }
-            _save_store()
+            if _save_store() is False:
+                return False, "❌ Failed to save the revocation. Please try again."
             return True, f"🚫 Access for <code>{html.escape(found_id)}</code> has been <b>REVOKED & BANNED</b>."
 
         user = _STORE["users"][found_id]
         user["status"] = "revoked"
         user["revoked_at"] = now_str
-        _save_store()
+        if _save_store() is False:
+            return False, "❌ Failed to save the revocation. Please try again."
 
         raw_name = f"@{user.get('username')}" if user.get("username") and user.get("username") != "Unknown" else user.get("first_name", found_id)
         safe_name = html.escape(str(raw_name))
@@ -575,6 +680,7 @@ def revoke_user(target: str) -> tuple[bool, str]:
         return True, f"🚫 Access for <b>{safe_name}</b> (ID: <code>{safe_id}</code>) has been <b>REVOKED & BANNED</b>."
 
 
+@_locked_mutation((False, _STORE_BUSY_MSG))
 def unban_user(target: str) -> tuple[bool, str]:
     """
     Unbans / restores access for a previously revoked user by Chat ID or @username.
@@ -617,13 +723,15 @@ def unban_user(target: str) -> tuple[bool, str]:
             user["status"] = "pending"
             status_msg = "Unbanned (User can now redeem a key or receive an admin grant)"
 
-        _save_store()
+        if _save_store() is False:
+            return False, "❌ Failed to save the restore. Please try again."
         raw_name = f"@{user.get('username')}" if user.get("username") and user.get("username") != "Unknown" else user.get("first_name", found_id)
         safe_name = html.escape(str(raw_name))
         safe_id = html.escape(str(found_id))
         return True, f"✅ Access for <b>{safe_name}</b> (ID: <code>{safe_id}</code>) has been <b>RESTORED</b>.\n• {status_msg}"
 
 
+@_locked_mutation((False, _STORE_BUSY_MSG))
 def grant_user(
     target: str,
     duration_str: str = "30d",
@@ -677,7 +785,8 @@ def grant_user(
             "key_used": admin_note,
             "last_active": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
         }
-        _save_store()
+        if _save_store() is False:
+            return False, "❌ Failed to save the grant. Please try again."
         safe_id = html.escape(str(found_id))
         safe_label = html.escape(str(label))
         safe_tier = html.escape(format_tier_label(resolved_tier))
@@ -1020,6 +1129,7 @@ def parse_schedule_timing(time_expr: str) -> tuple[float | None, int | None, str
     return None, None, "Invalid Timing", False
 
 
+@_locked_mutation((False, _STORE_BUSY_MSG))
 def create_scheduled_broadcast(time_expr: str, message_text: str, target: str = "all") -> tuple[bool, str]:
     """
     Creates and stores a scheduled or recurring broadcast.
@@ -1058,7 +1168,9 @@ def create_scheduled_broadcast(time_expr: str, message_text: str, target: str = 
             "executions_count": 0,
             "last_executed_at": None,
         }
-        _save_store()
+        if _save_store() is False:
+            del _STORE["schedules"][sched_id]
+            return False, "❌ Failed to save the schedule. Please try again."
 
         safe_id = html.escape(sched_id)
         safe_label = html.escape(label)
@@ -1176,8 +1288,8 @@ def process_due_broadcasts() -> list[dict]:
                     sent_count = 0
                     for cid in recipients:
                         try:
-                            send_telegram_message(broadcast_text, chat_id=cid)
-                            sent_count += 1
+                            if send_telegram_message(broadcast_text, chat_id=cid) is True:
+                                sent_count += 1
                             time.sleep(0.04)
                         except Exception as exc:
                             print(f"[ScheduledBroadcast] Error sending to {cid}: {exc}")

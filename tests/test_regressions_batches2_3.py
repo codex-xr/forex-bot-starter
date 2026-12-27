@@ -68,7 +68,7 @@ class TestAutoPilotAndPaperFixes:
         with patch("bot.autopilot.ALL_WATCHLIST", ["BTC_USD", "ETH_USD"]), \
              patch("bot.autopilot.fetch_live_candles", return_value=mock_df), \
              patch("bot.autopilot.analyze_setup", side_effect=reports), \
-             patch("bot.autopilot.send_telegram_message") as mock_send:
+             patch("bot.autopilot.send_telegram_message", return_value=True) as mock_send:
             triggered = ap.run_cycle()
 
         assert triggered == ["ETH_USD"]

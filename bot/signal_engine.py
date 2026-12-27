@@ -804,38 +804,40 @@ def _get_btc_macro_state(symbol: str, data: pd.DataFrame | None = None) -> dict 
         return None
 
     import time
-    now = time.time()
+    # Single-flight: hold the lock across the fetch so 20 scan workers on a
+    # cold cache do not all fetch BTC candles at once. Waiters re-check the
+    # cache after acquiring the lock (double-checked locking) and reuse the
+    # fresh snapshot instead of fetching again.
     with _BTC_LEADER_LOCK:
+        now = time.time()
         cached_ts = float(_BTC_LEADER_CACHE.get("ts") or 0.0)
         cached = _BTC_LEADER_CACHE.get("data")
         if isinstance(cached, dict) and "ema200" in cached and (now - cached_ts) <= 60.0:
             return cached
-
-    try:
-        from bot.market_data import fetch_live_candles
-        btc_raw = fetch_live_candles("BTC_USD", interval="4h", outputsize=300)
-        btc_raw = _trim_unclosed_4h_candle(btc_raw)
-        if btc_raw is not None and len(btc_raw) >= 40:
-            btc_df = compute_indicators(btc_raw)
-            b_last = btc_df.iloc[-1]
-            btc_state = {
-                "bias": htf_bias(btc_df),
-                "close": float(b_last["close"]),
-                "ema20": float(b_last["ema20"]),
-                "ema50": float(b_last["ema50"]),
-                "ema200": float(b_last["ema200"]),
-                "rsi": float(b_last["rsi"]) if pd.notna(b_last["rsi"]) else 50.0,
-                "macd_hist": float(b_last["macd_hist"]) if pd.notna(b_last["macd_hist"]) else 0.0,
-            }
-            with _BTC_LEADER_LOCK:
-                _BTC_LEADER_CACHE["ts"] = now
+        try:
+            from bot.market_data import fetch_live_candles
+            btc_raw = fetch_live_candles("BTC_USD", interval="4h", outputsize=300)
+            btc_raw = _trim_unclosed_4h_candle(btc_raw)
+            if btc_raw is not None and len(btc_raw) >= 40:
+                btc_df = compute_indicators(btc_raw)
+                b_last = btc_df.iloc[-1]
+                btc_state = {
+                    "bias": htf_bias(btc_df),
+                    "close": float(b_last["close"]),
+                    "ema20": float(b_last["ema20"]),
+                    "ema50": float(b_last["ema50"]),
+                    "ema200": float(b_last["ema200"]),
+                    "rsi": float(b_last["rsi"]) if pd.notna(b_last["rsi"]) else 50.0,
+                    "macd_hist": float(b_last["macd_hist"]) if pd.notna(b_last["macd_hist"]) else 0.0,
+                }
+                _BTC_LEADER_CACHE["ts"] = time.time()
                 _BTC_LEADER_CACHE["data"] = btc_state
-            return btc_state
-    except Exception:
-        pass
-    if isinstance(cached, dict) and (now - cached_ts) <= 600.0:
-        return cached
-    return None
+                return btc_state
+        except Exception:
+            pass
+        if isinstance(cached, dict) and (now - cached_ts) <= 600.0:
+            return cached
+        return None
 
 
 def _btc_direction_ok(btc_state: dict | None, side: str, data_last: pd.Series, require_strong_bull: bool = False) -> bool:
@@ -853,6 +855,58 @@ def _btc_direction_ok(btc_state: dict | None, side: str, data_last: pd.Series, r
     if side == "BUY":
         return cc > ce200 and ce50 > ce200
     return cc < ce200 and ce50 < ce200
+
+
+
+def _graduated_score(base: float, action: str, last: pd.Series,
+                     extension_atr: float, rsi_ideal: float,
+                     rsi_span: float = 14.0) -> int:
+    """Continuous quality adjustment on top of a strategy's base score.
+
+    The three 4H strategies used to emit fixed 86/84/85, so ranking 45
+    pairs was mostly watchlist order. This spreads firing setups roughly
+    78-95 from measurable quality: RSI position vs the strategy's ideal,
+    extension beyond EMA20/breakout level (closer = less chasing), ADX
+    trend strength, relative volume, and EMA50/200 separation in ATRs.
+    Adjustments are bounded and can only reward a setup that already met
+    every hard strategy condition -- a weak/non-firing setup never gets
+    here, so nothing crosses the 80 bar that did not genuinely qualify.
+    Missing indicators contribute 0 (neutral), never a fabricated bonus.
+    """
+    score = float(base)
+    try:
+        rsi_v = float(last["rsi"]) if "rsi" in last and pd.notna(last["rsi"]) else None
+    except Exception:
+        rsi_v = None
+    if rsi_v is not None and rsi_span > 0:
+        # +3 at the ideal RSI, fading to -2 at the edge of the allowed band.
+        closeness = max(0.0, 1.0 - abs(rsi_v - rsi_ideal) / rsi_span)
+        score += -2.0 + 5.0 * closeness
+    # Extension: 0 ATR past the level = +3, 1 ATR (the chase cap) = 0.
+    ext = min(max(float(extension_atr or 0.0), 0.0), 1.0)
+    score += 3.0 * (1.0 - ext)
+    try:
+        adx_v = float(last["adx"]) if "adx" in last and pd.notna(last["adx"]) else None
+    except Exception:
+        adx_v = None
+    if adx_v is not None:
+        # ADX 15 (no trend) = -1, 40+ (strong trend) = +3.
+        score += -1.0 + 4.0 * min(max((adx_v - 15.0) / 25.0, 0.0), 1.0)
+    try:
+        rvol_v = float(last["rvol"]) if "rvol" in last and pd.notna(last["rvol"]) else None
+    except Exception:
+        rvol_v = None
+    if rvol_v is not None and rvol_v > 0:
+        # RVol 0.8x = 0, 2.0x+ = +3. Thin volume never subtracts (no
+        # liquidity floor by owner decision); it just earns no bonus.
+        score += 3.0 * min(max((rvol_v - 0.8) / 1.2, 0.0), 1.0)
+    try:
+        atr_v = float(last["atr"]) if "atr" in last and pd.notna(last["atr"]) else 0.0
+        sep = abs(float(last["ema50"]) - float(last["ema200"])) / atr_v if atr_v > 0 else 0.0
+        score += 2.0 * min(sep / 2.0, 1.0)
+    except Exception:
+        pass
+    return int(round(min(95.0, max(78.0, score))))
 
 
 def _crypto_trend_pullback_4h(data: pd.DataFrame, symbol: str, btc_state: dict | None = None) -> StrategySignal:
@@ -882,7 +936,8 @@ def _crypto_trend_pullback_4h(data: pd.DataFrame, symbol: str, btc_state: dict |
         not_extended = (close - ema20) <= 1.0 * atr_val
         if dipped and not_extended and 38.0 <= curr_rsi <= 50.0 and close > open_p and close > ema20:
             return StrategySignal(
-                "4H Trend Pullback", "BUY", 86,
+                "4H Trend Pullback", "BUY",
+                _graduated_score(80, "BUY", last, (close - ema20) / atr_val, rsi_ideal=44.0),
                 f"4H Trend Pullback BUY (dip to EMA20 reclaimed, RSI {curr_rsi:.0f}, within 1 ATR of EMA20, macro bullish)",
             )
     elif ema50 < ema200 and _btc_direction_ok(btc_state, "SELL", last):
@@ -894,7 +949,8 @@ def _crypto_trend_pullback_4h(data: pd.DataFrame, symbol: str, btc_state: dict |
         not_extended = (ema20 - close) <= 1.0 * atr_val
         if bounced and not_extended and 50.0 <= curr_rsi <= 62.0 and close < open_p and close < ema20:
             return StrategySignal(
-                "4H Trend Pullback", "SELL", 86,
+                "4H Trend Pullback", "SELL",
+                _graduated_score(80, "SELL", last, (ema20 - close) / atr_val, rsi_ideal=56.0),
                 f"4H Trend Pullback SELL (bounce to EMA20 rejected, RSI {curr_rsi:.0f}, within 1 ATR of EMA20, macro bearish)",
             )
     return StrategySignal("4H Trend Pullback", "HOLD", 0, "")
@@ -927,7 +983,8 @@ def _crypto_bull_breakout_4h(data: pd.DataFrame, symbol: str, btc_state: dict | 
         and rvol >= 1.15
     ):
         return StrategySignal(
-            "4H Bull Breakout", "BUY", 84,
+            "4H Bull Breakout", "BUY",
+            _graduated_score(79, "BUY", last, (close - float(hi30)) / atr_val, rsi_ideal=60.0),
             f"4H Bull Breakout BUY (30-bar high break within 1 ATR, RVol {rvol:.1f}x, RSI {curr_rsi:.0f})",
         )
     return StrategySignal("4H Bull Breakout", "HOLD", 0, "")
@@ -956,7 +1013,8 @@ def _crypto_bear_breakdown_4h(data: pd.DataFrame, symbol: str, btc_state: dict |
         and curr_rsi > 32.0
     ):
         return StrategySignal(
-            "4H Bear Breakdown", "SELL", 85,
+            "4H Bear Breakdown", "SELL",
+            _graduated_score(79, "SELL", last, (float(lo20) - close) / atr_val, rsi_ideal=40.0),
             f"4H Bear Breakdown SELL (20-bar support break within 1 ATR, RVol {rvol:.1f}x, RSI {curr_rsi:.0f})",
         )
     return StrategySignal("4H Bear Breakdown", "HOLD", 0, "")
@@ -1000,6 +1058,41 @@ def _wait_report(report: SignalReport, confidence: int, reason: str,
     )
 
 
+
+_SM_CACHE_LOCK = threading.Lock()
+_SM_CACHE: dict[str, tuple[float, object]] = {}
+_SM_CACHE_TTL_SEC = 300.0
+
+
+def _get_smart_money(symbol: str, data: pd.DataFrame):
+    """Smart-money metrics for a candidate, cached per symbol ~5 minutes.
+
+    Returns None when the pair has no Binance derivatives coverage or the
+    fetch fails -- callers treat that as modifier 0 / no veto, never a crash.
+    """
+    import time
+    now = time.time()
+    with _SM_CACHE_LOCK:
+        hit = _SM_CACHE.get(symbol)
+        if hit is not None and (now - hit[0]) <= _SM_CACHE_TTL_SEC:
+            return hit[1]
+    metrics = None
+    try:
+        from bot.binance_engine import analyze_binance_smart_money
+        metrics = analyze_binance_smart_money(symbol, data)
+    except Exception as sm_err:
+        print(f"[SignalEngine] Binance smart money error for {symbol}: {sm_err}")
+        metrics = None
+    # A metrics object with no evidence at all (no taker data, no
+    # derivatives) is "no coverage", not a neutral reading.
+    if metrics is not None and not getattr(metrics, "summary_text", None) \
+            and not getattr(metrics, "confidence_modifier", 0):
+        metrics = None
+    with _SM_CACHE_LOCK:
+        _SM_CACHE[symbol] = (now, metrics)
+    return metrics
+
+
 def _analyze_crypto_setup(
     symbol: str,
     data: pd.DataFrame,
@@ -1014,13 +1107,11 @@ def _analyze_crypto_setup(
     # into old candles. Keep only features available from the candle window.
     backtest_mode = os.getenv("BACKTEST_MODE", "").strip().lower() in ("1", "true", "yes")
 
+    # Smart money is fetched ONLY for an actual BUY/SELL candidate below,
+    # not for all 45 symbols every cycle (that was up to 135 HTTP calls
+    # before knowing whether any setup existed).
     sm_metrics = None
-    if not backtest_mode:
-        try:
-            from bot.binance_engine import analyze_binance_smart_money
-            sm_metrics = analyze_binance_smart_money(symbol, data)
-        except Exception as sm_err:
-            print(f"[SignalEngine] Binance smart money error for {symbol}: {sm_err}")
+    sm_text = None
 
     btc_state = _get_btc_macro_state(symbol, data)
     strategies = [
@@ -1030,7 +1121,6 @@ def _analyze_crypto_setup(
     ]
 
     report = _quality_gate(strategies, bias, data, symbol, min_confidence)
-    sm_text = sm_metrics.summary_text if sm_metrics and sm_metrics.summary_text else None
 
     # RSI exhaustion guard: no selling the bottom / buying the top.
     if report.action in ("BUY", "SELL"):
@@ -1059,6 +1149,14 @@ def _analyze_crypto_setup(
             except Exception:
                 pass
 
+    if report.action in ("BUY", "SELL") and not backtest_mode:
+        sm_metrics = _get_smart_money(symbol, data)
+        sm_text = sm_metrics.summary_text if sm_metrics and sm_metrics.summary_text else None
+        if sm_metrics is None:
+            # No derivatives coverage for this pair: modifier 0, no veto,
+            # and the reason says so instead of silently pretending.
+            report = replace(report, reason=report.reason + " (no Binance derivatives coverage; smart-money modifier 0)")
+
     # Smart-money veto, then SIGNED score adjustment: evidence for the trade
     # adds, evidence against it subtracts, neutral does nothing. (Previously
     # opposing evidence could only ever inflate the score.)
@@ -1079,6 +1177,17 @@ def _analyze_crypto_setup(
         )
         delta = modifier if aligned else (-modifier if opposed else 0)
         conf = max(0, min(98, report.confidence + delta))
+        # Threshold integrity: the signed adjustment must not smuggle a
+        # sub-threshold score through as a signal. An 86 opposed by smart
+        # money (-15) is a 71 -- below an 80 AutoPilot bar it is a WAIT,
+        # never a BUY/SELL labelled as meeting the bar.
+        gate_threshold = min_confidence if (min_confidence is not None and min_confidence > 0) else 65
+        if conf < gate_threshold:
+            return _wait_report(
+                report, conf,
+                f"Below setup-score threshold after smart-money adjustment "
+                f"({conf}/100 < {gate_threshold}/100): {report.reason}",
+                sm_text)
         return replace(report, confidence=conf, smart_money=sm_text)
 
     if sm_text:

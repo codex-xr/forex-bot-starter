@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 
 import requests
@@ -20,6 +21,28 @@ from bot.session_bot import ALL_WATCHLIST
 from bot.signal_engine import analyze_setup
 from bot.symbols import DISPLAY_NAMES, normalize_symbol
 from bot.telegram import send_telegram_message
+from bot.web_security import (
+    acquire_redis_lock_token,
+    extend_redis_lock_token,
+    release_redis_lock_token,
+)
+
+# Short claim held only while a signal is being sent; extended to the full
+# cooldown only after confirmed delivery. If the process dies mid-send the
+# symbol frees in minutes instead of being silenced for the whole cooldown.
+CLAIM_LOCK_TTL_SECONDS = 180
+# Hard budget for one scan sweep so a slow venue cannot blow the serverless
+# time limit and die before the best candidate is sent.
+SCAN_DEADLINE_SECONDS = 40.0
+# Full scans run at most this often (matches the 5-minute cron poke).
+DEFAULT_CRON_INTERVAL_SECONDS = 300
+
+
+def _cron_interval_seconds() -> int:
+    try:
+        return max(60, int(os.getenv("AUTOPILOT_CRON_INTERVAL_SEC", "") or DEFAULT_CRON_INTERVAL_SECONDS))
+    except (TypeError, ValueError):
+        return DEFAULT_CRON_INTERVAL_SECONDS
 
 REDIS_AUTOPILOT_KEY = "autopilot_store_data"
 _SIGNAL_SNAPSHOTS: dict[str, dict] = {}
@@ -150,6 +173,7 @@ class AutoPilot:
         broadcast_to_vips: bool = False,
         schedule_mode: str = "24/7",
         max_alerts_per_cycle: int = 1,
+        scan_deadline_seconds: float = SCAN_DEADLINE_SECONDS,
     ) -> None:
         self.min_confidence = min_confidence
         self.cooldown_seconds = cooldown_seconds
@@ -160,6 +184,7 @@ class AutoPilot:
         # SELLs) is usually one market thesis, not several independent bets.
         # Keep the broadcast basket deliberately small to avoid stacking risk.
         self.max_alerts_per_cycle = max(1, int(max_alerts_per_cycle))
+        self.scan_deadline_seconds = max(1.0, float(scan_deadline_seconds))
         self.is_active = True
         self.last_alerts: dict[str, float] = {}
         self.alert_history: list[dict] = []
@@ -256,44 +281,45 @@ class AutoPilot:
         except Exception as exc:
             print(f"[AutoPilot] Cloud save error: {exc}")
 
-    def _claim_cloud_alert_lock(self, symbol: str, action: str) -> bool:
-        """Atomically claims a cloud alert lock so simultaneous triggers never double-send the same signal."""
-        if os.getenv("PYTEST_CURRENT_TEST"):
-            return True
-        url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
-        token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
-        if not url or not token:
-            return True
-        try:
-            res = requests.post(
-                url,
-                headers={"Authorization": f"Bearer {token}"},
-                json=["SET", f"autopilot_lock:{symbol}", str(time.time()), "NX", "EX", str(self.cooldown_seconds)],
-                timeout=2.0,
-            )
-            if res.status_code == 200:
-                return res.json().get("result") == "OK"
-            return bool(os.getenv("PYTEST_CURRENT_TEST"))
-        except Exception:
-            return bool(os.getenv("PYTEST_CURRENT_TEST"))
+    def _claim_cloud_alert_lock(self, symbol: str, action: str) -> str | None:
+        """Claim a short-TTL owner-token lock before sending.
 
-    def _release_cloud_alert_lock(self, symbol: str) -> None:
-        """Best-effort release after a failed send so cooldown is not burned."""
+        Returns the owner token, or None if another instance already claimed
+        this symbol. The claim only becomes the full cooldown lock after
+        confirmed delivery (see _extend_cloud_alert_lock); a crash mid-send
+        therefore frees the symbol within CLAIM_LOCK_TTL_SECONDS.
+        """
+        if os.getenv("PYTEST_CURRENT_TEST") and not (
+            os.getenv("UPSTASH_REDIS_REST_URL", "").strip()
+            and os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
+        ):
+            return f"pytest:{uuid.uuid4().hex}"
+        return acquire_redis_lock_token(
+            f"autopilot_lock:{symbol}",
+            ttl_seconds=CLAIM_LOCK_TTL_SECONDS,
+            fail_closed_on_error=True,
+        )
+
+    def _extend_cloud_alert_lock(self, symbol: str, token: str | None) -> None:
+        """Turn the short claim into the full cooldown lock after delivery."""
+        if token and extend_redis_lock_token(
+            f"autopilot_lock:{symbol}", token, self.cooldown_seconds
+        ):
+            return
+        # Claim expired during a slow send (or pytest synthetic token):
+        # best-effort fresh cooldown lock; local last_alerts still applies.
         if os.getenv("PYTEST_CURRENT_TEST"):
             return
-        url = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
-        token = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
-        if not url or not token:
-            return
-        try:
-            requests.post(
-                url,
-                headers={"Authorization": f"Bearer {token}"},
-                json=["DEL", f"autopilot_lock:{symbol}"],
-                timeout=2.0,
-            )
-        except Exception:
-            pass
+        acquire_redis_lock_token(
+            f"autopilot_lock:{symbol}",
+            ttl_seconds=self.cooldown_seconds,
+            fail_closed_on_error=False,
+        )
+
+    def _release_cloud_alert_lock(self, symbol: str, token: str | None = None) -> None:
+        """Release only our own claim (compare-and-delete) after a failed send."""
+        if token:
+            release_redis_lock_token(f"autopilot_lock:{symbol}", token)
 
 
     def is_on_cooldown(self, symbol: str, action: str) -> bool:
@@ -450,7 +476,8 @@ class AutoPilot:
                 f"({self.max_same_direction_per_4h} {report.action} alerts/4h); skipping {symbol}"
             )
             return False
-        if not self._claim_cloud_alert_lock(symbol, report.action):
+        claim_token = self._claim_cloud_alert_lock(symbol, report.action)
+        if not claim_token:
             return False
 
         disp = DISPLAY_NAMES.get(symbol, symbol.replace("_", "/"))
@@ -475,31 +502,47 @@ class AutoPilot:
                 print(f"[AutoPilot] Failed loading recipients for {symbol}: {exc}")
                 recipients = []
 
+        # Primary recipient (admin / first listed) is sent first and retried
+        # once; remaining VIPs are sent in parallel with a short timeout.
+        # Only a literal True from send_telegram_message counts as delivered.
+        targets: list = list(recipients) if recipients else [None]
         delivered = 0
         failures = 0
-        if recipients:
-            for cid in recipients:
-                try:
-                    send_telegram_message(alert_msg, chat_id=cid, reply_markup=reply_markup)
-                    delivered += 1
-                    time.sleep(0.04)
-                except Exception as exc:
-                    failures += 1
-                    print(f"[AutoPilot] Failed sending alert for {symbol} to {cid}: {exc}")
-        else:
+
+        def _send_one(cid) -> bool:
+            kwargs = {"reply_markup": reply_markup, "timeout": 5}
+            if cid is not None:
+                kwargs["chat_id"] = cid
             try:
-                send_telegram_message(alert_msg, reply_markup=reply_markup)
-                delivered += 1
+                return send_telegram_message(alert_msg, **kwargs) is True
             except Exception as exc:
-                failures += 1
-                print(f"[AutoPilot] Failed sending alert for {symbol}: {exc}")
+                print(f"[AutoPilot] Failed sending alert for {symbol} to {cid}: {exc}")
+                return False
+
+        if _send_one(targets[0]) or _send_one(targets[0]):
+            delivered += 1
+        else:
+            failures += 1
+            print(f"[AutoPilot] Primary delivery failed for {symbol} after retry")
+
+        rest = targets[1:]
+        if rest:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(rest))) as pool:
+                for ok in pool.map(_send_one, rest):
+                    if ok:
+                        delivered += 1
+                    else:
+                        failures += 1
 
         if delivered == 0:
-            self._release_cloud_alert_lock(symbol)
+            self._release_cloud_alert_lock(symbol, claim_token)
             self._note_cycle_error(
                 f"Alert send failed for {symbol} ({report.action}); cooldown not recorded"
             )
             return False
+
+        # Confirmed delivery: only now does the claim become the cooldown.
+        self._extend_cloud_alert_lock(symbol, claim_token if isinstance(claim_token, str) else None)
 
         record_signal_snapshot(
             symbol,
@@ -533,26 +576,49 @@ class AutoPilot:
         return self._send_signal_alert(symbol, report)
 
     def run_cycle(self) -> list[str]:
-        """Runs one fast concurrent sweep across all monitored crypto & memecoin symbols."""
+        """Runs one fast concurrent sweep across all monitored crypto & memecoin symbols.
+
+        The sweep has a hard deadline: stragglers are abandoned (their
+        threads finish in the background) and the best candidate found so
+        far is sent, instead of the whole cycle dying on the slowest venue.
+        """
         self._sync_from_cloud(force=True)
         if not self.is_active or not self.is_within_scan_window():
             return []
 
         with self._lock:
             self.last_cycle_errors = []
-        try:
-            from bot.news_engine import fetch_latest_news
-            fetch_latest_news(limit=25)
-        except Exception as exc:
-            self._note_cycle_error(f"News fetch failed: {exc}")
 
+        # Refresh the news cache in the background so RSS latency can never
+        # delay scanning; this cycle's news pause uses the previous cache.
+        def _refresh_news() -> None:
+            try:
+                from bot.news_engine import fetch_latest_news
+                fetch_latest_news(limit=25)
+            except Exception as exc:
+                self._note_cycle_error(f"News fetch failed: {exc}")
+
+        threading.Thread(target=_refresh_news, daemon=True, name="NewsRefresh").start()
+
+        deadline = time.monotonic() + self.scan_deadline_seconds
         candidates: list[tuple[str, object]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as executor:
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=20)
+        try:
             future_to_sym = {
                 executor.submit(self._evaluate_symbol, symbol): symbol
                 for symbol in ALL_WATCHLIST
             }
-            for future in concurrent.futures.as_completed(future_to_sym):
+            done, pending = concurrent.futures.wait(
+                future_to_sym, timeout=max(0.0, deadline - time.monotonic())
+            )
+            if pending:
+                self._note_cycle_error(
+                    f"Scan deadline ({self.scan_deadline_seconds:.0f}s) hit; "
+                    f"{len(pending)} symbol(s) abandoned this cycle"
+                )
+                for future in pending:
+                    future.cancel()
+            for future in done:
                 symbol = future_to_sym[future]
                 try:
                     report = future.result()
@@ -560,6 +626,8 @@ class AutoPilot:
                         candidates.append((symbol, report))
                 except Exception as exc:
                     self._note_cycle_error(f"Error scanning {symbol}: {exc}")
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
         # Rank the entire market before broadcasting.  This prevents a single
         # broad move from producing a basket of correlated calls (for example,
@@ -674,21 +742,38 @@ autopilot = AutoPilot(min_confidence=80, broadcast_to_vips=True)
 
 
 def run_cron_cycle(run_autopilot: bool = True) -> dict:
-    """Runs the AutoPilot scan first (signal send must beat the serverless time budget), then checks open paper trades and due broadcasts."""
+    """Runs the AutoPilot scan first (signal send must beat the serverless time budget), then checks open paper trades and due broadcasts.
+
+    Cadence: a full scan runs at most once per AUTOPILOT_CRON_INTERVAL_SEC
+    (default 300s, matching the 5-minute poke), enforced by an owner-token
+    lock held for the interval after a successful scan. A crashed scan
+    releases the lock so the next poke retries instead of burning the
+    window. scan_errors/symbols_scanned only describe a scan that ran.
+    """
     paper_trade_alerts = []
     poly_trade_alerts = []
     executed_broadcasts = []
     alerts = []
 
-    did_full_scan = False
+    scan_ran = False
+    scan_completed = False
+    scan_errors: list[str] = []
     if run_autopilot and autopilot:
-        from bot.web_security import acquire_redis_lock
-        cadence_sec = int(os.getenv("AUTOPILOT_CRON_INTERVAL_SEC", "1200") or "1200")
-        if acquire_redis_lock("autopilot:cron_scan_cadence", ttl_seconds=max(60, cadence_sec)):
+        cadence_token = acquire_redis_lock_token(
+            "autopilot:cron_scan_cadence",
+            ttl_seconds=_cron_interval_seconds(),
+            fail_closed_on_error=True,
+        )
+        if cadence_token:
+            scan_ran = True
             try:
                 alerts = autopilot.run_cycle()
-                did_full_scan = True
+                scan_completed = True
+                scan_errors = list(getattr(autopilot, "last_cycle_errors", []) or [])
             except Exception as exc:
+                # Do not burn the cadence window on a crashed scan.
+                release_redis_lock_token("autopilot:cron_scan_cadence", cadence_token)
+                scan_errors = [f"AutoPilot cycle error: {exc}"]
                 print(f"[Cron Scan] AutoPilot cycle error: {exc}")
         else:
             try:
@@ -719,7 +804,10 @@ def run_cron_cycle(run_autopilot: bool = True) -> dict:
     except Exception as exc:
         print(f"[Cron Broadcast] Error: {exc}")
 
-    will_scan = bool(did_full_scan and autopilot and autopilot.is_active and autopilot.is_within_scan_window())
+    will_scan = bool(
+        scan_completed and autopilot and autopilot.is_active
+        and autopilot.is_within_scan_window()
+    )
     mode_val = getattr(autopilot, "schedule_mode", "24/7") if autopilot else "24/7"
     if mode_val not in ("24/7", "golden_wat"):
         mode_val = "24/7"
@@ -727,11 +815,12 @@ def run_cron_cycle(run_autopilot: bool = True) -> dict:
     return {
         "ok": True,
         "status": "success",
+        "scan_ran": scan_ran,
         "symbols_scanned": len(ALL_WATCHLIST) if will_scan else 0,
         "schedule_mode": mode_val,
         "within_scan_window": bool(autopilot.is_within_scan_window()) if autopilot else True,
         "alerts_triggered": alerts,
-        "scan_errors": list(getattr(autopilot, "last_cycle_errors", []) or []),
+        "scan_errors": scan_errors if scan_ran else [],
         "paper_trade_alerts": len(paper_trade_alerts),
         "poly_trade_alerts": len(poly_trade_alerts),
         "broadcasts_executed": executed_broadcasts,

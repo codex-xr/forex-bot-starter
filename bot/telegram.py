@@ -117,13 +117,17 @@ def send_telegram_message(
     chat_id: str | int | None = None,
     parse_mode: str = "HTML",
     reply_markup: dict | None = None,
-) -> None:
+    timeout: int | float = 15,
+) -> bool:
+    """Send a message. Returns True only on confirmed delivery to every
+    target; False when unconfigured or the API call fails (never raises for
+    delivery failures, so callers must check the return value)."""
     load_dotenv()
 
     targets = _resolve_target_chat_ids(chat_id)
     if not targets:
         print("Telegram chat is not configured. Skipping message.")
-        return
+        return False
 
     chunks = _split_telegram_message(str(message))
     for target in targets:
@@ -138,7 +142,12 @@ def send_telegram_message(
             if reply_markup and is_last:
                 payload["reply_markup"] = reply_markup
 
-            telegram_request("sendMessage", payload)
+            try:
+                telegram_request("sendMessage", payload, timeout=timeout)
+            except Exception as exc:
+                print(f"[Telegram] sendMessage failed for {target}: {sanitize_secrets(exc)}")
+                return False
+    return True
 
 
 def send_telegram_photo(

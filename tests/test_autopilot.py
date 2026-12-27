@@ -46,6 +46,7 @@ class TestAutoPilot(unittest.TestCase):
     @patch("bot.autopilot.fetch_live_candles")
     def test_sends_single_alert_on_buy(self, mock_fetch, mock_analyze, mock_send):
         mock_fetch.return_value = pd.DataFrame({"close": [1.0] * 100})
+        mock_send.return_value = True
         mock_analyze.return_value = SignalReport("EURUSD", "BUY", 90, "Bullish", 1.0850, 1.0820, 1.0910, "Breakout")
 
         result = self.ap.scan_single_symbol("EUR_USD")
@@ -71,6 +72,7 @@ class TestAutoPilot(unittest.TestCase):
     def test_broadcasts_live_calls_to_admin_and_crypto_vips(self, mock_fetch, mock_analyze, mock_send, mock_recips):
         ap = AutoPilot(min_confidence=75, cooldown_seconds=3600, broadcast_to_vips=True)
         mock_fetch.return_value = pd.DataFrame({"close": [65000.0] * 100})
+        mock_send.return_value = True
         mock_analyze.return_value = SignalReport("BTCUSD", "BUY", 82, "Bullish", 65000.0, 64000.0, 67000.0, "Breakout")
 
         result = ap.scan_single_symbol("BTC_USD")
@@ -85,10 +87,15 @@ class TestAutoPilot(unittest.TestCase):
     @patch("bot.poly_paper_engine.check_open_poly_trades", return_value=["p1", "p2"])
     @patch("bot.paper_engine.check_open_trades", return_value=["c1"])
     def test_run_cron_cycle_runs_autopilot_and_trade_checks(self, mock_ct, mock_pt, mock_bc, mock_ap):
+        from bot.web_security import _LOCAL_LOCKS, _LOCAL_LOCKS_GUARD
+        with _LOCAL_LOCKS_GUARD:
+            _LOCAL_LOCKS.pop("autopilot:cron_scan_cadence", None)
         mock_ap.run_cycle.return_value = ["BTC_USD"]
+        mock_ap.last_cycle_errors = []
         res = run_cron_cycle(run_autopilot=True)
         self.assertTrue(res["ok"])
         self.assertEqual(res["status"], "success")
+        self.assertTrue(res["scan_ran"])
         self.assertEqual(res["symbols_scanned"], len(ALL_WATCHLIST))
         self.assertEqual(res["alerts_triggered"], ["BTC_USD"])
         self.assertEqual(res["paper_trade_alerts"], 1)
@@ -98,6 +105,8 @@ class TestAutoPilot(unittest.TestCase):
 
         mock_ap.reset_mock()
         res_trades = run_cron_cycle(run_autopilot=False)
+        self.assertFalse(res_trades["scan_ran"])
+        self.assertEqual(res_trades["scan_errors"], [])
         self.assertEqual(res_trades["symbols_scanned"], 0)
         self.assertEqual(res_trades["alerts_triggered"], [])
         mock_ap.run_cycle.assert_not_called()
@@ -146,6 +155,7 @@ class TestAutoPilot(unittest.TestCase):
             action = "BUY" if confidence >= 75 else "WAIT"
             return SignalReport(symbol, action, confidence, "Bullish", 100.0, 98.0, 102.0, "Test")
 
+        mock_send.return_value = True
         mock_analyze.side_effect = reports
         with patch("bot.autopilot.ALL_WATCHLIST", ["BTC_USD", "ETH_USD", "SOL_USD"]):
             triggered = ap.run_cycle()
@@ -219,6 +229,7 @@ class TestAutoPilot(unittest.TestCase):
 
         # Once Telegram recovers the same signal can still go out.
         mock_send.side_effect = None
+        mock_send.return_value = True
         self.assertTrue(self.ap.scan_single_symbol("BTC_USD"))
         self.assertTrue(self.ap.is_on_cooldown("BTC_USD", "BUY"))
         sent_text = mock_send.call_args[0][0]
@@ -257,6 +268,7 @@ class TestAutoPilot(unittest.TestCase):
         self.assertFalse(self.ap.is_on_cooldown("BTC_USD", "BUY"))
 
         # Opposite direction is not capped by the BUY basket.
+        mock_send.return_value = True
         mock_analyze.return_value = SignalReport("BTCUSD", "SELL", 92, "Bearish", 100.0, 102.0, 98.0, "Breakdown")
         self.assertTrue(self.ap.scan_single_symbol("BTC_USD"))
         mock_send.assert_called_once()
@@ -273,3 +285,83 @@ class TestAutoPilot(unittest.TestCase):
         self.assertIn("Last Scan Errors", status)
         self.assertIn("Setup Score", status)
         self.assertNotIn("Min Confidence", status)
+
+
+class TestReliabilityFixes(unittest.TestCase):
+    def setUp(self):
+        from bot.web_security import _LOCAL_LOCKS, _LOCAL_LOCKS_GUARD
+        with _LOCAL_LOCKS_GUARD:
+            _LOCAL_LOCKS.pop("autopilot:cron_scan_cadence", None)
+        self.ap = AutoPilot(min_confidence=80, cooldown_seconds=3600)
+
+    def test_cadence_default_is_300(self):
+        import os
+        from unittest.mock import patch as _p
+        from bot.autopilot import _cron_interval_seconds, DEFAULT_CRON_INTERVAL_SECONDS
+        self.assertEqual(DEFAULT_CRON_INTERVAL_SECONDS, 300)
+        with _p.dict(os.environ, {}, clear=False):
+            os.environ.pop("AUTOPILOT_CRON_INTERVAL_SEC", None)
+            self.assertEqual(_cron_interval_seconds(), 300)
+            os.environ["AUTOPILOT_CRON_INTERVAL_SEC"] = "garbage"
+            self.assertEqual(_cron_interval_seconds(), 300)
+
+    @patch("bot.poly_paper_engine.check_open_poly_trades", return_value=[])
+    @patch("bot.paper_engine.check_open_trades", return_value=[])
+    @patch("bot.access_control.process_due_broadcasts", return_value=[])
+    @patch("bot.autopilot.autopilot")
+    def test_crashed_scan_releases_cadence_for_retry(self, mock_ap, mock_bc, mock_pt, mock_ct):
+        mock_ap.run_cycle.side_effect = RuntimeError("boom")
+        mock_ap.last_cycle_errors = ["stale"]
+        res = run_cron_cycle(run_autopilot=True)
+        self.assertTrue(res["scan_ran"])
+        self.assertEqual(res["symbols_scanned"], 0)
+        self.assertIn("boom", res["scan_errors"][0])
+        # Next poke retries instead of being cadence-blocked.
+        mock_ap.run_cycle.side_effect = None
+        mock_ap.run_cycle.return_value = []
+        mock_ap.last_cycle_errors = []
+        res2 = run_cron_cycle(run_autopilot=True)
+        self.assertTrue(res2["scan_ran"])
+        # Third poke inside the window is cadence-blocked, no stale errors.
+        res3 = run_cron_cycle(run_autopilot=True)
+        self.assertFalse(res3["scan_ran"])
+        self.assertEqual(res3["scan_errors"], [])
+        self.assertEqual(res3["symbols_scanned"], 0)
+
+    def test_claim_lock_short_ttl_and_extend_after_delivery(self):
+        from bot.autopilot import CLAIM_LOCK_TTL_SECONDS
+        self.assertEqual(CLAIM_LOCK_TTL_SECONDS, 180)
+        with patch("bot.autopilot.acquire_redis_lock_token", return_value="tok123") as mock_acq, \
+             patch.dict("os.environ", {"UPSTASH_REDIS_REST_URL": "https://x", "UPSTASH_REDIS_REST_TOKEN": "t"}):
+            token = self.ap._claim_cloud_alert_lock("BTC_USD", "BUY")
+        self.assertEqual(token, "tok123")
+        self.assertEqual(mock_acq.call_args.kwargs["ttl_seconds"], 180)
+        with patch("bot.autopilot.extend_redis_lock_token", return_value=True) as mock_ext:
+            self.ap._extend_cloud_alert_lock("BTC_USD", "tok123")
+        self.assertEqual(mock_ext.call_args[0][2], self.ap.cooldown_seconds)
+        with patch("bot.autopilot.release_redis_lock_token") as mock_rel:
+            self.ap._release_cloud_alert_lock("BTC_USD", "tok123")
+        mock_rel.assert_called_once_with("autopilot_lock:BTC_USD", "tok123")
+
+    @patch("bot.autopilot.send_telegram_message", return_value=False)
+    @patch("bot.autopilot.analyze_setup")
+    @patch("bot.autopilot.fetch_live_candles")
+    def test_false_delivery_does_not_burn_cooldown_and_retries_primary(self, mock_fetch, mock_analyze, mock_send):
+        mock_fetch.return_value = pd.DataFrame({"close": [100.0] * 100})
+        mock_analyze.return_value = SignalReport("BTCUSD", "BUY", 90, "Bullish", 100.0, 98.0, 102.0, "Breakout")
+        self.assertFalse(self.ap.scan_single_symbol("BTC_USD"))
+        self.assertEqual(mock_send.call_count, 2)  # primary + one retry
+        self.assertFalse(self.ap.is_on_cooldown("BTC_USD", "BUY"))
+        self.assertEqual(self.ap.alert_history, [])
+
+    @patch("bot.autopilot.get_crypto_signal_recipients", return_value=[111, 222, 333])
+    @patch("bot.autopilot.send_telegram_message")
+    @patch("bot.autopilot.analyze_setup")
+    @patch("bot.autopilot.fetch_live_candles")
+    def test_only_true_counts_as_delivered(self, mock_fetch, mock_analyze, mock_send, mock_recips):
+        ap = AutoPilot(min_confidence=80, cooldown_seconds=3600, broadcast_to_vips=True)
+        mock_fetch.return_value = pd.DataFrame({"close": [100.0] * 100})
+        mock_analyze.return_value = SignalReport("BTCUSD", "BUY", 90, "Bullish", 100.0, 98.0, 102.0, "Breakout")
+        mock_send.side_effect = lambda msg, chat_id=None, **kw: chat_id == 222
+        self.assertTrue(ap.scan_single_symbol("BTC_USD"))
+        self.assertTrue(ap.is_on_cooldown("BTC_USD", "BUY"))

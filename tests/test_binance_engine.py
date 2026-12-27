@@ -147,7 +147,9 @@ class TestSmartMoneyAnalysis:
 
 class TestEndToEndCryptoSignalWithBinance:
     @patch("bot.binance_engine.fetch_binance_derivatives")
-    def test_analyze_setup_includes_smart_money_for_crypto(self, mock_deriv):
+    def test_analyze_setup_skips_smart_money_for_wait(self, mock_deriv):
+        # Smart money is fetched only for BUY/SELL candidates (45-pair
+        # reliability fix); a WAIT setup must not spend derivatives calls.
         mock_deriv.return_value = {
             "open_interest": 110000.0,
             "funding_rate_pct": 0.006,
@@ -159,12 +161,9 @@ class TestEndToEndCryptoSignalWithBinance:
         report = analyze_setup("BTC_USD", df, min_confidence=50)
 
         assert report.symbol in ("BTCUSD", "BTC_USD")
-        assert report.smart_money is not None
-        assert "Taker Volume Delta" in report.smart_money
-        assert "Top trader accounts" in report.smart_money
-
-        msg = report.to_message()
-        assert "Binance Smart Money" in msg
+        assert report.action == "WAIT"
+        assert report.smart_money is None
+        mock_deriv.assert_not_called()
 
     def test_klines_timeout_backs_off_binance_mirrors(self, monkeypatch):
         import requests
