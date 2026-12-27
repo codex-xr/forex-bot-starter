@@ -285,7 +285,8 @@ class TestAnalyzeSetup:
         assert _sl_tp_mult("LINK_USD") == (2.5, 3.5)
         # Memecoins: wider stops, bigger runners
         assert _sl_tp_mult("DOGE_USD") == (3.5, 5.0)
-        assert _sl_tp_mult("ANSEM_USD") == (3.5, 5.0)
+        assert _sl_tp_mult("FARTCOIN_USD") == (3.5, 5.0)
+        assert _sl_tp_mult("HYPE_USD") == (2.5, 3.5)
         assert _sl_tp_mult("WIF_USD") == (3.5, 5.0)
         assert _sl_tp_mult("PEPE_USD") == (3.5, 5.0)
         assert _sl_tp_mult("TRUMP_USD") == (3.5, 5.0)
