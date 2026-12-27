@@ -408,11 +408,11 @@ Tap any button below or type a command:
 
 🚀 <b>Crypto Market Scans:</b>
 • <code>/c1</code> — Major Cryptos (BTC, ETH, SOL, XRP, DOGE, ADA)
-• <code>/c2</code> — High-Momentum Altcoins (BNB, AVAX, LINK, SUI, NEAR, LTC)
+• <code>/c2</code> — High-Momentum Altcoins (21 pairs: BNB, LINK, SUI, HYPE, AAVE…)
 
 🐶🐸 <b>High-Volatility Memecoin Scans:</b>
-• <code>/m1</code> — Top Memes (WIF, PEPE, SHIB, BONK, FLOKI, BRETT, ANSEM)
-• <code>/m2</code> — Trending Memes (TRUMP, BOME, PENGU, MOG, PEOPLE, ELON)
+• <code>/m1</code> — Top Memes (WIF, PEPE, SHIB, BONK, FLOKI, BRETT)
+• <code>/m2</code> — Trending Memes (TRUMP, BOME, PENGU, PEOPLE, FARTCOIN, POPCAT…)
 
 💼 <b>Crypto Paper Trading (24/7 TP1/SL Watched):</b>
 • <code>/status</code> — Active open trades, live prices & floating PnL
