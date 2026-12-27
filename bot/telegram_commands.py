@@ -202,9 +202,13 @@ COMMANDS = {
     "/crypto2": "c2",
     "/m1": "m1",
     "/m2": "m2",
+    "/m3": "m3",
+    "/m4": "m4",
     "/meme": "m1",
     "/meme1": "m1",
     "/meme2": "m2",
+    "/meme3": "m3",
+    "/meme4": "m4",
     "/memes": "m1",
 }
 
@@ -244,6 +248,10 @@ def get_crypto_menu_keyboard(is_admin_user: bool = False) -> dict:
         [
             {"text": "🐶 Top Memes (/m1)", "callback_data": "/m1"},
             {"text": "🐸 Trending Memes (/m2)", "callback_data": "/m2"},
+        ],
+        [
+            {"text": "🌊 New Wave Memes (/m3)", "callback_data": "/m3"},
+            {"text": "🎰 Degen Memes (/m4)", "callback_data": "/m4"},
         ],
         # 2. Paper Trading Monitor
         [
@@ -412,7 +420,9 @@ Tap any button below or type a command:
 
 🐶🐸 <b>High-Volatility Memecoin Scans:</b>
 • <code>/m1</code> — Top Memes (WIF, PEPE, SHIB, BONK, FLOKI, BRETT)
-• <code>/m2</code> — Trending Memes (TRUMP, BOME, PENGU, PEOPLE, FARTCOIN, POPCAT…)
+• <code>/m2</code> — Trending Memes (TRUMP, BOME, PENGU, PEOPLE)
+• <code>/m3</code> — New Wave Memes (FARTCOIN, POPCAT, GOAT, PNUT)
+• <code>/m4</code> — Degen Memes (MOODENG, MELANIA, TURBO, SPX)
 
 💼 <b>Crypto Paper Trading (24/7 TP1/SL Watched):</b>
 • <code>/status</code> — Active open trades, live prices & floating PnL

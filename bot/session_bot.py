@@ -24,7 +24,9 @@ SESSIONS = {
     "c1": MarketSession("Major Cryptos (/c1)", "BTC, ETH, SOL, XRP, DOGE, ADA"),
     "c2": MarketSession("High-Momentum Altcoins (/c2)", "21 alts: BNB, AVAX, LINK, SUI, HYPE, AAVE + more"),
     "m1": MarketSession("Top Memecoins (/m1)", "WIF, PEPE, SHIB, BONK, FLOKI, BRETT"),
-    "m2": MarketSession("Trending & Narrative Memes (/m2)", "TRUMP, BOME, PENGU, PEOPLE, FARTCOIN, POPCAT + more"),
+    "m2": MarketSession("Trending & Narrative Memes (/m2)", "TRUMP, BOME, PENGU, PEOPLE"),
+    "m3": MarketSession("New Wave Memes (/m3)", "FARTCOIN, POPCAT, GOAT, PNUT"),
+    "m4": MarketSession("Degen Memes (/m4)", "MOODENG, MELANIA, TURBO, SPX"),
 }
 
 SESSION_WATCHLISTS = {
@@ -72,10 +74,14 @@ SESSION_WATCHLISTS = {
         "BOME_USD",
         "PENGU_USD",
         "PEOPLE_USD",
+    ],
+    "m3": [
         "FARTCOIN_USD",
         "POPCAT_USD",
         "GOAT_USD",
         "PNUT_USD",
+    ],
+    "m4": [
         "MOODENG_USD",
         "MELANIA_USD",
         "TURBO_USD",
