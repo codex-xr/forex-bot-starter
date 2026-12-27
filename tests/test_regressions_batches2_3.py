@@ -57,7 +57,9 @@ from bot.symbols import normalize_symbol
 class TestAutoPilotAndPaperFixes:
     def test_run_cycle_skips_cooldown_before_limit_slice(self):
         ap = AutoPilot(min_confidence=75, cooldown_seconds=3600, max_alerts_per_cycle=1)
-        ap.record_alert("BTC_USD", "BUY", 95, "Already sent")
+        # Confluence cooldown: a prior single-TF send would NOT block the
+        # confluence upgrade (by design), so record the confluence itself.
+        ap.record_alert("BTC_USD", "BUY", 95, "Already sent", signal_type="CONFLUENCE")
 
         def reports(sym, *_args, **_kwargs):
             conf = 95 if sym == "BTC_USD" else (85 if sym == "ETH_USD" else 40)

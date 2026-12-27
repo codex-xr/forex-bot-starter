@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import requests
@@ -37,6 +38,52 @@ SCAN_DEADLINE_SECONDS = 40.0
 # Full scans run at most this often (matches the 5-minute cron poke).
 DEFAULT_CRON_INTERVAL_SECONDS = 300
 
+# Dual-timeframe signal types. Every scan evaluates 1H and 4H; a symbol
+# qualifying same-direction on both is one CONFLUENCE signal, not two pings.
+SIGNAL_1H = "1H"
+SIGNAL_4H = "4H"
+SIGNAL_CONFLUENCE = "CONFLUENCE"
+SIGNAL_TYPES = (SIGNAL_1H, SIGNAL_4H, SIGNAL_CONFLUENCE)
+# Lower wins when several candidates qualify in one scan.
+_SIGNAL_PRIORITY = {SIGNAL_CONFLUENCE: 0, SIGNAL_4H: 1, SIGNAL_1H: 2}
+_SIGNAL_LABELS = {
+    SIGNAL_1H: "🕐 1H SIGNAL",
+    SIGNAL_4H: "🕓 4H SIGNAL",
+    SIGNAL_CONFLUENCE: "🔥 1H + 4H CONFLUENCE",
+}
+_SIGNAL_SIZING = {
+    SIGNAL_1H: "Sizing hint: half size (1H only — faster, less proven).",
+    SIGNAL_4H: "Sizing hint: normal size (4H setup).",
+    SIGNAL_CONFLUENCE: "Sizing hint: full size (both timeframes agree — strongest type).",
+}
+# 1H cooldown is fixed at 1h; 4H/confluence use cooldown_seconds (4h default).
+COOLDOWN_1H_SECONDS = 3600
+
+
+@dataclass(frozen=True)
+class SignalCandidate:
+    """One qualified AutoPilot signal of a given timeframe type.
+
+    ``report`` carries the levels that go on the card: the 4H report for
+    4H and CONFLUENCE signals, the 1H report for 1H-only signals.
+    """
+    symbol: str
+    signal_type: str
+    report: object
+    report_1h: object | None = None
+    report_4h: object | None = None
+
+    @property
+    def action(self) -> str:
+        return self.report.action
+
+    @property
+    def score(self) -> int:
+        # Confluence ranks by its weaker leg: both must be strong.
+        if self.signal_type == SIGNAL_CONFLUENCE and self.report_1h and self.report_4h:
+            return min(self.report_1h.confidence, self.report_4h.confidence)
+        return self.report.confidence
+
 
 def _cron_interval_seconds() -> int:
     try:
@@ -64,6 +111,7 @@ def record_signal_snapshot(
     tp1: float | None = None,
     sl: float | None = None,
     confidence: int | None = None,
+    timeframe: str | None = None,
 ) -> None:
     """Stores the original signal price and timestamp so late 1-tap Enter clicks can warn against chasing."""
     if entry is None or entry <= 0 or action not in ("BUY", "SELL"):
@@ -75,6 +123,7 @@ def record_signal_snapshot(
         "tp1": float(tp1) if tp1 else None,
         "sl": float(sl) if sl else None,
         "confidence": confidence,
+        "timeframe": timeframe,
         "ts": time.time(),
     }
     _SIGNAL_SNAPSHOTS[key] = snap
@@ -139,11 +188,13 @@ def _last_close(prices) -> float | None:
         return None
 
 
-def _analyze_fresh(symbol, prices, min_confidence):
-    """Call analyze_setup with live_price/require_fresh when supported.
+def _analyze_fresh(symbol, prices, min_confidence, interval="4h", live_price=None):
+    """Call analyze_setup with live_price/require_fresh/interval when supported.
 
     Signature is inspected so older builds (and test doubles with a plain
     signature) keep working; unknown signatures (mocks) get the new kwargs.
+    ``live_price`` lets the caller reuse one fresh price for both timeframe
+    evaluations of a symbol; otherwise the frame's last close is used.
     """
     kwargs = {"min_confidence": min_confidence}
     try:
@@ -151,19 +202,27 @@ def _analyze_fresh(symbol, prices, min_confidence):
         supports = "live_price" in params or any(
             p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
+        supports_interval = "interval" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
     except (TypeError, ValueError):
         supports = True
+        supports_interval = True
     if supports:
-        kwargs["live_price"] = _last_close(prices)
+        kwargs["live_price"] = live_price if live_price is not None else _last_close(prices)
         kwargs["require_fresh"] = True
+    if supports_interval:
+        kwargs["interval"] = interval
     return analyze_setup(symbol, prices, **kwargs)
 
 
 class AutoPilot:
     """
     Background 24/7 Auto-Pilot Scanner.
-    Silently scans all crypto & memecoin watchlist symbols and triggers a live call
-    ONLY when a setup scoring >= min_confidence (setup score /100, not a win probability) is detected.
+    Silently scans all crypto & memecoin watchlist symbols on BOTH 1H and 4H
+    and triggers a live call ONLY when a setup scoring >= min_confidence
+    (setup score /100, not a win probability) is detected. Same-direction
+    qualification on both timeframes is one CONFLUENCE signal.
     State & cooldowns sync with Upstash Redis so Railway worker and Vercel commands share state.
     """
 
@@ -283,13 +342,28 @@ class AutoPilot:
         except Exception as exc:
             print(f"[AutoPilot] Cloud save error: {exc}")
 
-    def _claim_cloud_alert_lock(self, symbol: str, action: str) -> str | None:
+    def cooldown_seconds_for(self, signal_type: str) -> int:
+        if signal_type == SIGNAL_1H:
+            return COOLDOWN_1H_SECONDS
+        return self.cooldown_seconds
+
+    @staticmethod
+    def _lock_key(symbol: str, signal_type: str = SIGNAL_4H) -> str:
+        # 4H keeps the legacy key so in-flight cooldowns survive the upgrade.
+        if signal_type == SIGNAL_4H:
+            return f"autopilot_lock:{symbol}"
+        return f"autopilot_lock:{symbol}:{signal_type}"
+
+    def _claim_cloud_alert_lock(self, symbol: str, action: str,
+                                signal_type: str = SIGNAL_4H) -> str | None:
         """Claim a short-TTL owner-token lock before sending.
 
         Returns the owner token, or None if another instance already claimed
-        this symbol. The claim only becomes the full cooldown lock after
-        confirmed delivery (see _extend_cloud_alert_lock); a crash mid-send
-        therefore frees the symbol within CLAIM_LOCK_TTL_SECONDS.
+        this symbol+type. The claim only becomes the full cooldown lock
+        after confirmed delivery (see _extend_cloud_alert_lock); a crash
+        mid-send therefore frees the symbol within CLAIM_LOCK_TTL_SECONDS.
+        Separate keys per type let a confluence upgrade claim even while a
+        single-timeframe cooldown lock for the symbol is held.
         """
         if os.getenv("PYTEST_CURRENT_TEST") and not (
             os.getenv("UPSTASH_REDIS_REST_URL", "").strip()
@@ -297,47 +371,89 @@ class AutoPilot:
         ):
             return f"pytest:{uuid.uuid4().hex}"
         return acquire_redis_lock_token(
-            f"autopilot_lock:{symbol}",
+            self._lock_key(symbol, signal_type),
             ttl_seconds=CLAIM_LOCK_TTL_SECONDS,
             fail_closed_on_error=True,
         )
 
-    def _extend_cloud_alert_lock(self, symbol: str, token: str | None) -> None:
-        """Turn the short claim into the full cooldown lock after delivery."""
-        if token and extend_redis_lock_token(
-            f"autopilot_lock:{symbol}", token, self.cooldown_seconds
-        ):
-            return
-        # Claim expired during a slow send (or pytest synthetic token):
-        # best-effort fresh cooldown lock; local last_alerts still applies.
-        if os.getenv("PYTEST_CURRENT_TEST"):
-            return
-        acquire_redis_lock_token(
-            f"autopilot_lock:{symbol}",
-            ttl_seconds=self.cooldown_seconds,
-            fail_closed_on_error=False,
-        )
+    def _extend_cloud_alert_lock(self, symbol: str, token: str | None,
+                                 signal_type: str = SIGNAL_4H) -> None:
+        """Turn the short claim into the full cooldown lock after delivery.
 
-    def _release_cloud_alert_lock(self, symbol: str, token: str | None = None) -> None:
+        A confluence send also sets the 1H and 4H cooldown locks so no
+        duplicate single-timeframe ping follows it.
+        """
+        ttl = self.cooldown_seconds_for(signal_type)
+        extended = bool(token) and extend_redis_lock_token(
+            self._lock_key(symbol, signal_type), token, ttl
+        )
+        if not extended and not os.getenv("PYTEST_CURRENT_TEST"):
+            # Claim expired during a slow send: best-effort fresh cooldown
+            # lock; local last_alerts still applies.
+            acquire_redis_lock_token(
+                self._lock_key(symbol, signal_type),
+                ttl_seconds=ttl,
+                fail_closed_on_error=False,
+            )
+        if signal_type == SIGNAL_CONFLUENCE and not os.getenv("PYTEST_CURRENT_TEST"):
+            for single in (SIGNAL_1H, SIGNAL_4H):
+                acquire_redis_lock_token(
+                    self._lock_key(symbol, single),
+                    ttl_seconds=self.cooldown_seconds_for(single),
+                    fail_closed_on_error=False,
+                )
+
+    def _release_cloud_alert_lock(self, symbol: str, token: str | None = None,
+                                  signal_type: str = SIGNAL_4H) -> None:
         """Release only our own claim (compare-and-delete) after a failed send."""
         if token:
-            release_redis_lock_token(f"autopilot_lock:{symbol}", token)
+            release_redis_lock_token(self._lock_key(symbol, signal_type), token)
 
+    def is_on_cooldown(self, symbol: str, action: str,
+                       signal_type: str | None = None) -> bool:
+        """Per symbol+type cooldown, regardless of direction within the type.
 
-    def is_on_cooldown(self, symbol: str, action: str) -> bool:
-        """Cooldown is per symbol, regardless of direction (no instant flip-flop).
-
-        Legacy ``SYMBOL_ACTION`` keys from older stored state are honoured too.
+        A single-timeframe send does not block a later same-direction
+        CONFLUENCE upgrade (separate key), but an opposite-direction alert
+        of any type blocks confluence (no instant flip-flop). A confluence
+        send records all three types, so it blocks every later type.
+        ``signal_type=None`` is the legacy any-type check. Legacy
+        ``SYMBOL_ACTION`` keys from older stored state are honoured too.
         """
         self._sync_from_cloud()
         now = time.time()
         with self._lock:
-            stamps = [
-                self.last_alerts.get(symbol),
-                self.last_alerts.get(f"{symbol}_BUY"),
-                self.last_alerts.get(f"{symbol}_SELL"),
-            ]
-        return any(t is not None and (now - t) < self.cooldown_seconds for t in stamps)
+            alerts = dict(self.last_alerts)
+
+        def recent(key: str, ttl: int) -> bool:
+            ts = alerts.get(key)
+            return ts is not None and (now - ts) < ttl
+
+        if signal_type is None:
+            if recent(symbol, self.cooldown_seconds):
+                return True
+            if recent(f"{symbol}_BUY", self.cooldown_seconds) or \
+                    recent(f"{symbol}_SELL", self.cooldown_seconds):
+                return True
+            return any(
+                recent(f"{symbol}:{t}:{d}", self.cooldown_seconds_for(t))
+                for t in SIGNAL_TYPES for d in ("BUY", "SELL")
+            )
+
+        ttl = self.cooldown_seconds_for(signal_type)
+        if any(recent(f"{symbol}:{signal_type}:{d}", ttl) for d in ("BUY", "SELL")):
+            return True
+        if signal_type == SIGNAL_CONFLUENCE:
+            opposite = "SELL" if action == "BUY" else "BUY"
+            if any(
+                recent(f"{symbol}:{t}:{opposite}", self.cooldown_seconds_for(t))
+                for t in SIGNAL_TYPES
+            ):
+                return True
+            return recent(f"{symbol}_{opposite}", self.cooldown_seconds)
+        # Single-timeframe: legacy pre-upgrade alerts block either direction.
+        return recent(f"{symbol}_BUY", self.cooldown_seconds) or \
+            recent(f"{symbol}_SELL", self.cooldown_seconds)
 
     @staticmethod
     def _history_ts(entry: dict) -> float | None:
@@ -366,15 +482,23 @@ class AutoPilot:
             return None
         return int(round(math.log(val) / 0.0025))
 
-    def _is_duplicate_setup(self, symbol: str, action: str, entry: float | None) -> bool:
+    def _is_duplicate_setup(self, symbol: str, action: str, entry: float | None,
+                            signal_type: str = SIGNAL_4H) -> bool:
         bucket = self._entry_bucket(entry)
         if bucket is None:
             return False
-        cutoff = time.time() - self.cooldown_seconds
+        cutoff = time.time() - self.cooldown_seconds_for(signal_type)
+        # A confluence upgrade of an already-sent single is not a duplicate;
+        # only a prior confluence at the same entry bucket is. A single is
+        # duplicated by a prior same-type or confluence alert.
+        relevant = (SIGNAL_CONFLUENCE,) if signal_type == SIGNAL_CONFLUENCE \
+            else (signal_type, SIGNAL_CONFLUENCE)
         with self._lock:
             history = list(self.alert_history)
         for h in history:
             if h.get("symbol") != symbol or h.get("action") != action:
+                continue
+            if str(h.get("timeframe") or SIGNAL_4H) not in relevant:
                 continue
             ts = self._history_ts(h)
             if ts is None or ts < cutoff:
@@ -406,15 +530,27 @@ class AutoPilot:
         entry: float | None = None,
         sl: float | None = None,
         tp: float | None = None,
+        signal_type: str = SIGNAL_4H,
+        score_1h: int | None = None,
+        score_4h: int | None = None,
     ) -> None:
         now = time.time()
         with self._lock:
+            # Legacy plain key kept for older readers/status; typed keys are
+            # what is_on_cooldown(signal_type=...) actually checks.
             self.last_alerts[symbol] = now
+            # Confluence sets every type's cooldown; a single sets only its own.
+            types = SIGNAL_TYPES if signal_type == SIGNAL_CONFLUENCE else (signal_type,)
+            for t in types:
+                self.last_alerts[f"{symbol}:{t}:{action}"] = now
             self.alert_history.append({
                 "symbol": symbol,
                 "action": action,
                 # Internal field name kept; user-facing wording is "setup score".
                 "confidence": confidence,
+                "timeframe": signal_type,
+                "score_1h": score_1h,
+                "score_4h": score_4h,
                 "reason": reason,
                 "entry": float(entry) if entry else None,
                 "sl": float(sl) if sl else None,
@@ -432,45 +568,104 @@ class AutoPilot:
             self.last_cycle_errors.append(message)
             self.last_cycle_errors = self.last_cycle_errors[-25:]
 
-    def _evaluate_symbol(self, symbol: str):
-        """Return a qualifying signal without sending it, or ``None`` when no setup qualifies.
+    def _evaluate_symbol(self, symbol: str) -> list[SignalCandidate]:
+        """Evaluate 1H and 4H for one symbol; return qualified candidates.
 
-        Fetch/analysis failures are recorded in ``last_cycle_errors`` instead of
-        silently looking like "no signal".
+        Both timeframes qualifying same-direction collapse into a single
+        CONFLUENCE candidate (4H levels on the card). Opposite directions
+        return both singles (priority sorting sends 4H first). Fetch/
+        analysis failures are recorded in ``last_cycle_errors`` (one entry
+        per symbol) instead of silently looking like "no signal"; one
+        timeframe failing never blocks the other.
         """
         self._sync_from_cloud()
         if not self.is_active or not self.is_within_scan_window():
-            return None
+            return []
 
-        try:
-            prices = fetch_live_candles(symbol, interval="4h", outputsize=300)
-        except Exception as exc:
-            self._note_cycle_error(f"Data fetch failed for {symbol}: {exc}")
-            return None
+        frames: dict[str, object] = {}
+        errors: list[str] = []
+        for interval in ("1h", "4h"):
+            try:
+                frames[interval] = fetch_live_candles(symbol, interval=interval, outputsize=300)
+            except Exception as exc:
+                errors.append(f"{interval} data fetch failed: {exc}")
+        if errors:
+            self._note_cycle_error(f"{symbol}: " + "; ".join(errors))
+        if not frames:
+            return []
 
-        try:
-            report = _analyze_fresh(symbol, prices, self.min_confidence)
-        except Exception as exc:
-            self._note_cycle_error(f"Analysis failed for {symbol}: {exc}")
-            return None
-        if report.action not in ("BUY", "SELL"):
-            return None
+        # One fresh price for both evaluations: the 1H frame's forming-bar
+        # close is the most current; fall back to the 4H frame's.
+        live_price = None
+        for interval in ("1h", "4h"):
+            if interval in frames:
+                live_price = _last_close(frames[interval])
+                if live_price is not None:
+                    break
 
-        return report
+        reports: dict[str, object] = {}
+        for interval, signal_type in (("1h", SIGNAL_1H), ("4h", SIGNAL_4H)):
+            if interval not in frames:
+                continue
+            try:
+                report = _analyze_fresh(
+                    symbol, frames[interval], self.min_confidence,
+                    interval=interval, live_price=live_price,
+                )
+            except Exception as exc:
+                self._note_cycle_error(f"Analysis failed for {symbol} ({signal_type}): {exc}")
+                continue
+            if report.action in ("BUY", "SELL") and report.confidence >= self.min_confidence:
+                reports[signal_type] = report
 
-    def _send_signal_alert(self, symbol: str, report) -> bool:
-        """Send one already-qualified signal after duplicate/cooldown checks.
+        report_1h = reports.get(SIGNAL_1H)
+        report_4h = reports.get(SIGNAL_4H)
+        if report_1h is not None and report_4h is not None:
+            if report_1h.action == report_4h.action:
+                return [SignalCandidate(
+                    symbol=symbol, signal_type=SIGNAL_CONFLUENCE,
+                    report=report_4h, report_1h=report_1h, report_4h=report_4h,
+                )]
+            # Timeframes disagree: both singles, 4H outranks 1H in sorting.
+            return [
+                SignalCandidate(symbol, SIGNAL_4H, report_4h, report_4h=report_4h),
+                SignalCandidate(symbol, SIGNAL_1H, report_1h, report_1h=report_1h),
+            ]
+        if report_4h is not None:
+            return [SignalCandidate(symbol, SIGNAL_4H, report_4h, report_4h=report_4h)]
+        if report_1h is not None:
+            return [SignalCandidate(symbol, SIGNAL_1H, report_1h, report_1h=report_1h)]
+        return []
 
-        Cooldown/history/snapshot are recorded only after at least one
-        confirmed successful send, so a Telegram outage does not burn the
-        cooldown or create a phantom alert.
+    @staticmethod
+    def _candidate_sort_key(item, watchlist_order: dict) -> tuple:
+        symbol, candidate = item
+        return (
+            _SIGNAL_PRIORITY[candidate.signal_type],
+            -candidate.score,
+            watchlist_order.get(symbol, len(watchlist_order)),
+        )
+
+    def _send_signal_alert(self, symbol: str, candidate) -> bool:
+        """Send one already-qualified candidate after duplicate/cooldown checks.
+
+        Accepts a SignalCandidate (dual-timeframe path) or a bare report
+        (treated as a 4H single, legacy callers). Cooldown/history/snapshot
+        are recorded only after at least one confirmed successful send, so
+        a Telegram outage does not burn the cooldown or create a phantom
+        alert.
         """
+        if not isinstance(candidate, SignalCandidate):
+            candidate = SignalCandidate(symbol, SIGNAL_4H, candidate, report_4h=candidate)
+        report = candidate.report
+        signal_type = candidate.signal_type
         if report.action not in ("BUY", "SELL"):
             return False
 
-        if self.is_on_cooldown(symbol, report.action):
+        if self.is_on_cooldown(symbol, report.action, signal_type):
             return False
-        if self._is_duplicate_setup(symbol, report.action, getattr(report, "entry", None)):
+        if self._is_duplicate_setup(symbol, report.action, getattr(report, "entry", None),
+                                    signal_type):
             return False
         if self._same_direction_cap_reached(report.action):
             print(
@@ -478,14 +673,26 @@ class AutoPilot:
                 f"({self.max_same_direction_per_4h} {report.action} alerts/4h); skipping {symbol}"
             )
             return False
-        claim_token = self._claim_cloud_alert_lock(symbol, report.action)
+        claim_token = self._claim_cloud_alert_lock(symbol, report.action, signal_type)
         if not claim_token:
             return False
 
         disp = DISPLAY_NAMES.get(symbol, symbol.replace("_", "/"))
+        label = _SIGNAL_LABELS[signal_type]
+        if signal_type == SIGNAL_CONFLUENCE:
+            score_line = (
+                f"Setup scores: 1H <code>{candidate.report_1h.confidence}/100</code> • "
+                f"4H <code>{candidate.report_4h.confidence}/100</code> "
+                f"(levels below are the 4H setup)\n"
+            )
+        else:
+            score_line = ""
         alert_msg = (
-            f"🚨 <b>AUTO-PILOT SIGNAL DETECTED</b> 🚨\n\n"
+            f"🚨 <b>AUTO-PILOT SIGNAL DETECTED</b> 🚨\n"
+            f"<b>{label}</b>\n\n"
+            f"{score_line}"
             f"{report.to_message()}\n\n"
+            f"<i>{_SIGNAL_SIZING[signal_type]}</i>\n"
             f"<i>Live Auto-Pilot Call (setup score ≥{self.min_confidence}/100 — "
             f"a ranking score, not a win probability) • Tap below to enter.</i>"
         )
@@ -537,14 +744,14 @@ class AutoPilot:
                         failures += 1
 
         if delivered == 0:
-            self._release_cloud_alert_lock(symbol, claim_token)
+            self._release_cloud_alert_lock(symbol, claim_token, signal_type)
             self._note_cycle_error(
                 f"Alert send failed for {symbol} ({report.action}); cooldown not recorded"
             )
             return False
 
         # Confirmed delivery: only now does the claim become the cooldown.
-        self._extend_cloud_alert_lock(symbol, claim_token if isinstance(claim_token, str) else None)
+        self._extend_cloud_alert_lock(symbol, claim_token if isinstance(claim_token, str) else None, signal_type)
 
         record_signal_snapshot(
             symbol,
@@ -553,6 +760,7 @@ class AutoPilot:
             report.tp1 or report.take_profit,
             report.stop_loss,
             report.confidence,
+            timeframe=signal_type,
         )
         self.record_alert(
             symbol,
@@ -562,20 +770,25 @@ class AutoPilot:
             entry=getattr(report, "entry", None),
             sl=getattr(report, "stop_loss", None),
             tp=getattr(report, "tp1", None) or getattr(report, "take_profit", None),
+            signal_type=signal_type,
+            score_1h=candidate.report_1h.confidence if candidate.report_1h else None,
+            score_4h=candidate.report_4h.confidence if candidate.report_4h else None,
         )
         print(
             f"[AutoPilot] Live call sent for {symbol} "
-            f"({report.action}, setup score {report.confidence}/100, "
+            f"({signal_type} {report.action}, setup score {report.confidence}/100, "
             f"delivered={delivered}, failures={failures})"
         )
         return True
 
     def scan_single_symbol(self, symbol: str) -> bool:
-        """Scans a single symbol and sends a live call if a valid setup is detected. Returns True if sent."""
-        report = self._evaluate_symbol(symbol)
-        if report is None:
-            return False
-        return self._send_signal_alert(symbol, report)
+        """Scan one symbol on 1H+4H; send the best qualified signal. True if sent."""
+        candidates = self._evaluate_symbol(symbol)
+        candidates.sort(key=lambda c: (_SIGNAL_PRIORITY[c.signal_type], -c.score))
+        for candidate in candidates:
+            if self._send_signal_alert(symbol, candidate):
+                return True
+        return False
 
     def run_cycle(self) -> list[str]:
         """Runs one fast concurrent sweep across all monitored crypto & memecoin symbols.
@@ -603,7 +816,7 @@ class AutoPilot:
         threading.Thread(target=_refresh_news, daemon=True, name="NewsRefresh").start()
 
         deadline = time.monotonic() + self.scan_deadline_seconds
-        candidates: list[tuple[str, object]] = []
+        candidates: list[tuple[str, SignalCandidate]] = []
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=20)
         try:
             future_to_sym = {
@@ -623,32 +836,31 @@ class AutoPilot:
             for future in done:
                 symbol = future_to_sym[future]
                 try:
-                    report = future.result()
-                    if report is not None:
-                        candidates.append((symbol, report))
+                    for candidate in future.result() or []:
+                        candidates.append((symbol, candidate))
                 except Exception as exc:
                     self._note_cycle_error(f"Error scanning {symbol}: {exc}")
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
-        # Rank the entire market before broadcasting.  This prevents a single
-        # broad move from producing a basket of correlated calls (for example,
-        # several altcoin BUYs during the same downtrend).  Ties follow the
+        # Rank the entire market before broadcasting: confluence first,
+        # then 4H, then 1H, then score. This prevents a single broad move
+        # from producing a basket of correlated calls. Ties follow the
         # stable watchlist order, so alert selection is deterministic.
         watchlist_order = {symbol: index for index, symbol in enumerate(ALL_WATCHLIST)}
-        candidates.sort(key=lambda item: (-item[1].confidence, watchlist_order[item[0]]))
+        candidates.sort(key=lambda item: self._candidate_sort_key(item, watchlist_order))
         triggered: list[str] = []
-        for symbol, report in candidates:
+        for symbol, candidate in candidates:
             if len(triggered) >= self.max_alerts_per_cycle:
                 break
-            if self.is_on_cooldown(symbol, report.action):
+            if self.is_on_cooldown(symbol, candidate.action, candidate.signal_type):
                 continue
-            if self._send_signal_alert(symbol, report):
+            if self._send_signal_alert(symbol, candidate):
                 triggered.append(symbol)
         return triggered
 
     def run_loop(self) -> None:
-        print(f"[AutoPilot] Engine started (min setup score={self.min_confidence}/100, {len(ALL_WATCHLIST)} pairs). Scanning 24/7...")
+        print(f"[AutoPilot] Engine started (min setup score={self.min_confidence}/100, {len(ALL_WATCHLIST)} pairs x 1H+4H). Scanning 24/7...")
         self._sync_from_cloud(force=True)
         while not self._stop_event.is_set():
             cycle_start = time.time()
@@ -710,11 +922,11 @@ class AutoPilot:
             "",
             f"• <b>Status:</b> {state}",
             f"• <b>Scan Hours:</b> <code>{mode_label}</code>",
-            f"• <b>Markets:</b> <code>Crypto & Memecoins ({len(ALL_WATCHLIST)} pairs)</code>",
+            f"• <b>Markets:</b> <code>Crypto & Memecoins ({len(ALL_WATCHLIST)} pairs, 1H + 4H + confluence)</code>",
             f"• <b>Min Setup Score:</b> <code>{self.min_confidence}/100</code> (ranking score, not a win probability)",
             f"• <b>Risk Basket:</b> <code>Top {self.max_alerts_per_cycle} signal per scan</code>",
             "• <b>Recipients:</b> <code>Admin + Active Crypto/Bundle VIPs</code>",
-            f"• <b>Signal Cooldown:</b> <code>{self.cooldown_seconds // 60} minutes per symbol (either direction)</code>",
+            f"• <b>Signal Cooldown:</b> <code>1H {COOLDOWN_1H_SECONDS // 60}m / 4H+confluence {self.cooldown_seconds // 60}m per symbol (either direction)</code>",
             f"• <b>Direction Cap:</b> <code>max {self.max_same_direction_per_4h} same-direction alerts per 4h</code>",
         ]
         if self.last_cycle_errors:
@@ -732,7 +944,8 @@ class AutoPilot:
                 act_h = _html.escape(str(h.get("action", "")))
                 conf_h = _html.escape(str(h.get("confidence", "")))
                 time_h = _html.escape(str(h.get("time", "")))
-                lines.append(f"• <b>{sym_h}</b>: {act_h} (setup score <code>{conf_h}/100</code>) at {time_h}")
+                tf_h = _html.escape(str(h.get("timeframe") or "4H"))
+                lines.append(f"• <b>{sym_h}</b>: {tf_h} {act_h} (setup score <code>{conf_h}/100</code>) at {time_h}")
         else:
             lines.append(f"<i>No recent auto-pilot calls yet. Hunting 24/7 for setups scoring ≥{self.min_confidence}/100...</i>")
 

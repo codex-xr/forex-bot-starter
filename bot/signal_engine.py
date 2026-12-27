@@ -16,6 +16,32 @@ USE_LIMIT_ORDERS = os.getenv("USE_LIMIT_ORDERS", "false").lower() in ("true", "1
 # "EMA200" mostly its seed value; 220 gives the average real history.
 MIN_BARS_FOR_SIGNAL = 220
 
+_INTERVAL_HOURS = {
+    "15m": 0.25, "15min": 0.25, "30m": 0.5, "30min": 0.5,
+    "1h": 1.0, "1hour": 1.0, "60m": 1.0, "60min": 1.0,
+    "2h": 2.0, "4h": 4.0, "4hour": 4.0, "240m": 4.0,
+    "1d": 24.0, "1day": 24.0, "daily": 24.0,
+}
+
+
+def _interval_hours(interval: str) -> float:
+    """Bar length in hours for a supported interval; loud on typos."""
+    key = str(interval or "").lower().strip().replace(" ", "")
+    try:
+        return _INTERVAL_HOURS[key]
+    except KeyError:
+        raise ValueError(f"Unsupported candle interval: {interval!r}") from None
+
+
+def _tf_label(interval_hours: float) -> str:
+    if interval_hours == 1.0:
+        return "1H"
+    if interval_hours == 4.0:
+        return "4H"
+    if interval_hours < 1.0:
+        return f"{int(interval_hours * 60)}m"
+    return f"{interval_hours:g}H"
+
 # No liquidity floor: the watchlist is hand-picked by the owner, so every
 # listed coin (memecoins included) is eligible to signal. Thin coins can
 # still be flagged in the signal text via spread/slippage honesty, but
@@ -558,11 +584,12 @@ def _fallback_scoring(data: pd.DataFrame) -> tuple[str, int, str, int, int]:
 def _make_report(symbol: str, action: str, confidence: int, trend: str,
                  close: float, atr_val: float, reason: str,
                  data: pd.DataFrame | None = None,
-                 catalyst: str | None = None) -> SignalReport:
+                 catalyst: str | None = None,
+                 interval_hours: float = 4.0) -> SignalReport:
     sl_mult, _ = _sl_tp_mult(symbol)
     is_crypto = symbol in CRYPTO_SYMBOLS or symbol in CRYPTO_MEME or symbol in CRYPTO_MID_CAP or symbol in CRYPTO_LARGE_CAP
 
-    # Calibrate 4H swing stop bounds so normal candle noise does not trigger
+    # Calibrate swing stop bounds so normal candle noise does not trigger
     # premature stop-outs. Leverage guidance is derived from the stop
     # distance below (never a blanket 10-15x: at 15x a 4.5% stop is ~68%
     # of margin before fees).
@@ -574,10 +601,19 @@ def _make_report(symbol: str, action: str, confidence: int, trend: str,
         max_risk_pct = 0.040
     else:
         max_risk_pct = 0.020
+    if is_crypto and interval_hours != 4.0:
+        # Stop bounds scale with sqrt(time): a 1H stop floor/cap is half the
+        # 4H one, matching ATR's own scaling, instead of forcing 4H-sized
+        # risk onto a 1H setup (or letting noise hunt a too-tight stop).
+        import math as _math
+        _tf_scale = _math.sqrt(max(interval_hours, 0.05) / 4.0)
+        max_risk_pct *= _tf_scale
+    else:
+        _tf_scale = 1.0
     max_risk_dist = close * max_risk_pct
 
     if is_crypto:
-        min_risk_pct = 0.012
+        min_risk_pct = 0.012 * _tf_scale
     elif symbol in ("XAU_USD", "US30"):
         min_risk_pct = 0.004
     else:
@@ -684,6 +720,7 @@ def _quality_gate(
     data: pd.DataFrame,
     symbol: str,
     min_confidence: int = 65,
+    interval_hours: float = 4.0,
 ) -> SignalReport:
     last = data.iloc[-1]
     close = float(last["close"])
@@ -694,7 +731,7 @@ def _quality_gate(
         return _make_report(
             symbol, "WAIT", 0, trend, close, atr_val,
             f"Unsupported symbol {symbol}: not in the traded crypto universe",
-            data=data,
+            data=data, interval_hours=interval_hours,
         )
 
     buys = [s for s in strategies if s.action == "BUY"]
@@ -724,11 +761,11 @@ def _quality_gate(
             compounded_conf = min(98, base_conf + confluence_bonus)
             if compounded_conf >= gate_threshold:
                 reason = " | ".join(s.reason for s in same)
-                return _make_report(symbol, direction, compounded_conf, trend, close, atr_val, reason, data=data, catalyst=catalyst)
+                return _make_report(symbol, direction, compounded_conf, trend, close, atr_val, reason, data=data, catalyst=catalyst, interval_hours=interval_hours)
 
         # Quality Gate threshold
         if cand.confidence >= gate_threshold:
-            return _make_report(symbol, direction, cand.confidence, trend, close, atr_val, cand.reason, data=data, catalyst=catalyst)
+            return _make_report(symbol, direction, cand.confidence, trend, close, atr_val, cand.reason, data=data, catalyst=catalyst, interval_hours=interval_hours)
 
     fb_action, fb_conf, fb_reason, long_s, short_s = _fallback_scoring(data)
     if fb_action != "WAIT":
@@ -744,12 +781,12 @@ def _quality_gate(
             fb_conf = min(69, fb_conf + 2)
 
     if fb_action != "WAIT" and fb_conf >= gate_threshold:
-        return _make_report(symbol, fb_action, fb_conf, trend, close, atr_val, fb_reason, data=data)
+        return _make_report(symbol, fb_action, fb_conf, trend, close, atr_val, fb_reason, data=data, interval_hours=interval_hours)
 
     raw_wait_conf = min(max(long_s, short_s), fb_conf) if fb_action != "WAIT" else max(long_s, short_s)
     fallback_conf = min(raw_wait_conf, max(0, gate_threshold - 1), 59)
     wait_reason = f"Below setup-score threshold ({fb_conf}/100 < {gate_threshold}/100): {fb_reason}" if fb_action != "WAIT" else fb_reason
-    return _make_report(symbol, "WAIT", fallback_conf, trend, close, atr_val, wait_reason, data=data)
+    return _make_report(symbol, "WAIT", fallback_conf, trend, close, atr_val, wait_reason, data=data, interval_hours=interval_hours)
 
 
 _BTC_LEADER_LOCK = threading.Lock()
@@ -757,30 +794,34 @@ _BTC_LEADER_CACHE: dict[str, object] = {"ts": 0.0, "data": None}
 _BTC_MACRO_OVERRIDE: dict | None = None
 
 
-def _trim_unclosed_4h_candle(df: pd.DataFrame) -> pd.DataFrame:
-    """Drop the trailing still-forming 4H bar, whatever the row count.
+def _trim_unclosed_candle(df: pd.DataFrame, interval_hours: float = 4.0) -> pd.DataFrame:
+    """Drop the trailing still-forming bar, whatever the row count.
 
-    A bar whose start time is <4h ago has not closed; signalling on it
-    repaints. The old version kept it for frames under 85 rows and in the
-    last 5 minutes of the bar. Frames without timestamps, or whose last
-    bar is not on a ~4H grid, are returned unchanged (freshness validation
-    in analyze_setup decides whether that is acceptable).
+    A bar whose start time is less than one interval ago has not closed;
+    signalling on it repaints. Frames without timestamps, or whose last
+    bar is not on a ~interval grid, are returned unchanged (freshness
+    validation in analyze_setup decides whether that is acceptable).
     """
     if df is None or len(df) < 2 or "time" not in df.columns:
         return df
     try:
         t0 = pd.to_datetime(df["time"].iloc[-2], utc=True, errors="coerce")
         t1 = pd.to_datetime(df["time"].iloc[-1], utc=True, errors="coerce")
-        if pd.isna(t0) or pd.isna(t1) or (t1 - t0) < pd.Timedelta(hours=3, minutes=30):
+        if pd.isna(t0) or pd.isna(t1) or (t1 - t0) < pd.Timedelta(hours=interval_hours * 0.875):
             return df
         age = pd.Timestamp.now(tz="UTC") - t1
-        if pd.Timedelta(0) <= age < pd.Timedelta(hours=4):
+        if pd.Timedelta(0) <= age < pd.Timedelta(hours=interval_hours):
             trimmed = df.iloc[:-1].reset_index(drop=True)
             trimmed.attrs.update(df.attrs)
             return trimmed
     except Exception:
         pass
     return df
+
+
+def _trim_unclosed_4h_candle(df: pd.DataFrame) -> pd.DataFrame:
+    return _trim_unclosed_candle(df, 4.0)
+
 
 def _get_btc_macro_state(symbol: str, data: pd.DataFrame | None = None) -> dict | None:
     """Return latest 4H Bitcoin macro trend snapshot (`close`, `ema50`, `ema200`)."""
@@ -909,12 +950,12 @@ def _graduated_score(base: float, action: str, last: pd.Series,
     return int(round(min(95.0, max(78.0, score))))
 
 
-def _crypto_trend_pullback_4h(data: pd.DataFrame, symbol: str, btc_state: dict | None = None) -> StrategySignal:
+def _crypto_trend_pullback_4h(data: pd.DataFrame, symbol: str, btc_state: dict | None = None, tf_label: str = "4H") -> StrategySignal:
     """Trend pullback: an actual dip toward EMA20 in the last 6 bars, then a
     reclaim — not merely "uptrend + green candle". Extension cap: close may
     not be more than 1 ATR beyond EMA20 (no chasing)."""
     if symbol not in CRYPTO_SYMBOLS or len(data) < 50:
-        return StrategySignal("4H Trend Pullback", "HOLD", 0, "")
+        return StrategySignal(f"{tf_label} Trend Pullback", "HOLD", 0, "")
     last = data.iloc[-1]
     prior = data.iloc[-7:-1]  # the 6 bars before the signal bar
     close = float(last["close"])
@@ -925,7 +966,7 @@ def _crypto_trend_pullback_4h(data: pd.DataFrame, symbol: str, btc_state: dict |
     atr_val = float(last["atr"]) if "atr" in last and pd.notna(last["atr"]) else 0.0
     curr_rsi = float(last["rsi"]) if pd.notna(last["rsi"]) else 50.0
     if atr_val <= 0 or len(prior) < 3:
-        return StrategySignal("4H Trend Pullback", "HOLD", 0, "")
+        return StrategySignal(f"{tf_label} Trend Pullback", "HOLD", 0, "")
 
     if ema50 > ema200 and _btc_direction_ok(btc_state, "BUY", last):
         dipped = bool(
@@ -936,9 +977,9 @@ def _crypto_trend_pullback_4h(data: pd.DataFrame, symbol: str, btc_state: dict |
         not_extended = (close - ema20) <= 1.0 * atr_val
         if dipped and not_extended and 38.0 <= curr_rsi <= 50.0 and close > open_p and close > ema20:
             return StrategySignal(
-                "4H Trend Pullback", "BUY",
+                f"{tf_label} Trend Pullback", "BUY",
                 _graduated_score(80, "BUY", last, (close - ema20) / atr_val, rsi_ideal=44.0),
-                f"4H Trend Pullback BUY (dip to EMA20 reclaimed, RSI {curr_rsi:.0f}, within 1 ATR of EMA20, macro bullish)",
+                f"{tf_label} Trend Pullback BUY (dip to EMA20 reclaimed, RSI {curr_rsi:.0f}, within 1 ATR of EMA20, macro bullish)",
             )
     elif ema50 < ema200 and _btc_direction_ok(btc_state, "SELL", last):
         bounced = bool(
@@ -949,20 +990,20 @@ def _crypto_trend_pullback_4h(data: pd.DataFrame, symbol: str, btc_state: dict |
         not_extended = (ema20 - close) <= 1.0 * atr_val
         if bounced and not_extended and 50.0 <= curr_rsi <= 62.0 and close < open_p and close < ema20:
             return StrategySignal(
-                "4H Trend Pullback", "SELL",
+                f"{tf_label} Trend Pullback", "SELL",
                 _graduated_score(80, "SELL", last, (ema20 - close) / atr_val, rsi_ideal=56.0),
-                f"4H Trend Pullback SELL (bounce to EMA20 rejected, RSI {curr_rsi:.0f}, within 1 ATR of EMA20, macro bearish)",
+                f"{tf_label} Trend Pullback SELL (bounce to EMA20 rejected, RSI {curr_rsi:.0f}, within 1 ATR of EMA20, macro bearish)",
             )
-    return StrategySignal("4H Trend Pullback", "HOLD", 0, "")
+    return StrategySignal(f"{tf_label} Trend Pullback", "HOLD", 0, "")
 
 
-def _crypto_bull_breakout_4h(data: pd.DataFrame, symbol: str, btc_state: dict | None = None) -> StrategySignal:
+def _crypto_bull_breakout_4h(data: pd.DataFrame, symbol: str, btc_state: dict | None = None, tf_label: str = "4H") -> StrategySignal:
     if symbol not in CRYPTO_SYMBOLS or len(data) < 50:
-        return StrategySignal("4H Bull Breakout", "HOLD", 0, "")
+        return StrategySignal(f"{tf_label} Bull Breakout", "HOLD", 0, "")
     last = data.iloc[-1]
     hi30 = last.get("hi30")
     if hi30 is None or pd.isna(hi30):
-        return StrategySignal("4H Bull Breakout", "HOLD", 0, "")
+        return StrategySignal(f"{tf_label} Bull Breakout", "HOLD", 0, "")
     close = float(last["close"])
     ema20 = float(last["ema20"])
     ema50 = float(last["ema50"])
@@ -983,20 +1024,20 @@ def _crypto_bull_breakout_4h(data: pd.DataFrame, symbol: str, btc_state: dict | 
         and rvol >= 1.15
     ):
         return StrategySignal(
-            "4H Bull Breakout", "BUY",
+            f"{tf_label} Bull Breakout", "BUY",
             _graduated_score(79, "BUY", last, (close - float(hi30)) / atr_val, rsi_ideal=60.0),
-            f"4H Bull Breakout BUY (30-bar high break within 1 ATR, RVol {rvol:.1f}x, RSI {curr_rsi:.0f})",
+            f"{tf_label} Bull Breakout BUY (30-bar high break within 1 ATR, RVol {rvol:.1f}x, RSI {curr_rsi:.0f})",
         )
-    return StrategySignal("4H Bull Breakout", "HOLD", 0, "")
+    return StrategySignal(f"{tf_label} Bull Breakout", "HOLD", 0, "")
 
 
-def _crypto_bear_breakdown_4h(data: pd.DataFrame, symbol: str, btc_state: dict | None = None) -> StrategySignal:
+def _crypto_bear_breakdown_4h(data: pd.DataFrame, symbol: str, btc_state: dict | None = None, tf_label: str = "4H") -> StrategySignal:
     if symbol not in CRYPTO_SYMBOLS or len(data) < 50:
-        return StrategySignal("4H Bear Breakdown", "HOLD", 0, "")
+        return StrategySignal(f"{tf_label} Bear Breakdown", "HOLD", 0, "")
     last = data.iloc[-1]
     lo20 = last.get("lo20")
     if lo20 is None or pd.isna(lo20):
-        return StrategySignal("4H Bear Breakdown", "HOLD", 0, "")
+        return StrategySignal(f"{tf_label} Bear Breakdown", "HOLD", 0, "")
     close = float(last["close"])
     ema50 = float(last["ema50"])
     ema200 = float(last["ema200"])
@@ -1013,11 +1054,11 @@ def _crypto_bear_breakdown_4h(data: pd.DataFrame, symbol: str, btc_state: dict |
         and curr_rsi > 32.0
     ):
         return StrategySignal(
-            "4H Bear Breakdown", "SELL",
+            f"{tf_label} Bear Breakdown", "SELL",
             _graduated_score(79, "SELL", last, (float(lo20) - close) / atr_val, rsi_ideal=40.0),
-            f"4H Bear Breakdown SELL (20-bar support break within 1 ATR, RVol {rvol:.1f}x, RSI {curr_rsi:.0f})",
+            f"{tf_label} Bear Breakdown SELL (20-bar support break within 1 ATR, RVol {rvol:.1f}x, RSI {curr_rsi:.0f})",
         )
-    return StrategySignal("4H Bear Breakdown", "HOLD", 0, "")
+    return StrategySignal(f"{tf_label} Bear Breakdown", "HOLD", 0, "")
 
 def _check_btc_leader_veto(symbol: str, action: str) -> tuple[bool, str]:
     """
@@ -1098,10 +1139,13 @@ def _analyze_crypto_setup(
     data: pd.DataFrame,
     bias: str,
     min_confidence: int = 65,
+    interval_hours: float = 4.0,
 ) -> SignalReport:
     """
-    Crypto pipeline: three 4H strategies + fallback scorer, then RSI/BTC/news
-    vetoes and signed smart-money score adjustment.
+    Crypto pipeline: three trend/breakout strategies on the given timeframe
+    + fallback scorer, then RSI/BTC/news vetoes and signed smart-money
+    score adjustment. BTC macro context is always the 4H picture, even
+    when analysing 1H bars (1H entry, 4H direction).
     """
     # Historical backtests must not mix today's live derivatives/news context
     # into old candles. Keep only features available from the candle window.
@@ -1113,14 +1157,20 @@ def _analyze_crypto_setup(
     sm_metrics = None
     sm_text = None
 
-    btc_state = _get_btc_macro_state(symbol, data)
+    if interval_hours == 4.0:
+        btc_state = _get_btc_macro_state(symbol, data)
+    else:
+        # Do not mistake BTC's own 1H bars for the 4H macro picture.
+        btc_state = _get_btc_macro_state("BTC_USD")
+    tf_label = _tf_label(interval_hours)
     strategies = [
-        _crypto_trend_pullback_4h(data, symbol, btc_state),
-        _crypto_bull_breakout_4h(data, symbol, btc_state),
-        _crypto_bear_breakdown_4h(data, symbol, btc_state),
+        _crypto_trend_pullback_4h(data, symbol, btc_state, tf_label),
+        _crypto_bull_breakout_4h(data, symbol, btc_state, tf_label),
+        _crypto_bear_breakdown_4h(data, symbol, btc_state, tf_label),
     ]
 
-    report = _quality_gate(strategies, bias, data, symbol, min_confidence)
+    report = _quality_gate(strategies, bias, data, symbol, min_confidence,
+                           interval_hours=interval_hours)
 
     # RSI exhaustion guard: no selling the bottom / buying the top.
     if report.action in ("BUY", "SELL"):
@@ -1195,8 +1245,9 @@ def _analyze_crypto_setup(
     return report
 
 
-def _freshness_problem(prices: pd.DataFrame) -> str | None:
-    """Validate that *prices* are fresh, ordered, ~4H bars. Reason or None."""
+def _freshness_problem(prices: pd.DataFrame, interval_hours: float = 4.0) -> str | None:
+    """Validate fresh, ordered bars of the expected spacing. Reason or None."""
+    label = _tf_label(interval_hours)
     if "time" not in prices.columns:
         return "Stale/unverifiable data: candles have no timestamps"
     times = pd.to_datetime(prices["time"], utc=True, errors="coerce")
@@ -1207,19 +1258,21 @@ def _freshness_problem(prices: pd.DataFrame) -> str | None:
     if len(times) >= 3:
         spacing_h = times.diff().dt.total_seconds().iloc[1:] / 3600.0
         median_spacing = float(spacing_h.iloc[-50:].median())
-        if not (3.5 <= median_spacing <= 4.5):
+        if not (interval_hours * 0.875 <= median_spacing <= interval_hours * 1.125):
             return (
                 f"Wrong timeframe: median bar spacing is {median_spacing:.2f}h, "
-                "expected ~4h bars for this strategy"
+                f"expected ~{interval_hours:g}h bars for this strategy"
             )
     now = pd.Timestamp.now(tz="UTC")
     last_start = times.iloc[-1]
     if last_start > now + pd.Timedelta(minutes=15):
         return "Stale/unverifiable data: last candle is dated in the future"
-    # After trimming the forming bar, the last closed 4H bar started 4-8h ago.
-    if now - last_start > pd.Timedelta(hours=8, minutes=15):
+    # After trimming the forming bar, the last closed bar started
+    # 1-2 intervals ago (4H: 4-8h; 1H: 1-2h).
+    max_age = pd.Timedelta(hours=2 * interval_hours, minutes=15)
+    if now - last_start > max_age:
         return (
-            f"Stale data: last closed 4H candle started {last_start:%Y-%m-%d %H:%M} UTC "
+            f"Stale data: last closed {label} candle started {last_start:%Y-%m-%d %H:%M} UTC "
             f"({(now - last_start).total_seconds() / 3600.0:.1f}h ago); refusing to signal on it"
         )
     return None
@@ -1278,17 +1331,21 @@ def analyze_setup(
     session_key: str | None = None,
     live_price: float | None = None,
     require_fresh: bool = False,
+    interval: str = "4h",
 ) -> SignalReport:
-    """Analyse a 4H candle frame.
+    """Analyse a candle frame (default 4H; AutoPilot also runs 1H).
 
     live_price: current market price at send time; a BUY/SELL whose entry
         the market has already moved away from (or through TP1/SL) is
         downgraded to WAIT. Callers sending live signals should pass
         bot.market_data.fetch_live_price(symbol).
-    require_fresh: validate timestamps (present, ordered, ~4H spacing, last
-        closed bar started <=8h15m ago) and require volume data. Live
-        callers should pass True; backtests leave it False.
+    require_fresh: validate timestamps (present, ordered, spacing matching
+        *interval*, last closed bar started <=2 intervals + 15m ago) and
+        require volume data. Live callers should pass True; backtests
+        leave it False.
+    interval: bar interval of *prices* ("1h" or "4h" for AutoPilot).
     """
+    interval_hours = _interval_hours(interval)
     display = DISPLAY_NAMES.get(symbol, symbol)
     if symbol not in CRYPTO_SYMBOLS:
         return SignalReport(display, "WAIT", 0, "Unknown", None, None, None,
@@ -1301,7 +1358,7 @@ def analyze_setup(
             f"EMA200-based signals, got {have}",
         )
 
-    prices = _trim_unclosed_4h_candle(prices)
+    prices = _trim_unclosed_candle(prices, interval_hours)
     if len(prices) < MIN_BARS_FOR_SIGNAL:
         return SignalReport(
             display, "WAIT", 0, "Unknown", None, None, None,
@@ -1309,7 +1366,7 @@ def analyze_setup(
             f"{len(prices)} closed bars, need {MIN_BARS_FOR_SIGNAL}",
         )
     if require_fresh:
-        problem = _freshness_problem(prices)
+        problem = _freshness_problem(prices, interval_hours)
         if problem:
             return SignalReport(display, "WAIT", 0, "Unknown", None, None, None, problem)
     problem = _volume_data_problem(symbol, prices, require_fresh)
@@ -1318,7 +1375,8 @@ def analyze_setup(
 
     data = compute_indicators(prices)
     bias = htf_bias(data)
-    report = _analyze_crypto_setup(symbol, data, bias, min_confidence=min_confidence)
+    report = _analyze_crypto_setup(symbol, data, bias, min_confidence=min_confidence,
+                                   interval_hours=interval_hours)
     atr_val = float(data["atr"].iloc[-1]) if "atr" in data.columns and pd.notna(data["atr"].iloc[-1]) else 0.0
     return _apply_live_price_check(report, live_price, atr_val)
 

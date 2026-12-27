@@ -910,3 +910,39 @@ class TestGraduatedScoringAndSmartMoneyGate:
             assert all(isinstance(r, dict) for r in results)
         finally:
             se._BTC_LEADER_CACHE.update(old_cache)
+
+
+class TestOneHourInterval:
+    def _fresh_1h_df(self, n=300, close=100.0, end=None):
+        now = pd.Timestamp.now(tz="UTC").floor("1h")
+        end = end if end is not None else now - pd.Timedelta(hours=1)
+        times = pd.date_range(end=end, periods=n, freq="1h", tz="UTC")
+        return pd.DataFrame({
+            "time": times, "open": [close] * n, "high": [close * 1.005] * n,
+            "low": [close * 0.995] * n, "close": [close] * n,
+            "volume": [10000.0] * n,
+        })
+
+    def test_fresh_1h_bars_pass_freshness_gate(self):
+        report = analyze_setup("BTC_USD", self._fresh_1h_df(),
+                               require_fresh=True, interval="1h")
+        assert "Stale" not in report.reason and "Wrong timeframe" not in report.reason
+
+    def test_4h_bars_rejected_as_1h_and_stale_1h_rejected(self):
+        report = analyze_setup("BTC_USD", _fresh_4h_df(),
+                               require_fresh=True, interval="1h")
+        assert report.action == "WAIT" and "Wrong timeframe" in report.reason
+        old_end = pd.Timestamp.now(tz="UTC").floor("1h") - pd.Timedelta(hours=6)
+        report = analyze_setup("BTC_USD", self._fresh_1h_df(end=old_end),
+                               require_fresh=True, interval="1h")
+        assert report.action == "WAIT" and "Stale data" in report.reason
+        assert "1H" in report.reason
+
+    def test_1h_stop_bounds_half_of_4h(self):
+        import bot.signal_engine as se
+        # Tiny ATR: the % floor binds. 1H floor is half the 4H floor.
+        rep4 = se._make_report("BTC_USD", "BUY", 86, "Bullish", 100.0, 0.1, "t")
+        rep1 = se._make_report("BTC_USD", "BUY", 86, "Bullish", 100.0, 0.1, "t",
+                               interval_hours=1.0)
+        assert abs((100.0 - rep4.stop_loss) - 1.2) < 1e-9
+        assert abs((100.0 - rep1.stop_loss) - 0.6) < 1e-9

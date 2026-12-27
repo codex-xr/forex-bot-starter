@@ -365,3 +365,112 @@ class TestReliabilityFixes(unittest.TestCase):
         mock_send.side_effect = lambda msg, chat_id=None, **kw: chat_id == 222
         self.assertTrue(ap.scan_single_symbol("BTC_USD"))
         self.assertTrue(ap.is_on_cooldown("BTC_USD", "BUY"))
+
+
+class TestDualTimeframe(unittest.TestCase):
+    """1H / 4H / CONFLUENCE signal types (owner-approved design)."""
+
+    def setUp(self):
+        self.ap = AutoPilot(min_confidence=80)  # default 4h cooldown
+
+    @staticmethod
+    def _report(action, conf, entry=100.0):
+        if action == "WAIT":
+            return SignalReport("BTCUSD", "WAIT", conf, "Neutral", None, None, None, "No setup")
+        sl = entry - 2.0 if action == "BUY" else entry + 2.0
+        tp = entry + 4.0 if action == "BUY" else entry - 4.0
+        return SignalReport("BTCUSD", action, conf, "Bullish", entry, sl, tp, "Setup",
+                            tp1=tp, tp2=tp, tp3=tp)
+
+    def _scan(self, ap, by_interval, symbol="BTC_USD"):
+        """by_interval: {"1h": (action, conf), "4h": (action, conf)}"""
+        def analyze(sym, _df, **kwargs):
+            action, conf = by_interval[kwargs["interval"]]
+            return self._report(action, conf)
+        with patch("bot.autopilot.fetch_live_candles",
+                   return_value=pd.DataFrame({"close": [100.0] * 100})), \
+             patch("bot.autopilot.analyze_setup", side_effect=analyze), \
+             patch("bot.autopilot.send_telegram_message", return_value=True) as mock_send:
+            sent = ap.scan_single_symbol(symbol)
+        return sent, mock_send
+
+    def test_confluence_label_scores_sizing_and_all_cooldowns(self):
+        sent, mock_send = self._scan(self.ap, {"1h": ("BUY", 84), "4h": ("BUY", 88)})
+        self.assertTrue(sent)
+        mock_send.assert_called_once()  # one ping, not two
+        text = mock_send.call_args[0][0]
+        self.assertIn("🔥 1H + 4H CONFLUENCE", text)
+        self.assertIn("1H <code>84/100</code>", text)
+        self.assertIn("4H <code>88/100</code>", text)
+        self.assertIn("full size", text)
+        hist = self.ap.alert_history[-1]
+        self.assertEqual(hist["timeframe"], "CONFLUENCE")
+        self.assertEqual((hist["score_1h"], hist["score_4h"]), (84, 88))
+        # Confluence sets every type's cooldown.
+        for signal_type in ("1H", "4H", "CONFLUENCE"):
+            self.assertTrue(self.ap.is_on_cooldown("BTC_USD", "BUY", signal_type))
+        # And a repeat scan sends nothing.
+        sent2, mock_send2 = self._scan(self.ap, {"1h": ("BUY", 84), "4h": ("BUY", 88)})
+        self.assertFalse(sent2)
+        mock_send2.assert_not_called()
+
+    def test_1h_only_label_and_confluence_upgrade_not_blocked(self):
+        sent, mock_send = self._scan(self.ap, {"1h": ("BUY", 86), "4h": ("WAIT", 50)})
+        self.assertTrue(sent)
+        text = mock_send.call_args[0][0]
+        self.assertIn("🕐 1H SIGNAL", text)
+        self.assertIn("half size", text)
+        self.assertTrue(self.ap.is_on_cooldown("BTC_USD", "BUY", "1H"))
+        self.assertFalse(self.ap.is_on_cooldown("BTC_USD", "BUY", "4H"))
+        self.assertFalse(self.ap.is_on_cooldown("BTC_USD", "BUY", "CONFLUENCE"))
+        # 4H catches up same-direction: confluence upgrade still sends.
+        sent2, mock_send2 = self._scan(self.ap, {"1h": ("BUY", 86), "4h": ("BUY", 87)})
+        self.assertTrue(sent2)
+        self.assertIn("🔥 1H + 4H CONFLUENCE", mock_send2.call_args[0][0])
+
+    def test_4h_only_label(self):
+        sent, mock_send = self._scan(self.ap, {"1h": ("WAIT", 40), "4h": ("SELL", 90)})
+        self.assertTrue(sent)
+        text = mock_send.call_args[0][0]
+        self.assertIn("🕓 4H SIGNAL", text)
+        self.assertIn("normal size", text)
+        self.assertEqual(self.ap.alert_history[-1]["timeframe"], "4H")
+
+    def test_opposite_timeframes_send_4h_single(self):
+        sent, mock_send = self._scan(self.ap, {"1h": ("BUY", 95), "4h": ("SELL", 85)})
+        self.assertTrue(sent)
+        text = mock_send.call_args[0][0]
+        self.assertIn("🕓 4H SIGNAL", text)
+        self.assertIn("SELL SETUP", text)
+
+    def test_priority_confluence_beats_higher_scoring_singles(self):
+        ap = AutoPilot(min_confidence=80, max_alerts_per_cycle=1)
+        table = {
+            ("BTC_USD", "1h"): ("WAIT", 40), ("BTC_USD", "4h"): ("BUY", 95),
+            ("ETH_USD", "1h"): ("BUY", 82), ("ETH_USD", "4h"): ("BUY", 83),
+            ("SOL_USD", "1h"): ("BUY", 97), ("SOL_USD", "4h"): ("WAIT", 40),
+        }
+        def analyze(sym, _df, **kwargs):
+            action, conf = table[(sym, kwargs["interval"])]
+            return self._report(action, conf)
+        with patch("bot.autopilot.ALL_WATCHLIST", ["BTC_USD", "ETH_USD", "SOL_USD"]), \
+             patch("bot.autopilot.fetch_live_candles",
+                   return_value=pd.DataFrame({"close": [100.0] * 100})), \
+             patch("bot.autopilot.analyze_setup", side_effect=analyze), \
+             patch("bot.autopilot.send_telegram_message", return_value=True) as mock_send, \
+             patch("bot.news_engine.fetch_latest_news", return_value=[]):
+            triggered = ap.run_cycle()
+        self.assertEqual(triggered, ["ETH_USD"])
+        self.assertIn("CONFLUENCE", mock_send.call_args[0][0])
+
+    def test_cooldown_ttls_and_lock_keys_per_type(self):
+        self.assertEqual(self.ap.cooldown_seconds_for("1H"), 3600)
+        self.assertEqual(self.ap.cooldown_seconds_for("4H"), 14400)
+        self.assertEqual(self.ap.cooldown_seconds_for("CONFLUENCE"), 14400)
+        self.assertEqual(AutoPilot._lock_key("BTC_USD", "4H"), "autopilot_lock:BTC_USD")
+        self.assertEqual(AutoPilot._lock_key("BTC_USD", "1H"), "autopilot_lock:BTC_USD:1H")
+        self.assertEqual(AutoPilot._lock_key("BTC_USD", "CONFLUENCE"),
+                         "autopilot_lock:BTC_USD:CONFLUENCE")
+        with patch("bot.autopilot.extend_redis_lock_token", return_value=True) as mock_ext:
+            self.ap._extend_cloud_alert_lock("BTC_USD", "tok", "1H")
+        self.assertEqual(mock_ext.call_args[0], ("autopilot_lock:BTC_USD:1H", "tok", 3600))
