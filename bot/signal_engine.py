@@ -16,6 +16,12 @@ USE_LIMIT_ORDERS = os.getenv("USE_LIMIT_ORDERS", "false").lower() in ("true", "1
 # "EMA200" mostly its seed value; 220 gives the average real history.
 MIN_BARS_FOR_SIGNAL = 220
 
+# Trend-strength gate (2020-2026 backtest): setups in sideways chop
+# (ADX < 20) earned ~nothing and doubled drawdown; ADX >= 20 doubled
+# expectancy. Applied to BUY and SELL on every timeframe in
+# _analyze_crypto_setup, so AutoPilot and manual scans agree.
+ADX_MIN_TREND = 20.0
+
 _INTERVAL_HOURS = {
     "15m": 0.25, "15min": 0.25, "30m": 0.5, "30min": 0.5,
     "1h": 1.0, "1hour": 1.0, "60m": 1.0, "60min": 1.0,
@@ -1171,6 +1177,21 @@ def _analyze_crypto_setup(
 
     report = _quality_gate(strategies, bias, data, symbol, min_confidence,
                            interval_hours=interval_hours)
+
+    # ADX trend-strength gate: no signal in sideways chop. Fail-closed
+    # when ADX is missing/NaN -- with >=220 bars it should always exist,
+    # and an unverifiable trend is not a tradeable one. Confidence is
+    # preserved so the card shows the setup that was blocked and why.
+    if report.action in ("BUY", "SELL"):
+        last_row = data.iloc[-1]
+        adx_v = float(last_row["adx"]) if "adx" in last_row and pd.notna(last_row["adx"]) else None
+        if adx_v is None or adx_v < ADX_MIN_TREND:
+            adx_txt = f"{adx_v:.0f}" if adx_v is not None else "unavailable"
+            return _wait_report(
+                report, report.confidence,
+                f"⛔ ADX trend gate: ADX {adx_txt} < {ADX_MIN_TREND:.0f} "
+                f"({tf_label} sideways chop — no trend, no signal): {report.reason}",
+                sm_text)
 
     # RSI exhaustion guard: no selling the bottom / buying the top.
     if report.action in ("BUY", "SELL"):

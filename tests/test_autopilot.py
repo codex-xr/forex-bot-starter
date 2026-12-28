@@ -73,14 +73,14 @@ class TestAutoPilot(unittest.TestCase):
         ap = AutoPilot(min_confidence=75, cooldown_seconds=3600, broadcast_to_vips=True)
         mock_fetch.return_value = pd.DataFrame({"close": [65000.0] * 100})
         mock_send.return_value = True
-        mock_analyze.return_value = SignalReport("BTCUSD", "BUY", 82, "Bullish", 65000.0, 64000.0, 67000.0, "Breakout")
+        mock_analyze.return_value = SignalReport("BTCUSD", "BUY", 92, "Bullish", 65000.0, 64000.0, 67000.0, "Breakout")
 
         result = ap.scan_single_symbol("BTC_USD")
         self.assertTrue(result)
         self.assertEqual(mock_send.call_count, 2)
         sent_chat_ids = [c.kwargs["chat_id"] for c in mock_send.call_args_list]
         self.assertEqual(sent_chat_ids, [6686703329, 111222])
-        self.assertEqual(mock_send.call_args_list[0].kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "paper_enter:BTC_USD:BUY:82")
+        self.assertEqual(mock_send.call_args_list[0].kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "paper_enter:BTC_USD:BUY:92")
 
     @patch("bot.autopilot.autopilot")
     @patch("bot.access_control.process_due_broadcasts", return_value=["b1"])
@@ -132,7 +132,7 @@ class TestAutoPilot(unittest.TestCase):
     def test_cloud_alert_lock_prevents_duplicate_buzz(self, mock_fetch, mock_analyze, mock_send):
         ap = AutoPilot(min_confidence=75)
         mock_fetch.return_value = pd.DataFrame({"close": [100.0] * 100})
-        mock_analyze.return_value = SignalReport("SOLUSD", "BUY", 84, "Bullish", 100.0, 98.0, 102.0, "SMC Sweep")
+        mock_analyze.return_value = SignalReport("SOLUSD", "BUY", 92, "Bullish", 100.0, 98.0, 102.0, "SMC Sweep")
         with patch.object(ap, "_claim_cloud_alert_lock", return_value=False):
             sent = ap.scan_single_symbol("SOL_USD")
         self.assertFalse(sent)
@@ -148,7 +148,7 @@ class TestAutoPilot(unittest.TestCase):
 
         def reports(symbol, *_args, **_kwargs):
             confidence = {
-                "BTC_USD": 88,
+                "BTC_USD": 92,
                 "ETH_USD": 95,
                 "SOL_USD": 91,
             }.get(symbol, 40)
@@ -395,27 +395,27 @@ class TestDualTimeframe(unittest.TestCase):
         return sent, mock_send
 
     def test_confluence_label_scores_sizing_and_all_cooldowns(self):
-        sent, mock_send = self._scan(self.ap, {"1h": ("BUY", 84), "4h": ("BUY", 88)})
+        sent, mock_send = self._scan(self.ap, {"1h": ("BUY", 84), "4h": ("BUY", 92)})
         self.assertTrue(sent)
         mock_send.assert_called_once()  # one ping, not two
         text = mock_send.call_args[0][0]
         self.assertIn("🔥 1H + 4H CONFLUENCE", text)
         self.assertIn("1H <code>84/100</code>", text)
-        self.assertIn("4H <code>88/100</code>", text)
+        self.assertIn("4H <code>92/100</code>", text)
         self.assertIn("full size", text)
         hist = self.ap.alert_history[-1]
         self.assertEqual(hist["timeframe"], "CONFLUENCE")
-        self.assertEqual((hist["score_1h"], hist["score_4h"]), (84, 88))
+        self.assertEqual((hist["score_1h"], hist["score_4h"]), (84, 92))
         # Confluence sets every type's cooldown.
         for signal_type in ("1H", "4H", "CONFLUENCE"):
             self.assertTrue(self.ap.is_on_cooldown("BTC_USD", "BUY", signal_type))
         # And a repeat scan sends nothing.
-        sent2, mock_send2 = self._scan(self.ap, {"1h": ("BUY", 84), "4h": ("BUY", 88)})
+        sent2, mock_send2 = self._scan(self.ap, {"1h": ("BUY", 84), "4h": ("BUY", 92)})
         self.assertFalse(sent2)
         mock_send2.assert_not_called()
 
     def test_1h_only_label_and_confluence_upgrade_not_blocked(self):
-        sent, mock_send = self._scan(self.ap, {"1h": ("BUY", 86), "4h": ("WAIT", 50)})
+        sent, mock_send = self._scan(self.ap, {"1h": ("BUY", 92), "4h": ("WAIT", 50)})
         self.assertTrue(sent)
         text = mock_send.call_args[0][0]
         self.assertIn("🕐 1H SIGNAL", text)
@@ -424,7 +424,7 @@ class TestDualTimeframe(unittest.TestCase):
         self.assertFalse(self.ap.is_on_cooldown("BTC_USD", "BUY", "4H"))
         self.assertFalse(self.ap.is_on_cooldown("BTC_USD", "BUY", "CONFLUENCE"))
         # 4H catches up same-direction: confluence upgrade still sends.
-        sent2, mock_send2 = self._scan(self.ap, {"1h": ("BUY", 86), "4h": ("BUY", 87)})
+        sent2, mock_send2 = self._scan(self.ap, {"1h": ("BUY", 92), "4h": ("BUY", 93)})
         self.assertTrue(sent2)
         self.assertIn("🔥 1H + 4H CONFLUENCE", mock_send2.call_args[0][0])
 
@@ -447,7 +447,7 @@ class TestDualTimeframe(unittest.TestCase):
         ap = AutoPilot(min_confidence=80, max_alerts_per_cycle=1)
         table = {
             ("BTC_USD", "1h"): ("WAIT", 40), ("BTC_USD", "4h"): ("BUY", 95),
-            ("ETH_USD", "1h"): ("BUY", 82), ("ETH_USD", "4h"): ("BUY", 83),
+            ("ETH_USD", "1h"): ("BUY", 82), ("ETH_USD", "4h"): ("BUY", 92),
             ("SOL_USD", "1h"): ("BUY", 97), ("SOL_USD", "4h"): ("WAIT", 40),
         }
         def analyze(sym, _df, **kwargs):
@@ -474,3 +474,38 @@ class TestDualTimeframe(unittest.TestCase):
         with patch("bot.autopilot.extend_redis_lock_token", return_value=True) as mock_ext:
             self.ap._extend_cloud_alert_lock("BTC_USD", "tok", "1H")
         self.assertEqual(mock_ext.call_args[0], ("autopilot_lock:BTC_USD:1H", "tok", 3600))
+
+
+class TestBuyBar90(TestDualTimeframe):
+    """BUY>=90 / SELL>=80 AutoPilot bar (2020-2026 backtest)."""
+
+    def test_buy_85_rejected_sell_85_accepted(self):
+        sent, mock_send = self._scan(self.ap, {"1h": ("WAIT", 40), "4h": ("BUY", 85)})
+        self.assertFalse(sent); mock_send.assert_not_called()
+        sent, mock_send = self._scan(self.ap, {"1h": ("BUY", 85), "4h": ("WAIT", 40)})
+        self.assertFalse(sent); mock_send.assert_not_called()
+        sent, mock_send = self._scan(self.ap, {"1h": ("WAIT", 40), "4h": ("SELL", 85)})
+        self.assertTrue(sent)
+        self.assertIn("SELL ≥80/100", mock_send.call_args[0][0])
+        self.assertIn("ADX ≥20", mock_send.call_args[0][0])
+
+    def test_buy_92_accepted(self):
+        sent, mock_send = self._scan(self.ap, {"1h": ("WAIT", 40), "4h": ("BUY", 92)})
+        self.assertTrue(sent)
+        self.assertIn("BUY ≥90/100", mock_send.call_args[0][0])
+
+    def test_confluence_buy_needs_4h_90_no_1h_fallback(self):
+        # 1H leg may be in the 80s if 4H leg >= 90.
+        sent, mock_send = self._scan(self.ap, {"1h": ("BUY", 84), "4h": ("BUY", 92)})
+        self.assertTrue(sent)
+        self.assertIn("CONFLUENCE", mock_send.call_args[0][0])
+        # 4H leg under 90: no confluence and no 1H-only bypass, even
+        # with a 92 on 1H.
+        ap2 = AutoPilot(min_confidence=80)
+        sent, mock_send = self._scan(ap2, {"1h": ("BUY", 92), "4h": ("BUY", 88)})
+        self.assertFalse(sent); mock_send.assert_not_called()
+
+    def test_opposite_buy_85_sell_85_sends_sell(self):
+        sent, mock_send = self._scan(self.ap, {"1h": ("BUY", 85), "4h": ("SELL", 85)})
+        self.assertTrue(sent)
+        self.assertIn("SELL SETUP", mock_send.call_args[0][0])

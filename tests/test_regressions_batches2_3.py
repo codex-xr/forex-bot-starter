@@ -62,7 +62,7 @@ class TestAutoPilotAndPaperFixes:
         ap.record_alert("BTC_USD", "BUY", 95, "Already sent", signal_type="CONFLUENCE")
 
         def reports(sym, *_args, **_kwargs):
-            conf = 95 if sym == "BTC_USD" else (85 if sym == "ETH_USD" else 40)
+            conf = 95 if sym == "BTC_USD" else (92 if sym == "ETH_USD" else 40)  # BUY bar is 90
             act = "BUY" if conf >= 75 else "WAIT"
             return SignalReport(sym, act, conf, "Bullish", 100.0, 95.0, 110.0, "Setup")
 

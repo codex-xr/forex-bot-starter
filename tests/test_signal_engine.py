@@ -491,6 +491,7 @@ class TestRSIExhaustionGuard:
         from bot.binance_engine import BinanceSmartMoneyMetrics
         prices = _ohcv_close([100.0] * 100)
         data = compute_indicators(prices)
+        data["adx"] = 25.0  # trending: pass ADX>=20 gate
 
         mock_sm = BinanceSmartMoneyMetrics(
             symbol="BTC_USD",
@@ -655,21 +656,32 @@ class TestFreshnessAndLivePrice:
         return SignalReport("BTCUSD", "BUY", 86, "Bullish", 100.0, 96.0, 108.0,
                             "test setup", tp1=108.0, tp2=112.0, tp3=116.0)
 
+    def _trending_df(self):
+        # Oscillating uptrend: ADX >= 20 (passes trend gate) but RSI
+        # stays moderate (no overbought-climax block).
+        import math
+        df = _fresh_4h_df()
+        scale = [1.0 + 0.001 * i + 0.02 * math.sin(2 * math.pi * i / 20)
+                 for i in range(len(df))]
+        for col in ("open", "high", "low", "close"):
+            df[col] = [v * s for v, s in zip(df[col], scale)]
+        return df
+
     def test_live_price_moved_cancels_signal(self):
         with patch("bot.signal_engine._quality_gate", return_value=self._buy_report()):
-            report = analyze_setup("BTC_USD", _fresh_4h_df(), live_price=103.0)
+            report = analyze_setup("BTC_USD", self._trending_df(), live_price=103.0)
         assert report.action == "WAIT"
         assert "price moved/stale entry" in report.reason
 
     def test_live_price_beyond_tp1_cancels_signal(self):
         with patch("bot.signal_engine._quality_gate", return_value=self._buy_report()):
-            report = analyze_setup("BTC_USD", _fresh_4h_df(), live_price=109.0)
+            report = analyze_setup("BTC_USD", self._trending_df(), live_price=109.0)
         assert report.action == "WAIT"
         assert "beyond TP1/SL" in report.reason
 
     def test_live_price_near_entry_keeps_signal(self):
         with patch("bot.signal_engine._quality_gate", return_value=self._buy_report()):
-            report = analyze_setup("BTC_USD", _fresh_4h_df(), live_price=100.2)
+            report = analyze_setup("BTC_USD", self._trending_df(), live_price=100.2)
         assert report.action == "BUY"
         assert report.market_price == 100.2
 
@@ -836,6 +848,7 @@ class TestGraduatedScoringAndSmartMoneyGate:
         from bot.binance_engine import BinanceSmartMoneyMetrics
         se._SM_CACHE.clear()
         data = compute_indicators(_ohcv_close([100.0] * 100))
+        data["adx"] = 25.0  # trending: pass ADX>=20 gate
         opposed = BinanceSmartMoneyMetrics(
             symbol="BTC_USD", taker_buy_pct=40.0, taker_sell_pct=60.0,
             bias="BEARISH", confidence_modifier=15,
@@ -946,3 +959,38 @@ class TestOneHourInterval:
                                interval_hours=1.0)
         assert abs((100.0 - rep4.stop_loss) - 1.2) < 1e-9
         assert abs((100.0 - rep1.stop_loss) - 0.6) < 1e-9
+
+
+class TestAdxTrendGate:
+    """ADX>=20 gate (2020-2026 backtest): no signal in sideways chop."""
+
+    def _run(self, action, adx_value):
+        data = compute_indicators(_ohcv_close([100.0] * 100))
+        if adx_value is None:
+            data = data.drop(columns=["adx"])
+        else:
+            data["adx"] = adx_value
+        entry = 100.0
+        sl = entry - 2.0 if action == "BUY" else entry + 2.0
+        tp = entry + 4.0 if action == "BUY" else entry - 4.0
+        rep = SignalReport("BTCUSD", action, 92, "Bullish", entry, sl, tp, "Setup")
+        with patch("bot.signal_engine._quality_gate", return_value=rep), \
+             patch("bot.binance_engine.analyze_binance_smart_money", return_value=None):
+            return _analyze_crypto_setup("BTC_USD", data, "bullish", min_confidence=80)
+
+    def test_adx_below_20_blocks_buy_and_sell(self):
+        for action in ("BUY", "SELL"):
+            report = self._run(action, 15.0)
+            assert report.action == "WAIT"
+            assert "ADX trend gate" in report.reason
+            assert report.confidence == 92  # blocked setup score preserved
+
+    def test_adx_at_or_above_20_passes(self):
+        for action in ("BUY", "SELL"):
+            assert self._run(action, 20.0).action == action
+            assert self._run(action, 35.0).action == action
+
+    def test_missing_adx_fails_closed(self):
+        report = self._run("BUY", None)
+        assert report.action == "WAIT"
+        assert "ADX unavailable" in report.reason

@@ -58,6 +58,10 @@ _SIGNAL_SIZING = {
 }
 # 1H cooldown is fixed at 1h; 4H/confluence use cooldown_seconds (4h default).
 COOLDOWN_1H_SECONDS = 3600
+# Direction-asymmetric bar (2020-2026 backtest): BUY signals lost money
+# below 90 while SELL carried the edge, so AutoPilot BUYs need >=90;
+# SELLs keep the base min_confidence (80). Manual scans are unaffected.
+BUY_MIN_CONFIDENCE = 90
 
 
 @dataclass(frozen=True)
@@ -568,6 +572,17 @@ class AutoPilot:
             self.last_cycle_errors.append(message)
             self.last_cycle_errors = self.last_cycle_errors[-25:]
 
+    def _buy_threshold(self) -> int:
+        return max(self.min_confidence, BUY_MIN_CONFIDENCE)
+
+    def _qualifies_single(self, report) -> bool:
+        """Direction bar for a single-timeframe candidate."""
+        if report.action == "SELL":
+            return report.confidence >= self.min_confidence
+        if report.action == "BUY":
+            return report.confidence >= self._buy_threshold()
+        return False
+
     def _evaluate_symbol(self, symbol: str) -> list[SignalCandidate]:
         """Evaluate 1H and 4H for one symbol; return qualified candidates.
 
@@ -622,18 +637,28 @@ class AutoPilot:
         report_4h = reports.get(SIGNAL_4H)
         if report_1h is not None and report_4h is not None:
             if report_1h.action == report_4h.action:
+                # Confluence BUY rule: both legs >= base bar (80) and the
+                # 4H leg >= BUY bar (90); the 1H leg may be 80-89 since
+                # 4H agreement is the confirmation. If the 4H leg is
+                # under 90 there is NO candidate -- falling back to a
+                # 1H-only BUY would bypass the BUY>=90 rule.
+                if report_4h.action == "BUY" and report_4h.confidence < self._buy_threshold():
+                    return []
                 return [SignalCandidate(
                     symbol=symbol, signal_type=SIGNAL_CONFLUENCE,
                     report=report_4h, report_1h=report_1h, report_4h=report_4h,
                 )]
-            # Timeframes disagree: both singles, 4H outranks 1H in sorting.
-            return [
-                SignalCandidate(symbol, SIGNAL_4H, report_4h, report_4h=report_4h),
-                SignalCandidate(symbol, SIGNAL_1H, report_1h, report_1h=report_1h),
-            ]
-        if report_4h is not None:
+            # Timeframes disagree: qualified singles only (BUY>=90,
+            # SELL>=80), 4H outranks 1H in sorting.
+            out = []
+            if self._qualifies_single(report_4h):
+                out.append(SignalCandidate(symbol, SIGNAL_4H, report_4h, report_4h=report_4h))
+            if self._qualifies_single(report_1h):
+                out.append(SignalCandidate(symbol, SIGNAL_1H, report_1h, report_1h=report_1h))
+            return out
+        if report_4h is not None and self._qualifies_single(report_4h):
             return [SignalCandidate(symbol, SIGNAL_4H, report_4h, report_4h=report_4h)]
-        if report_1h is not None:
+        if report_1h is not None and self._qualifies_single(report_1h):
             return [SignalCandidate(symbol, SIGNAL_1H, report_1h, report_1h=report_1h)]
         return []
 
@@ -660,6 +685,12 @@ class AutoPilot:
         report = candidate.report
         signal_type = candidate.signal_type
         if report.action not in ("BUY", "SELL"):
+            return False
+        # Direction bar, enforced again at send time so no caller can
+        # smuggle a sub-90 BUY through (confluence: 4H leg is `report`).
+        if report.action == "BUY" and report.confidence < self._buy_threshold():
+            return False
+        if report.action == "SELL" and report.confidence < self.min_confidence:
             return False
 
         if self.is_on_cooldown(symbol, report.action, signal_type):
@@ -693,8 +724,9 @@ class AutoPilot:
             f"{score_line}"
             f"{report.to_message()}\n\n"
             f"<i>{_SIGNAL_SIZING[signal_type]}</i>\n"
-            f"<i>Live Auto-Pilot Call (setup score ≥{self.min_confidence}/100 — "
-            f"a ranking score, not a win probability) • Tap below to enter.</i>"
+            f"<i>Live Auto-Pilot Call (BUY ≥{self._buy_threshold()}/100 • "
+            f"SELL ≥{self.min_confidence}/100 • ADX ≥20 trend gate — "
+            f"setup score is a ranking score, not a win probability) • Tap below to enter.</i>"
         )
         reply_markup = {
             "inline_keyboard": [
@@ -860,7 +892,7 @@ class AutoPilot:
         return triggered
 
     def run_loop(self) -> None:
-        print(f"[AutoPilot] Engine started (min setup score={self.min_confidence}/100, {len(ALL_WATCHLIST)} pairs x 1H+4H). Scanning 24/7...")
+        print(f"[AutoPilot] Engine started (BUY >={self._buy_threshold()}/100, SELL >={self.min_confidence}/100, ADX>=20, {len(ALL_WATCHLIST)} pairs x 1H+4H). Scanning 24/7...")
         self._sync_from_cloud(force=True)
         while not self._stop_event.is_set():
             cycle_start = time.time()
@@ -923,7 +955,7 @@ class AutoPilot:
             f"• <b>Status:</b> {state}",
             f"• <b>Scan Hours:</b> <code>{mode_label}</code>",
             f"• <b>Markets:</b> <code>Crypto & Memecoins ({len(ALL_WATCHLIST)} pairs, 1H + 4H + confluence)</code>",
-            f"• <b>Min Setup Score:</b> <code>{self.min_confidence}/100</code> (ranking score, not a win probability)",
+            f"• <b>Min Setup Score:</b> <code>BUY ≥{self._buy_threshold()}/100 • SELL ≥{self.min_confidence}/100 • ADX ≥20</code> (ranking score, not a win probability)",
             f"• <b>Risk Basket:</b> <code>Top {self.max_alerts_per_cycle} signal per scan</code>",
             "• <b>Recipients:</b> <code>Admin + Active Crypto/Bundle VIPs</code>",
             f"• <b>Signal Cooldown:</b> <code>1H {COOLDOWN_1H_SECONDS // 60}m / 4H+confluence {self.cooldown_seconds // 60}m per symbol (either direction)</code>",
@@ -947,12 +979,12 @@ class AutoPilot:
                 tf_h = _html.escape(str(h.get("timeframe") or "4H"))
                 lines.append(f"• <b>{sym_h}</b>: {tf_h} {act_h} (setup score <code>{conf_h}/100</code>) at {time_h}")
         else:
-            lines.append(f"<i>No recent auto-pilot calls yet. Hunting 24/7 for setups scoring ≥{self.min_confidence}/100...</i>")
+            lines.append(f"<i>No recent auto-pilot calls yet. Hunting 24/7 for BUY ≥{self._buy_threshold()}/100 / SELL ≥{self.min_confidence}/100 setups with ADX ≥20...</i>")
 
         return "\n".join(lines)
 
 
-# Global singleton instance (setup score 80+/100 crypto & memecoin live calls -> Admin + Crypto VIPs)
+# Global singleton instance (BUY 90+/SELL 80+, ADX>=20 crypto & memecoin live calls -> Admin + Crypto VIPs)
 autopilot = AutoPilot(min_confidence=80, broadcast_to_vips=True)
 
 
@@ -1043,7 +1075,7 @@ def run_cron_cycle(run_autopilot: bool = True) -> dict:
 
 
 def main() -> None:
-    print(f"[AutoPilot] Starting dedicated 24/7 live-call worker (min setup score={autopilot.min_confidence}/100)...")
+    print(f"[AutoPilot] Starting dedicated 24/7 live-call worker (BUY >={autopilot._buy_threshold()}/100, SELL >={autopilot.min_confidence}/100, ADX>=20)...")
     autopilot.run_loop()
 
 
